@@ -95,6 +95,12 @@ public class AtengGatewayProperties {
     @NestedConfigurationProperty
     private AtengGatewayTenantProperties tenant = new AtengGatewayTenantProperties();
 
+    /**
+     * 网关全景只读诊断 Actuator 端点配置
+     */
+    @NestedConfigurationProperty
+    private AtengGatewayEndpointProperties endpoint = new AtengGatewayEndpointProperties();
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -205,5 +211,13 @@ public class AtengGatewayProperties {
 
     public void setTenant(AtengGatewayTenantProperties tenant) {
         this.tenant = tenant;
+    }
+
+    public AtengGatewayEndpointProperties getEndpoint() {
+        return endpoint;
+    }
+
+    public void setEndpoint(AtengGatewayEndpointProperties endpoint) {
+        this.endpoint = endpoint;
     }
 }

@@ -2,6 +2,7 @@ package io.github.atengk.cloud.gateway.properties;
 
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -92,6 +93,16 @@ public class AtengGatewaySecurityProperties {
      * <p>当 Session 中缺少 login_user 载荷时，受控按首个下划线拆解还原租户与用户 ID，默认 true</p>
      */
     private boolean compositeLoginIdEnabled = true;
+
+    /**
+     * 是否在容器存在 Redis 模板且无自定义 {@code SaTokenDao} Bean 时自动装配分布式 Redis {@code SaTokenDao}（默认 true）
+     */
+    private boolean saTokenRedisDaoEnabled = true;
+
+    /**
+     * 当仅存在 {@code ReactiveStringRedisTemplate} 回退装配响应式 {@code SaTokenDao} 时，单次操作有界超时时间（默认 3s）
+     */
+    private Duration saTokenRedisTimeout = Duration.ofSeconds(3);
 
     /**
      * 前置可信反向代理跳数 (用于从右往左安全解析真实公网客户端 IP，默认 1)
@@ -210,6 +221,22 @@ public class AtengGatewaySecurityProperties {
 
     public void setCompositeLoginIdEnabled(boolean compositeLoginIdEnabled) {
         this.compositeLoginIdEnabled = compositeLoginIdEnabled;
+    }
+
+    public boolean isSaTokenRedisDaoEnabled() {
+        return saTokenRedisDaoEnabled;
+    }
+
+    public void setSaTokenRedisDaoEnabled(boolean saTokenRedisDaoEnabled) {
+        this.saTokenRedisDaoEnabled = saTokenRedisDaoEnabled;
+    }
+
+    public Duration getSaTokenRedisTimeout() {
+        return saTokenRedisTimeout;
+    }
+
+    public void setSaTokenRedisTimeout(Duration saTokenRedisTimeout) {
+        this.saTokenRedisTimeout = saTokenRedisTimeout;
     }
 
     public int getTrustedProxyCount() {

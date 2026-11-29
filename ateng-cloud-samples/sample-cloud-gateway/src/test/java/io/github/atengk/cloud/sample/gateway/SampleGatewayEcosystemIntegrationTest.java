@@ -5,8 +5,6 @@ import io.github.atengk.cloud.gateway.loadbalancer.GrayServiceInstanceListSuppli
 import io.github.atengk.cloud.gateway.properties.AtengGatewayTrafficProperties;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.reactive.AutoConfigureWebTestClient;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -377,12 +375,11 @@ public class SampleGatewayEcosystemIntegrationTest {
                 .jsonPath("$.data.status").isEqualTo("EMPTY_BODY");
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"/actuator/atengGateway", "/actuator/ateng-gateway"})
-    @DisplayName("测试网关全景诊断端点双命名别名路由 (/actuator/atengGateway 与 /actuator/ateng-gateway) 均平滑返回 HTTP 200 与脱敏结构化报告")
-    void testGatewayPanoramaEndpointReturns200AndStructuredReport(String endpointUri) {
+    @Test
+    @DisplayName("测试网关全景诊断端点默认仅在 /actuator/atengGateway 暴露（默认关闭短横线路径 /actuator/ateng-gateway）")
+    void testGatewayPanoramaEndpointReturns200AndStructuredReport() {
         webTestClient.get()
-                .uri(endpointUri)
+                .uri("/actuator/atengGateway")
                 .exchange()
                 .expectStatus().isOk()
                 .expectBody()
@@ -399,6 +396,11 @@ public class SampleGatewayEcosystemIntegrationTest {
                 .jsonPath("$.signGuard.enabled").isEqualTo(true)
                 .jsonPath("$.signGuard.bodyEnabled").isEqualTo(true)
                 .jsonPath("$.cryptoGuard.enabled").isEqualTo(false);
+
+        webTestClient.get()
+                .uri("/actuator/ateng-gateway")
+                .exchange()
+                .expectStatus().isNotFound();
     }
 
     @Test

@@ -13,7 +13,9 @@
 
 | 类 / 接口 | 类型 | 执行优先级 (`Order`) | 核心职责与设计说明 | 默认装配条件 |
 | :--- | :--- | :--- | :--- | :--- |
-| `AtengGatewayAutoConfiguration` | 自动装配入口 | 根配置容器 | 网关基础设施总装配入口，串联安全、路由、限流、加签、可观测与诊断端点 | `@ConditionalOnWebApplication(REACTIVE)` & `enabled=true` |
+| `AtengGatewayAutoConfiguration` | 自动装配入口 | 根配置容器 | 网关基础设施总装配入口，串联安全、路由、限流、加签与可观测基础设施 | `@ConditionalOnWebApplication(REACTIVE)` & `enabled=true` |
+| `AtengGatewaySaTokenRedisAutoConfiguration` | Sa-Token Redis 装配 | `@AutoConfigureBefore(AtengGatewayAutoConfiguration)` | 按 `StringRedisTemplate` > `ReactiveStringRedisTemplate` 自动装配分布式 `SaTokenDao`，对齐下游零自定义前缀 JSON 协议 | `security.enabled=true`、`sa-token-enabled=true`、`sa-token-redis-dao-enabled=true` |
+| `AtengGatewayActuatorAutoConfiguration` | 诊断端点装配 | `@AutoConfigureAfter(WebEndpointAutoConfiguration, AtengGatewayAutoConfiguration)` | 注册受控只读 `GatewayPanoramaEndpoint`（默认 `/actuator/atengGateway`）及可选短横线 `PathMapper` | `enabled=true`、`endpoint.enabled=true` |
 | `AtengGatewaySignRedisAutoConfiguration` | Redis 防重放装配 | `@AutoConfigureBefore(AtengGatewayAutoConfiguration)` | 当类路径存在 `ReactiveStringRedisTemplate` 时优先注册分布式 `RedisReactiveGatewayNonceValidator` | `sign.enabled=true` & 存在 `ReactiveStringRedisTemplate` |
 | `AtengGatewayCryptoAutoConfiguration` | 混合加解密装配 | `@AutoConfigureAfter(AtengGatewayAutoConfiguration)` | 注册 `RSA_AES_GCM`/`SM2_SM4_GCM` 引擎、多版本密钥提供者与 `GatewayCryptoFilter` | `crypto.enabled=true`（默认关闭） |
 | `AtengGatewayEnvironmentPostProcessor` | 环境后置处理器 | `LOWEST_PRECEDENCE` | 注入 `spring.cloud.loadbalancer.cache.ttl=3s`、`zone` 映射与 Nacos 负载解耦标记 | `EnvironmentPostProcessor.imports` 自动加载 |
@@ -38,7 +40,7 @@
 | `GatewayRouteValidator` | 静态校验工具 | 路由校验前哨 | 校验双轨动态路由 ID 唯一性、URI 合法性、谓词/过滤器非空，非法配置抛出 `IllegalArgumentException` | 工具类直接调用 |
 | `GrayLoadBalancerClientConfiguration` | 负载均衡配置 | Client 子上下文 | 装配复合责任链：`DiscoveryClient` → `Caching(3s)` → `Gray` → `ZonePreference` → `NacosWarmupLoadBalancer` | `@LoadBalancerClients(defaultConfiguration)` |
 | `GrayServiceInstanceListSupplier` | 灰度实例选择器 | 负载供应器 | 按 `X-Traffic-Tag` 精确匹配 Nacos `metadata.tag`；灰度全下线在 `fallback-to-default=true` 时平滑回退基线 | 默认嵌套于复合责任链 |
-| `GatewayPanoramaEndpoint` | Actuator 端点 | `@Endpoint(id = "atengGateway")` | 无锁内存快照聚合输出双轨路由、灰度负载、边缘安全、开放加签、边缘加解密五维只读报告（双路由 `/actuator/atengGateway` & `/actuator/ateng-gateway`） | 存在 Actuator `@Endpoint` 类时激活 |
+| `GatewayPanoramaEndpoint` | Actuator 端点 | `@Endpoint(id = "atengGateway")` | 无锁内存快照聚合输出双轨路由、灰度负载、边缘安全、开放加签、边缘加解密五维只读报告（默认 `/actuator/atengGateway`；仅当 `endpoint.hyphenated-path=true` 时注册 `PathMapper` 映射 `/actuator/ateng-gateway`） | 存在 Actuator `@Endpoint` 类且 `endpoint.enabled=true` 时激活 |
 | `GatewayPanoramaReport` | 强类型报告 Record | 诊断数据模型 | 封装 `dynamicRoute`、`grayLoadBalancer`、`edgeSecurity`、`signGuard`、`cryptoGuard` 五维快照（敏感列表仅输出计数） | 强类型不可变 Record |
 | `GatewayConstants` | 常量基线类 | 全局常量 | 定义安全/签名/加密标头（`X-Trace-Id`、`Same-Token`、`X-Signature`、`X-Encrypt-*` 等）、Exchange 属性键与全部过滤器 `ORDER_*` 基线 | 静态常量引用 |
 
@@ -72,6 +74,8 @@
 | `NacosRouteDefinitionRepository` | `getRouteDefinitions()` / `save(route)` / `delete(routeId)` | `Flux<RouteDefinition>` / `Mono<Void>` | 流式读取当前生效路由定义，支持内存原子覆盖与异常回退快照 | 离线 Nacos 未启用时安全返回空 `Flux` |
 | `GatewayPanoramaEndpoint` | `report()` | `GatewayPanoramaReport` | 读取微秒级内存无锁快照，输出网关五维全景健康与安全脱敏诊断 | 全无网络阻塞，规则列表与密钥版本仅返回计数 |
 | `SaTokenGatewayFilter` | `getOrCreateStpLogic(loginType)` | `StpLogic` | 获取或 `ReentrantLock` 无 Pinning 懒加载注册多账号 `StpLogic` | 默认返回 `StpUtil.stpLogic`，非默认使用 `<tokenName>-<loginType>` |
+| `GatewaySaTokenRedisDao` | `setObject(key, obj, timeout)` / `getObject(key)` | `void` / `Object` | 同步 `StringRedisTemplate` 支撑的零自定义前缀纯 JSON `SaTokenDao` 读写，实现网关与下游微服务会话/Same-Token 跨进程互通 | 遵循 `SaTokenDao.NEVER_EXPIRE`（`-1`）持久化语义 |
+| `ReactiveGatewaySaTokenRedisDao` | `setObject(key, obj, timeout)` / `getObject(key)` | `void` / `Object` | 仅存在 `ReactiveStringRedisTemplate` 时的响应式桥接 `SaTokenDao`，内置可控超时上限 | 受 `sa-token-redis-timeout` 限制 |
 
 ---
 
@@ -101,6 +105,8 @@
 | `ateng.cloud.gateway.security.default-login-type` | `String` | `login` | 未命中多账号路由映射时回退使用的默认 Sa-Token 账号体系标识 |
 | `ateng.cloud.gateway.security.login-type-mappings` | `Map<String, List<String>>` | `{}` | 多账号体系路由映射（Key 为 `loginType`，Value 为 AntPath 模式列表，最具体模式优先仲裁） |
 | `ateng.cloud.gateway.security.composite-login-id-enabled` | `boolean` | `true` | 缺少 `login_user` 会话载荷时是否受控按首个 `_` 解包 `{tenantId}_{userId}` 复合主键 |
+| `ateng.cloud.gateway.security.sa-token-redis-dao-enabled` | `boolean` | `true` | 是否自动装配分布式 Redis 版 `SaTokenDao`（存在 `StringRedisTemplate` 或 `ReactiveStringRedisTemplate` 时启用） |
+| `ateng.cloud.gateway.security.sa-token-redis-timeout` | `Duration` | `3s` | 仅存在 `ReactiveStringRedisTemplate` 回退为 `ReactiveGatewaySaTokenRedisDao` 时的单次操作超时上限 |
 | `ateng.cloud.gateway.security-headers.enabled` | `boolean` | `true` | 是否启用 OWASP 等保三级安全响应头注入、CORS 去重与 `Access-Control-Expose-Headers` 合并 |
 | `ateng.cloud.gateway.security-headers.content-type-options` | `String` | `nosniff` | 防 MIME 类型嗅探 `X-Content-Type-Options` 标头值 |
 | `ateng.cloud.gateway.security-headers.frame-options` | `String` | `SAMEORIGIN` | 防点击劫持 `X-Frame-Options` 标头值 |
@@ -170,6 +176,8 @@
 | `ateng.cloud.gateway.access-log.exclude-paths` | `List<String>` | `["/actuator/**", "/favicon.ico"]` | 跳过访问审计日志记录的 Ant 风格路径列表 |
 | `ateng.cloud.gateway.access-log.include-query` | `boolean` | `false` | 是否在访问日志中打印 URL Query 参数（自动触发脱敏与截断护栏） |
 | `ateng.cloud.gateway.access-log.mask-keys` | `List<String>` | `[]` | 除内置 12 类敏感词外额外追加的 Query 脱敏参数名列表（不区分大小写） |
+| `ateng.cloud.gateway.endpoint.enabled` | `boolean` | `true` | 是否注册网关全景运维诊断 Actuator 端点 (`GatewayPanoramaEndpoint`) |
+| `ateng.cloud.gateway.endpoint.hyphenated-path` | `boolean` | `false` | 是否通过 Actuator 原生 `PathMapper` 将 `/actuator/atengGateway` 重映射为 `/actuator/ateng-gateway` |
 
 ---
 
@@ -268,6 +276,8 @@ ateng:
         enabled: true
         sa-token-enabled: true
         same-token-enabled: true # 鉴权及白名单路由出站自动签发 Same-Token
+        sa-token-redis-dao-enabled: true # 自动装配跨进程 Redis SaTokenDao（需引入 spring-boot-starter-data-redis[-reactive]）
+        sa-token-redis-timeout: 3s # 响应式 ReactiveGatewaySaTokenRedisDao 回退调用超时上限
         default-login-type: login # 未命中 login-type-mappings 时的默认账号体系
         composite-login-id-enabled: true # 缺少 login_user 时受控解包 {tenantId}_{userId} 复合主键
         login-type-mappings:
@@ -1063,12 +1073,11 @@ ateng:
 **② 真实 Sample 场景集成校验与诊断报告形态（摘自 `SampleGatewayEcosystemIntegrationTest`）**：
 
 ```java
-@ParameterizedTest
-@ValueSource(strings = {"/actuator/atengGateway", "/actuator/ateng-gateway"})
-@DisplayName("测试网关全景诊断端点双命名别名路由 (/actuator/atengGateway 与 /actuator/ateng-gateway) 均平滑返回 HTTP 200 与脱敏结构化报告")
-void testGatewayPanoramaEndpointReturns200AndStructuredReport(String endpointUri) {
+@Test
+@DisplayName("测试网关全景诊断端点默认仅在 /actuator/atengGateway 暴露（默认关闭短横线路径 /actuator/ateng-gateway）")
+void testGatewayPanoramaEndpointReturns200AndStructuredReport() {
     webTestClient.get()
-            .uri(endpointUri)
+            .uri("/actuator/atengGateway")
             .exchange()
             .expectStatus().isOk()
             .expectBody()
@@ -1108,7 +1117,7 @@ void testGatewayPanoramaEndpointReturns200AndStructuredReport(String endpointUri
 **③ 核心机制与微服务边界防御说明**：
 
 - **安全脱敏与旁路隔离**：`GatewayQuerySanitizer` 内置密码/令牌/密钥等 12 类敏感字段识别并结合 `mask-keys` 统一掩码为 `***`，超长 Query 在 `256` 字符截断并追加 `...(truncated)`，遇到畸形编码降级输出 `[malformed-query]` 绝不抛错影响主业务流。
-- **双命名路由与防泄密红线**：`GatewayPanoramaEndpoint` 同步注册 `/actuator/atengGateway` 与 `/actuator/ateng-gateway`，全链路读取内存无锁快照且绝对隐藏 CIDR 明文、内部路径清单与任何非对称/对称密钥内容（密钥版本字典仅返回 `keyVersionCount` 数量）。
+- **Actuator 原生收敛、可控映射与防泄密红线**：`GatewayPanoramaEndpoint` 完全收敛于 `AtengGatewayActuatorAutoConfiguration` 管理的 Spring Boot Actuator 原生端点体系（严格服从 `management.server.port` 与 `management.endpoints.web.exposure.include`，严禁主业务端口旁路），默认暴露 `/actuator/atengGateway`；仅当显式开启 `ateng.cloud.gateway.endpoint.hyphenated-path=true`（且未手工配置 `management.endpoints.web.path-mapping`）时通过 `PathMapper` 映射至 `/actuator/ateng-gateway`。全链路读取内存无锁快照且绝对隐藏 CIDR 明文、内部路径清单与任何非对称/对称密钥内容（密钥版本字典仅返回 `keyVersionCount` 数量）。
 
 ---
 
@@ -1190,6 +1199,8 @@ ateng:
         trace-enabled: true
         sa-token-enabled: true
         same-token-enabled: true
+        sa-token-redis-dao-enabled: true
+        sa-token-redis-timeout: 3s
         default-login-type: login
         composite-login-id-enabled: true
         login-type-mappings:
@@ -1310,6 +1321,9 @@ ateng:
         mask-keys:
           - customSecret
           - cvv
+      endpoint:
+        enabled: true
+        hyphenated-path: false
 
 sa-token:
   token-name: satoken

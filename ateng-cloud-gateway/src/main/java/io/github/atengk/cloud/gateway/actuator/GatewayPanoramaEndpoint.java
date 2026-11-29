@@ -25,7 +25,9 @@ import java.util.Set;
 /**
  * 网关全景健康与动态路由只读运维诊断端点
  *
- * <p>端点路径：{@code /actuator/atengGateway} 与 {@code /actuator/ateng-gateway}。
+ * <p>默认端点路径为 {@code /actuator/atengGateway}；可通过 {@code ateng.cloud.gateway.endpoint.hyphenated-path=true}
+ * 或 {@code management.endpoints.web.path-mapping.atengGateway} 经由 Actuator 原生映射至 {@code /actuator/ateng-gateway}，
+ * 严格遵循 {@code management.server.port} 与 {@code management.endpoints.web.exposure.include} 治理约束。
  * 遵循非阻塞无锁架构，所有指标读取自内存原子快照，微秒级极速响应，零外部网络 IO。</p>
  *
  * @author Ateng
