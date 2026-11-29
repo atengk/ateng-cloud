@@ -12,7 +12,7 @@
 
 | 类 / 接口 | 类型 | 核心职责 | 默认行为 / 装配条件 |
 | :--- | :--- | :--- | :--- |
-| `AtengDubboAutoConfiguration` | 自动装配类 | Dubbo 通信与核心治理基础设施装配总入口 | 当 `ateng.cloud.dubbo.enabled=true` 且类路径存在 Dubbo 时激活 |
+| `AtengDubboAutoConfiguration` | 自动装配类 | Dubbo 通信与核心治理基础设施装配总入口，协同对齐 `ApplicationConfig` / `RegistryConfig` 注册模式与协议基线（绝不覆写原生显式配置） | 当 `ateng.cloud.dubbo.enabled=true` 且类路径存在 Dubbo 时激活 |
 | `AtengDubboProperties` | 根配置属性类 | 强类型映射配置前缀 `ateng.cloud.dubbo` | 生产默认启用，收敛超时、重试、硬防爆载荷及各治理子项 |
 | `AtengDubboProtocolProperties` | 协议配置属性类 | Triple 协议基线配置（协议名、暴露端口与序列化） | 默认 `tri` 协议、端口 `50051`、`fastjson2` JSONB 序列化 |
 | `AtengDubboApplicationProperties` | 应用配置属性类 | 应用级服务发现模式与优雅停机等待超时 | 默认应用级注册 `instance`，停机超时硬兜底 `15000ms` |
@@ -27,6 +27,7 @@
 | `AtengDubboSerializeProperties` | 序列化安全配置属性类 | 声明反序列化受信任的业务包路径前缀集合 (`allowPackages`) | 配合 `SerializeSecurityManager` 注册安全白名单 |
 | `AtengDubboSlowCallProperties` | 慢调用监测配置属性类 | 配置 RPC 慢调用监测开关、耗时阈值及 Consumer/Provider 监测范围 | 默认开启 (`threshold=3000ms`, `include-consumer=true`, `include-provider=true`) |
 | `AtengDubboEnvironmentPostProcessor` | 环境后置处理器 | 向 Spring 环境预设优雅停机安全基线默认属性 | 预设停机 15s 硬兜底，支持用户 application.yml 优先无缝接管 |
+| `DubboNacosCoexistenceDiagnostics` | 启动诊断组件 | 检测 Spring Cloud Nacos Discovery 与 Dubbo 同名共存且注册模式为 `instance`/`all` 但 HTTP 过滤防线失效时输出 `WARN` 提示 | `SmartInitializingSingleton`，离线 `N/A` 与异名场景零误报 |
 | `DubboContextPropagationFilter` | RPC 过滤器 | 全链路四维上下文、Seata XID、Traffic 泳道透传与 Netty 线程池确定性清理 | 双向激活 (`order = -10000`)，`finally` 块绝对清理杜绝污染 |
 | `DubboSameTokenFilter` | RPC 过滤器 | 零信任 Same-Token 校验拦截器（防公网绕过网关穿透） | 双向激活 (`order = -9800`)，豁免 `injvm` 与白名单接口 |
 | `DubboOverloadFilter` | RPC 过滤器 | 捕获线程池打满拒绝异常并转译为标准 429 限流异常 | 双向激活 (`order = -9500`) |
@@ -244,7 +245,8 @@ public interface TradeBillingDubboService {
 
 **核心机制与容灾边界**：
 - **原生 Triple 架构**：基于 HTTP/2 帧实现多路复用，穿透云原生网关与代理防火墙，免除传统私有二进制协议的序列化漏洞与防火墙阻断问题；
-- **Fastjson2 JSONB 引擎**：吞吐量比经典 Hessian2 提升 30% 以上，具备严苛的反序列化安全边界。
+- **Fastjson2 JSONB 引擎**：吞吐量比经典 Hessian2 提升 30% 以上，具备严苛的反序列化安全边界；
+- **注册模式与协议协同对齐**：`AtengDubboConfigBeanCustomizer` 注入 `ApplicationConfig#registerMode`、`ApplicationConfig#protocol` 与 `RegistryConfig#registerMode` 时严格遵循“原生 `dubbo.application.register-mode` / `dubbo.protocol.name` 优先于 `ateng.cloud.dubbo.*` 默认值”，绝不覆写用户显式配置；同时保留 `register-mode=instance` 应用级发现基线，由 HTTP 侧 `NonHttpDubboInstanceGuard` 自动隔离纯 Dubbo 实例，并在防线未启用且同名共存时通过 `DubboNacosCoexistenceDiagnostics` 输出启动 `WARN` 提示。
 
 ---
 
@@ -1107,6 +1109,11 @@ ateng:
 
 - **原因**：部分 Unary RPC 调用耗时偏高接近超时线，需要定位是消费端网络耗时还是提供端处理缓慢；
 - **排查与解决**：按环境调整 `ateng.cloud.dubbo.slow-call.threshold`（默认 `3000ms`），查看 `[DUBBO-SLOW-CALL]` `WARN` 日志中的 `side`、`elapsedMs` 与 `traceId` 字段，并在 Prometheus / Actuator 采集 `dubbo.rpc.slow.calls` 计数器（按 `side`、`service`、`method` 标签聚合分析）。
+
+#### Q7: 微服务同时暴露 HTTP Web 与 Dubbo Triple 接口且同名注册到 Nacos 时，如何避免网关/Feign 误投 Dubbo 端口？
+
+- **原因**：默认 `register-mode=instance` 会以应用名向 Nacos 注册带 Triple 端口（`:50051`）的实例；若 HTTP 负载均衡侧未开启协议过滤防线，网关或 Feign 可能把 HTTP 请求投递到 Dubbo 端口引发 `404` 或协议异常（启动时 `DubboNacosCoexistenceDiagnostics` 也会主动打印 `[DUBBO-NACOS-DIAG]` `WARN` 告警）；
+- **排查与解决**：① 推荐在消费端/网关保持引入 `ateng-cloud-nacos` 并开启默认 `ateng.cloud.nacos.loadbalancer.exclude-non-http-dubbo-instances=true`；② 或将 Dubbo 切换为 `dubbo.application.register-mode=interface`（或设置 `ateng.cloud.dubbo.application.register-mode=interface`）；③ 或拆分 HTTP 与 Dubbo 应用名（如 `order-service` 与 `order-rpc`）。
 
 ---
 

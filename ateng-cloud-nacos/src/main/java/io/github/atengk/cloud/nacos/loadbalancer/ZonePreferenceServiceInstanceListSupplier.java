@@ -81,10 +81,11 @@ public class ZonePreferenceServiceInstanceListSupplier extends DelegatingService
             return filterRoutableInstances(instances);
         }
 
-        // 3. 过滤可路由节点（剔除 weight <= 0.0 或 disabled 实例）
+        // 3. 过滤可路由节点（剔除非 HTTP Dubbo 实例、weight <= 0.0 或 disabled 实例）
         List<ServiceInstance> routableInstances = filterRoutableInstances(instances);
         if (routableInstances.isEmpty()) {
-            log.warn("[ateng-cloud-nacos] All candidate service instances are disabled or have zero weight.");
+            log.warn("[ateng-cloud-nacos] No routable HTTP service instances remain for '{}' after filtering.",
+                    getServiceId());
             return Collections.emptyList();
         }
 
@@ -114,10 +115,16 @@ public class ZonePreferenceServiceInstanceListSupplier extends DelegatingService
     }
 
     /**
-     * 过滤权重有效（weight > 0.0）且健康启用的可路由实例
+     * 过滤非 HTTP Dubbo 实例并保留权重有效（weight > 0.0）且健康启用的可路由实例
      */
     private List<ServiceInstance> filterRoutableInstances(List<ServiceInstance> instances) {
-        return instances.stream()
+        List<ServiceInstance> httpInstances = NonHttpDubboInstanceGuard.isExcludeEnabled(properties, environment)
+                ? NonHttpDubboInstanceGuard.filterHttpInstances(instances, getServiceId())
+                : instances;
+        if (httpInstances == null || httpInstances.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return httpInstances.stream()
                 .filter(inst -> {
                     if (inst == null) {
                         return false;

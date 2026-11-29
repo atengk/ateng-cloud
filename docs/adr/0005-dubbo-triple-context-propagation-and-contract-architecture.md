@@ -53,6 +53,7 @@
 
 8. **应用级服务发现与优雅停机联动 (Application Discovery & Zero-Downtime)**：
    - 默认推行纯应用级服务发现（`dubbo.application.register-mode=instance`），与 Nacos 1:1 对齐并彻底消灭注册表膨胀；
+   - **原生配置协同与同名共存启动诊断 (`DubboNacosCoexistenceDiagnostics`)**：坚持由 HTTP 侧 Spring Cloud LoadBalancer 承担协议剥离防线并保留 `register-mode=instance` 默认基线；`AtengDubboConfigBeanCustomizer` 协同对齐 `ApplicationConfig#registerMode`、`ApplicationConfig#protocol` 与 `RegistryConfig#registerMode` 时严格遵守“原生显式 `dubbo.application.register-mode` / `dubbo.protocol.name` 优先于框架默认值”原则，绝不覆写用户显式配置；同时装配启动诊断校验，仅当 Spring Cloud Nacos Discovery 启用、Dubbo 注册中心非 `N/A` 且非显式其他协议、双方应用名非空且一致、生效注册模式为 `instance`/`all` 且非 HTTP Dubbo 过滤防线未激活时输出明确 `WARN` 引导修复（离线 `N/A` 与异名场景零误报）；
    - 停机时协同 `ateng-cloud-nacos` 无损下线状态机，先注销注册表 -> 排空在途请求（`dubbo.application.shut-down.wait=15000`）-> 释放物理资源。
 
 9. **RPC 慢调用主动监测与可观测性 (Slow Call Detection)**：

@@ -1,6 +1,7 @@
 package io.github.atengk.cloud.traffic.loadbalancer;
 
 import io.github.atengk.cloud.nacos.loadbalancer.NacosWarmupLoadBalancer;
+import io.github.atengk.cloud.nacos.loadbalancer.NonHttpDubboServiceInstanceListSupplier;
 import io.github.atengk.cloud.nacos.loadbalancer.ZonePreferenceServiceInstanceListSupplier;
 import io.github.atengk.cloud.nacos.properties.AtengNacosProperties;
 import io.github.atengk.cloud.nacos.spi.InstanceWeightCalculator;
@@ -33,10 +34,11 @@ import java.time.Duration;
  * 微服务全链路流量治理三层复合负载均衡客户端子上下文配置
  *
  * <p>核心治理语义与拓扑顺序不变量：
- * 1. 复合责任链严格按：{@code DiscoveryClient} ➔ {@code Caching} (3s) ➔ {@code TrafficTag} ➔ {@code ZonePreference} ➔ {@code NacosWarmupLoadBalancer} 嵌套；
- * 2. 调度优先级：业务灰度版本隔离级 优先于 拓扑机房亲和级，拓扑亲和级 优先于 实例预热平滑加权级；
- * 3. 默认将客户端本地实例缓存 TTL 从原生 35s 收敛至 3s，消除滚动发布与优雅下线时的盲区；
- * 4. 采用内部静态辅助类安全隔离 Nacos 可选依赖，无 Nacos 依赖时平滑退化且零 ClassLoading 异常。</p>
+ * 1. 复合责任链严格按：{@code DiscoveryClient} ➔ {@code Caching} (3s) ➔ {@code NonHttpDubboFilter} ➔ {@code TrafficTag} ➔ {@code ZonePreference} ➔ {@code NacosWarmupLoadBalancer} 嵌套；
+ * 2. 协议剥离前置：先剔除同名 Nacos 服务下非 HTTP 的纯 Dubbo 应用级 RPC 实例，防止全灰度 HTTP 场景误选 Dubbo 为基线节点；
+ * 3. 调度优先级：业务灰度版本隔离级 优先于 拓扑机房亲和级，拓扑亲和级 优先于 实例预热平滑加权级；
+ * 4. 默认将客户端本地实例缓存 TTL 从原生 35s 收敛至 3s，消除滚动发布与优雅下线时的盲区；
+ * 5. 采用内部静态辅助类安全隔离 Nacos 可选依赖，无 Nacos 依赖时平滑退化且零 ClassLoading 异常。</p>
  *
  * @author Ateng
  * @since 2026-10-29
@@ -46,15 +48,12 @@ public class AtengTrafficLoadBalancerClientConfiguration {
 
     private static final Logger log = LoggerFactory.getLogger(AtengTrafficLoadBalancerClientConfiguration.class);
 
-    private static final boolean NACOS_PRESENT = ClassUtils.isPresent(
-            "io.github.atengk.cloud.nacos.loadbalancer.ZonePreferenceServiceInstanceListSupplier",
-            AtengTrafficLoadBalancerClientConfiguration.class.getClassLoader()
-    );
-
-    private static final boolean NACOS_WARMUP_PRESENT = ClassUtils.isPresent(
-            "io.github.atengk.cloud.nacos.loadbalancer.NacosWarmupLoadBalancer",
-            AtengTrafficLoadBalancerClientConfiguration.class.getClassLoader()
-    );
+    private static final String NACOS_NON_HTTP_DUBBO_SUPPLIER_CLASS =
+            "io.github.atengk.cloud.nacos.loadbalancer.NonHttpDubboServiceInstanceListSupplier";
+    private static final String NACOS_ZONE_PREFERENCE_SUPPLIER_CLASS =
+            "io.github.atengk.cloud.nacos.loadbalancer.ZonePreferenceServiceInstanceListSupplier";
+    private static final String NACOS_WARMUP_LOADBALANCER_CLASS =
+            "io.github.atengk.cloud.nacos.loadbalancer.NacosWarmupLoadBalancer";
 
     @Bean
     @org.springframework.context.annotation.Primary
@@ -80,17 +79,29 @@ public class AtengTrafficLoadBalancerClientConfiguration {
         }
         ServiceInstanceListSupplier cachingSupplier = builder.build(context);
 
-        // 2. 第一层：业务灰度版本隔离 (按 X-Traffic-Tag 锁定版本池，未染色走基线，全下线平滑降级)
+        // 2. 前置协议剥离级：过滤 Nacos 同名服务下非 HTTP 的纯 Dubbo 应用级实例
+        ServiceInstanceListSupplier httpOnlySupplier = decorateWithNonHttpDubboFilter(cachingSupplier, context);
+
+        // 3. 第一层：业务灰度版本隔离 (按 X-Traffic-Tag 锁定版本池，未染色走基线，全下线平滑降级)
         TrafficMetricsManager metricsManager = null;
         try {
             metricsManager = context.getBeanProvider(TrafficMetricsManager.class).getIfAvailable();
         } catch (Throwable ex) {
             log.trace("[ateng-cloud-traffic] LoadBalancer 子上下文获取 TrafficMetricsManager 回退: {}", ex.getMessage());
         }
-        ServiceInstanceListSupplier trafficSupplier = new TrafficTagServiceInstanceListSupplier(cachingSupplier, trafficProperties, metricsManager);
+        ServiceInstanceListSupplier trafficSupplier = new TrafficTagServiceInstanceListSupplier(httpOnlySupplier, trafficProperties, metricsManager);
 
-        // 3. 第二层：拓扑机房亲和级 (在版本隔离池内优先筛选同机房健康实例，本机房全宕平滑跨区容灾)
+        // 4. 第二层：拓扑机房亲和级 (在版本隔离池内优先筛选同机房健康实例，本机房全宕平滑跨区容灾)
         return decorateWithZonePreference(trafficSupplier, context);
+    }
+
+    private ServiceInstanceListSupplier decorateWithNonHttpDubboFilter(
+            ServiceInstanceListSupplier delegate,
+            ConfigurableApplicationContext context) {
+        if (isNacosClassPresent(context, NACOS_NON_HTTP_DUBBO_SUPPLIER_CLASS)) {
+            return NacosNonHttpDubboFilterSupplierHelper.wrap(delegate, context);
+        }
+        return delegate;
     }
 
     private boolean hasReactiveDiscoveryClient(ConfigurableApplicationContext context) {
@@ -107,7 +118,7 @@ public class AtengTrafficLoadBalancerClientConfiguration {
     private ServiceInstanceListSupplier decorateWithZonePreference(
             ServiceInstanceListSupplier delegate,
             ConfigurableApplicationContext context) {
-        if (NACOS_PRESENT) {
+        if (isNacosClassPresent(context, NACOS_ZONE_PREFERENCE_SUPPLIER_CLASS)) {
             return NacosZonePreferenceSupplierHelper.wrap(delegate, context);
         }
         LoadBalancerZoneConfig zoneConfig = context.getBeanProvider(LoadBalancerZoneConfig.class).getIfAvailable();
@@ -127,7 +138,7 @@ public class AtengTrafficLoadBalancerClientConfiguration {
             Environment environment,
             LoadBalancerClientFactory loadBalancerClientFactory) {
         String name = environment.getProperty(LoadBalancerClientFactory.PROPERTY_NAME);
-        if (NACOS_WARMUP_PRESENT) {
+        if (isNacosClassPresent(context, NACOS_WARMUP_LOADBALANCER_CLASS)) {
             log.debug("[ateng-cloud-traffic] 接入 NacosWarmupLoadBalancer 平滑预热加权选择器 [serviceId={}]", name);
             return NacosWarmupLoadBalancerHelper.create(
                     name,
@@ -139,6 +150,13 @@ public class AtengTrafficLoadBalancerClientConfiguration {
                 loadBalancerClientFactory.getLazyProvider(name, ServiceInstanceListSupplier.class),
                 name
         );
+    }
+
+    private static boolean isNacosClassPresent(ConfigurableApplicationContext context, String className) {
+        ClassLoader classLoader = context != null && context.getClassLoader() != null
+                ? context.getClassLoader()
+                : AtengTrafficLoadBalancerClientConfiguration.class.getClassLoader();
+        return ClassUtils.isPresent(className, classLoader);
     }
 
     /**
@@ -180,6 +198,14 @@ public class AtengTrafficLoadBalancerClientConfiguration {
         }
         cacheProperties.setTtl(ttl);
         return cacheProperties;
+    }
+
+    private static class NacosNonHttpDubboFilterSupplierHelper {
+        static ServiceInstanceListSupplier wrap(ServiceInstanceListSupplier delegate,
+                                                ConfigurableApplicationContext context) {
+            AtengNacosProperties nacosProps = context.getBeanProvider(AtengNacosProperties.class).getIfAvailable();
+            return new NonHttpDubboServiceInstanceListSupplier(delegate, nacosProps, context.getEnvironment());
+        }
     }
 
     private static class NacosZonePreferenceSupplierHelper {

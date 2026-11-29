@@ -102,7 +102,8 @@
 19. **网关复合负载均衡责任链与金丝雀灰度无损降级 (Gateway Composite LoadBalancing Chain)**：
     - 定制扩展反应式负载均衡提供器 `GrayServiceInstanceListSupplier`：提取请求中的 `X-Traffic-Tag`，精准过滤匹配 Nacos 实例元数据（`metadata.tag`）；
     - 弹性兜底策略：当灰度节点全部下线时，若 `fallback-to-default=true`（默认），平滑降级调度至基线默认实例，杜绝全网 503 故障；未染色普通流量优先锁定基线实例；
-    - **责任链嵌套与拓扑时序不变量（Gray First）**：遵循“业务隔离级别高于物理机房亲和”铁律，装配链严格按 `DiscoveryClient` $\to$ `Caching(3s)` $\to$ `GrayServiceInstanceListSupplier`（版本池隔离） $\to$ `ZonePreferenceServiceInstanceListSupplier`（可用区就近） $\to$ `NacosWarmupLoadBalancer` 嵌套；
+    - **责任链嵌套与拓扑时序不变量（Protocol Guard -> Gray First）**：遵循“协议剥离先于业务隔离、业务隔离级别高于物理机房亲和”铁律，装配链严格按 `DiscoveryClient` $\to$ `Caching(3s)` $\to$ `NonHttpDubboServiceInstanceListSupplier`（条件存在 `ateng-cloud-nacos` 时激活） $\to$ `GrayServiceInstanceListSupplier`（版本池隔离） $\to$ `ZonePreferenceServiceInstanceListSupplier`（可用区就近） $\to$ `NacosWarmupLoadBalancer` 嵌套；
+   - **前置纯 Dubbo 协议剥离与可选依赖隔离**：通过 `context.getClassLoader()` 动态探测与内部静态 `Helper` 隔离 `ateng-cloud-nacos` 可选依赖，在 `GrayServiceInstanceListSupplier` 之前前置剔除同名 Nacos 服务下的非 HTTP Dubbo 应用级实例，彻底防止全灰度 HTTP 实例与未染色 Dubbo 实例共存时误将 Dubbo 选作基线节点；缺失 `ateng-cloud-nacos` 时零异常直通降级；
     - **无损下线缓存时效收敛**：默认将网关 `spring.cloud.loadbalancer.cache.ttl` 压缩至 `3s`，确保实例注销后秒级感知，杜绝 35 秒本地缓存滞后导致调用已下线节点；
     - **流量染色决议扩展点 (TrafficTagResolver SPI)**：标配 `@ConditionalOnMissingBean` 暴露 `TrafficTagResolver`，支持基于登录态、租户 ID 或动态业务规则定制入站打标；
     - **Nacos 智能加权与预热调度无缝协同**：底层实例选择器无缝接入 `NacosWarmupLoadBalancer`，全面支持 Nacos 控制台静态权重（`nacos.weight`）、运维 `0` 权重摘流隔离、基于 Nginx SWRR 算法的 JVM 冷启动平滑预热升权调度，以及通过 `InstanceWeightCalculator` 实现的自适应资源降权。

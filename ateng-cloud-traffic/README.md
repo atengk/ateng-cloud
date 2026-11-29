@@ -13,7 +13,7 @@
 | `AtengTrafficAutoConfiguration` | 自动装配类 | 全链路流量治理、Servlet 过滤器与同步客户端自动装配总入口 | 注册于 `AutoConfiguration.imports`，`ateng.cloud.traffic.enabled=true`（默认）激活 |
 | `AtengTrafficReactiveAutoConfiguration` | 自动装配类 | WebFlux 响应式过滤器与 `WebClientCustomizer` 自动装配 | 仅在 `REACTIVE` 环境且存在 `WebFilter`/`WebClient` 时激活，与 Servlet 物理隔离 |
 | `AtengTrafficLoadBalancerAutoConfiguration` | 自动装配类 | Spring Cloud LoadBalancer 复合责任链自动装配 | 在 `AtengNacosLoadBalancerAutoConfiguration` 之前装配并注入默认客户端配置 |
-| `AtengTrafficLoadBalancerClientConfiguration` | 客户端配置类 | 子上下文三层责任链构建器（Tag ➔ Zone ➔ Warmup） | 标配 `@Primary`，支持根据 `cache.enabled` 动态启闭缓存 |
+| `AtengTrafficLoadBalancerClientConfiguration` | 客户端配置类 | 子上下文复合责任链构建器（`NonHttpDubboFilter` ➔ Tag ➔ Zone ➔ Warmup） | 标配 `@Primary`，缺失 `ateng-cloud-nacos` 时零异常直通降级，支持 `cache.enabled` 动态启闭缓存 |
 | `AtengTrafficNacosAutoConfiguration` | 自动装配类 | Nacos 动态流量分流规则双级监听器自动装配 | 存在 `NacosTemplate` 且 `ateng.cloud.traffic.nacos.enabled=true` 时激活 |
 | `AtengTrafficFeignAutoConfiguration` | 自动装配类 | Feign 出站流量染色拦截器独立自动装配 | 存在 `feign.RequestInterceptor` 且缺失全量 Feign 拦截器时激活 |
 | `AtengTrafficEnvironmentPostProcessor` | 环境后置处理器 | 预设客户端实例缓存 `cache-ttl` 至 `3s` 并解耦 Nacos 默认客户端 Supplier | 声明于 `EnvironmentPostProcessor.imports`（兼容 Spring Boot 3.3 于 `spring.factories` 仅保留该条目），`@AutoConfiguration` 收敛于 `AutoConfiguration.imports` |
@@ -131,7 +131,8 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    Req["东西向服务调用请求<br>(RestClient / RestTemplate / Feign / WebClient)"] --> L1["第一层: 业务灰度版本隔离级<br>(TrafficTagServiceInstanceListSupplier)"]
+    Req["东西向服务调用请求<br>(RestClient / RestTemplate / Feign / WebClient)"] --> L0["前置协议剥离防线<br>(NonHttpDubboServiceInstanceListSupplier, 可选)"]
+    L0 -->|"剔除纯 Dubbo RPC 实例 (含第三方 HTTP 零误杀)"| L1["第一层: 业务灰度版本隔离级<br>(TrafficTagServiceInstanceListSupplier)"]
     L1 -->|"精准匹配 metadata.tag"| GrayPool["灰度实例池 (v2/v3)"]
     L1 -->|"无 tag 或非保护目标平滑回退"| BasePool["基线实例池 (default)"]
     L1 -->|"命中严格隔离且缺失实例"| FailFast["4210 异常阻断 (STRICT_LANE_BLOCK)"]
@@ -144,7 +145,7 @@ flowchart TD
     L3 --> Target["最终选定服务实例<br>(ServiceInstance)"]
 ```
 
-- **调度优先级**：业务灰度版本隔离级 优先于 拓扑机房亲和级，拓扑亲和级 优先于 实例预热平滑加权级；
+- **调度优先级**：前置协议剥离防线（`NonHttpDubboServiceInstanceListSupplier`，基于 `context.getClassLoader()` 动态探测并在缺失 `ateng-cloud-nacos` 时安全直通降级）先于业务灰度版本隔离级，业务灰度版本隔离级优先于拓扑机房亲和级，拓扑亲和级优先于实例预热平滑加权级；防止全灰度 HTTP 实例与未染色 Dubbo 实例共存时误将 Dubbo 选作基线节点或干扰 `strict-lane` 阻断判定；
 - **本地缓存收敛**：`AtengTrafficEnvironmentPostProcessor` 通过 `EnvironmentPostProcessor.imports` 与 `spring.factories`（Spring Boot 3.3 `EnvironmentPostProcessorApplicationListener` 兼容保留）预设客户端实例缓存 `cache-ttl` 为 `3s`，消除实例滚动上下线时的调度盲区；全部 `@AutoConfiguration` 严格收敛于 `AutoConfiguration.imports`。
 
 ### 2.3 跨跳泳道穿透保持时序图 (Lane Continuity)
@@ -980,6 +981,7 @@ curl -X POST "http://localhost:8080/actuator/traffic/simulate" \
 3. **全局严格隔离 vs 细粒度严格隔离选型**：`strict-lane: true` 会保护所有下游调用，一旦基础中间件服务未发版灰度实例即引发 `4210` 阻断；推荐生产仅对核心账务/下单服务或核心压测标签配置 `strict-lane-services` 与 `strict-lane-tags`，兼顾防脏写与全链平滑降级。
 4. **三级规则 `OVERWRITE` 与 `MERGE` 防误覆盖**：默认 `OVERWRITE` 模式下，只要 Nacos 推送了非空应用或全局规则 JSON，本地 YAML 中的 `ateng.cloud.traffic.rules` 将让位不再参与评估；若期望本地固定基线分流规则与 Nacos 动态灰度规则长期并存，需显式设置 `nacos.merge-strategy: MERGE` 并规划好 `priority` 数值区间。
 5. **100 桶一致性哈希调优**：同一业务放量演化从 `percentage: 20` 升级至 `percentageRange: [0, 50)` 时请保持 `hashKeySource` 与 `hashKeyName` 不变，确保既有灰度用户 100% 平滑留存。
+6. **HTTP 与 Dubbo 同名共存 Nacos 协议隔离**：当东西向调用目标同时存在同名注册的 Spring Cloud HTTP 实例与 Dubbo 应用级 RPC 实例时，请确保引入 `ateng-cloud-nacos` 并保持默认 `ateng.cloud.nacos.loadbalancer.exclude-non-http-dubbo-instances=true`，避免全灰度 HTTP 场景下将未染色 Dubbo 实例误判为基线节点或干扰 `strict-lane` 判定。
 
 ---
 
@@ -1037,7 +1039,7 @@ ateng:
 
 ## 9. Sample-First 全真回归验证索引
 
-本模块文档所有 Java 示例、YAML 配置与调用轨迹均 1:1 逆向提取自已跑通的场景样例工程 [sample-cloud-traffic-gray](../ateng-cloud-samples/sample-cloud-traffic-gray/README.md)，并受以下 19 项离线全真集成测试（`SampleCloudTrafficIntegrationTest` 18 项 + `CustomTrafficRuleProviderIntegrationTest` 1 项）、`ateng-cloud-traffic` 170 项单元测试及 [sample-cloud-smoke-test](../ateng-cloud-samples/sample-cloud-smoke-test/README.md) 冒烟测试同步守护：
+本模块文档所有 Java 示例、YAML 配置与调用轨迹均 1:1 逆向提取自已跑通的场景样例工程 [sample-cloud-traffic-gray](../ateng-cloud-samples/sample-cloud-traffic-gray/README.md)，并受以下 19 项离线全真集成测试（`SampleCloudTrafficIntegrationTest` 18 项 + `CustomTrafficRuleProviderIntegrationTest` 1 项）、`ateng-cloud-traffic` 173 项单元测试及 [sample-cloud-smoke-test](../ateng-cloud-samples/sample-cloud-smoke-test/README.md) 冒烟测试同步守护：
 
 | 编号 | 测试用例名称 | 核心验证场景与断言依据 |
 | :---: | :--- | :--- |

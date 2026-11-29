@@ -1,7 +1,9 @@
 package io.github.atengk.cloud.dubbo.autoconfigure;
 
 import io.github.atengk.cloud.dubbo.overload.DubboOverloadMetrics;
+import io.github.atengk.cloud.dubbo.properties.AtengDubboApplicationProperties;
 import io.github.atengk.cloud.dubbo.properties.AtengDubboProperties;
+import io.github.atengk.cloud.dubbo.support.DubboNacosCoexistenceDiagnostics;
 import io.github.atengk.cloud.dubbo.support.DubboPropertiesHolder;
 import io.github.atengk.cloud.dubbo.support.DubboSlowCallMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -11,6 +13,7 @@ import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.ConsumerConfig;
 import org.apache.dubbo.config.ProtocolConfig;
 import org.apache.dubbo.config.ProviderConfig;
+import org.apache.dubbo.config.RegistryConfig;
 import org.apache.dubbo.config.spring.context.config.DubboConfigBeanCustomizer;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
@@ -28,6 +31,8 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
+import org.springframework.core.env.Environment;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 
 /**
@@ -55,15 +60,18 @@ public class AtengDubboAutoConfiguration {
     }
 
     /**
-     * 注册 Dubbo 配置对象定制器，为 Consumer、Provider、Protocol 与 Application 注入生产安全基线默认值
+     * 注册 Dubbo 配置对象定制器，为 Consumer、Provider、Protocol、Application 与 Registry 注入生产安全基线默认值
      *
-     * @param properties Dubbo 配置属性
+     * @param properties          Dubbo 配置属性
+     * @param environmentProvider Spring 环境提供者（用于对齐原生 {@code dubbo.*} 显式配置）
      * @return AtengDubboConfigBeanCustomizer 实例
      */
     @Bean
     @ConditionalOnMissingBean(AtengDubboConfigBeanCustomizer.class)
-    public AtengDubboConfigBeanCustomizer atengDubboConfigBeanCustomizer(AtengDubboProperties properties) {
-        return new AtengDubboConfigBeanCustomizer(properties);
+    public AtengDubboConfigBeanCustomizer atengDubboConfigBeanCustomizer(
+            AtengDubboProperties properties,
+            ObjectProvider<Environment> environmentProvider) {
+        return new AtengDubboConfigBeanCustomizer(properties, environmentProvider.getIfAvailable());
     }
 
     /**
@@ -72,9 +80,15 @@ public class AtengDubboAutoConfiguration {
     public static class AtengDubboConfigBeanCustomizer implements DubboConfigBeanCustomizer, Ordered {
 
         private final AtengDubboProperties properties;
+        private final Environment environment;
 
         public AtengDubboConfigBeanCustomizer(AtengDubboProperties properties) {
+            this(properties, null);
+        }
+
+        public AtengDubboConfigBeanCustomizer(AtengDubboProperties properties, @Nullable Environment environment) {
             this.properties = properties;
+            this.environment = environment;
         }
 
         @Override
@@ -136,16 +150,60 @@ public class AtengDubboAutoConfiguration {
                     protocolConfig.setPayload((int) properties.getPayload().toBytes());
                 }
             } else if (dubboConfig instanceof ApplicationConfig applicationConfig) {
-                var appProps = properties.getApplication();
-                if (appProps != null) {
-                    if (applicationConfig.getRegisterMode() == null) {
-                        applicationConfig.setRegisterMode(appProps.getRegisterMode());
+                var appProps = properties != null ? properties.getApplication() : null;
+                if (!StringUtils.hasText(applicationConfig.getRegisterMode())) {
+                    String resolvedMode = resolveRegisterMode(appProps);
+                    if (StringUtils.hasText(resolvedMode)) {
+                        applicationConfig.setRegisterMode(resolvedMode);
                     }
-                    if (applicationConfig.getShutwait() == null && appProps.getShutWait() != null) {
-                        applicationConfig.setShutwait(String.valueOf(appProps.getShutWait().toMillis()));
+                }
+                if (!StringUtils.hasText(applicationConfig.getProtocol())) {
+                    String resolvedProtocol = resolveProtocolName();
+                    if (StringUtils.hasText(resolvedProtocol)) {
+                        applicationConfig.setProtocol(resolvedProtocol);
+                    }
+                }
+                if (appProps != null && applicationConfig.getShutwait() == null && appProps.getShutWait() != null) {
+                    applicationConfig.setShutwait(String.valueOf(appProps.getShutWait().toMillis()));
+                }
+            } else if (dubboConfig instanceof RegistryConfig registryConfig) {
+                if (!StringUtils.hasText(registryConfig.getRegisterMode())) {
+                    var appProps = properties != null ? properties.getApplication() : null;
+                    String resolvedMode = resolveRegisterMode(appProps);
+                    if (StringUtils.hasText(resolvedMode)) {
+                        registryConfig.setRegisterMode(resolvedMode);
                     }
                 }
             }
+        }
+
+        @Nullable
+        private String resolveRegisterMode(@Nullable AtengDubboApplicationProperties appProps) {
+            if (environment != null) {
+                String nativeMode = environment.getProperty("dubbo.application.register-mode");
+                if (StringUtils.hasText(nativeMode)) {
+                    return nativeMode.trim();
+                }
+            }
+            if (appProps != null && StringUtils.hasText(appProps.getRegisterMode())) {
+                return appProps.getRegisterMode().trim();
+            }
+            return null;
+        }
+
+        @Nullable
+        private String resolveProtocolName() {
+            if (environment != null) {
+                String nativeProtocol = environment.getProperty("dubbo.protocol.name");
+                if (StringUtils.hasText(nativeProtocol)) {
+                    return nativeProtocol.trim();
+                }
+            }
+            if (properties != null && properties.getProtocol() != null
+                    && StringUtils.hasText(properties.getProtocol().getName())) {
+                return properties.getProtocol().getName().trim();
+            }
+            return null;
         }
 
         @Override
@@ -210,6 +268,30 @@ public class AtengDubboAutoConfiguration {
             applyBaselineToApplicationModel(properties);
             applySerializeSecurityAllowlist(properties);
         };
+    }
+
+    /**
+     * 注册 Dubbo 与 Spring Cloud Nacos Discovery 同名共存启动诊断防线
+     *
+     * @param properties                Dubbo 配置属性
+     * @param environmentProvider       Spring 环境提供者
+     * @param applicationConfigProvider Dubbo 应用配置提供者
+     * @param registryConfigProvider    Dubbo 注册中心配置提供者
+     * @return DubboNacosCoexistenceDiagnostics 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean(DubboNacosCoexistenceDiagnostics.class)
+    public DubboNacosCoexistenceDiagnostics dubboNacosCoexistenceDiagnostics(
+            AtengDubboProperties properties,
+            ObjectProvider<Environment> environmentProvider,
+            ObjectProvider<ApplicationConfig> applicationConfigProvider,
+            ObjectProvider<RegistryConfig> registryConfigProvider) {
+        return new DubboNacosCoexistenceDiagnostics(
+                properties,
+                environmentProvider.getIfAvailable(),
+                applicationConfigProvider,
+                registryConfigProvider
+        );
     }
 
     /**

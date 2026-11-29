@@ -182,6 +182,13 @@ public class AtengNacosProperties {
     }
 
     /**
+     * 判断负载均衡是否自动过滤同名服务下非 HTTP 的纯 Dubbo 应用级实例
+     */
+    public boolean isExcludeNonHttpDubboInstances() {
+        return loadbalancer == null || loadbalancer.isExcludeNonHttpDubboInstances();
+    }
+
+    /**
      * 实例元数据增强属性
      */
     public static class MetadataProperties {
@@ -492,6 +499,11 @@ public class AtengNacosProperties {
         private boolean clientSupplierEnabled = true;
 
         /**
+         * 是否自动过滤 Nacos 同名服务下非 HTTP 的纯 Dubbo 应用级实例（默认 true，向后兼容）
+         */
+        private boolean excludeNonHttpDubboInstances = true;
+
+        /**
          * 节点自适应资源加权调度配置
          */
         @NestedConfigurationProperty
@@ -535,6 +547,14 @@ public class AtengNacosProperties {
 
         public void setClientSupplierEnabled(boolean clientSupplierEnabled) {
             this.clientSupplierEnabled = clientSupplierEnabled;
+        }
+
+        public boolean isExcludeNonHttpDubboInstances() {
+            return excludeNonHttpDubboInstances;
+        }
+
+        public void setExcludeNonHttpDubboInstances(boolean excludeNonHttpDubboInstances) {
+            this.excludeNonHttpDubboInstances = excludeNonHttpDubboInstances;
         }
 
         public AdaptiveWeightProperties getAdaptiveWeight() {

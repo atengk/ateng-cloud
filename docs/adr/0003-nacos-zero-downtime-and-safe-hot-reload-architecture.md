@@ -41,6 +41,7 @@
    - **同机房亲和优先**：优先向同可用区（Zone）健康实例路由流量，本区无可用节点时平滑跨区容灾降级；
    - **静态基准权重常驻与平滑加权预热算法**：始终消费实例 `nacos.weight` 基准权重，并在开启预热时结合 `startup-time` 与 `warmup-duration` 采用“连续线性升权（$\text{floorRatio} + (1.0 - \text{floorRatio}) \times (\text{uptime} / \text{warmupDuration})$）+ 10% 底噪保底权重”计算实时有效权重，通过 Nginx 平滑加权轮询（SWRR）调度；当所有候选实例有效权重完全相等时自动极速退化为均匀轮询；
    - **基于节点自身资源的自适应动态加权 (Adaptive Resource Weighting)**：对外提供 `InstanceWeightCalculator` SPI 扩展点，支持结合实例自身 CPU/内存等过载指标进行阶梯阻尼平滑降权（5s~10s 低频采样 + $\pm 15\%$ 防抖），并在全集群过载时触发安全熔断保底退化为均匀轮询，严防雪崩。
+   - **非 HTTP 纯 Dubbo 应用级实例协议剥离防线 (`Non-HTTP Dubbo Instance Guard`)**：当同一微服务沿用相同应用名向 Nacos 同时注册 Spring Cloud HTTP 实例与 Apache Dubbo 3 应用级 RPC 实例时，负载均衡默认开启 `ateng.cloud.nacos.loadbalancer.exclude-non-http-dubbo-instances=true`（支持显式关闭以向后兼容）；由无状态 `NonHttpDubboInstanceGuard` 与前置 `NonHttpDubboServiceInstanceListSupplier`（并在 `ZonePreferenceServiceInstanceListSupplier` 保留纵深防线）协同识别：`preserved.register.source`（忽略大小写）非 `SPRING_CLOUD` 且元数据包含 `dubbo.metadata-service.url-params`、`dubbo.endpoints`、`dubbo.metadata.revision`、`dubbo.metadata.storage-type` 或 `dubbo.metadata-service.urls` 非空白值时判定为纯 Dubbo 实例并剔除（不带 `preserved.register.source` 的第三方或手工普通 HTTP 实例绝不误杀）；全过滤为空时严格 Fail-Closed 返回空列表并记录清晰告警日志，绝不向 Dubbo 端口误投 HTTP 流量；`NacosTemplate` 与 `ZoneAffinityInstanceFilter` 维持原始全量可见性不变。
 
 6. **长连接通信事件总线 (Connection Event Bus)**：
    - 注册底层 Nacos 原生 gRPC `ConnectionEventListener`，在断开或重连时向 Spring 上下文广播强类型 `NacosConnectionEvent`（封装 `NAMING`/`CONFIG` 模块标识、`CONNECTED`/`DISCONNECTED` 状态与远端地址）；

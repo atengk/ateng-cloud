@@ -2,6 +2,7 @@ package io.github.atengk.cloud.dubbo.autoconfigure;
 
 import io.github.atengk.cloud.dubbo.overload.DubboOverloadMetrics;
 import io.github.atengk.cloud.dubbo.properties.AtengDubboProperties;
+import io.github.atengk.cloud.dubbo.support.DubboNacosCoexistenceDiagnostics;
 import io.github.atengk.cloud.dubbo.support.DubboPropertiesHolder;
 import io.github.atengk.cloud.dubbo.support.DubboSlowCallMetrics;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -10,6 +11,7 @@ import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.ConsumerConfig;
 import org.apache.dubbo.config.ProtocolConfig;
 import org.apache.dubbo.config.ProviderConfig;
+import org.apache.dubbo.config.RegistryConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -20,6 +22,7 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.util.unit.DataSize;
 
 import java.time.Duration;
@@ -55,6 +58,7 @@ class AtengDubboAutoConfigurationTest {
                     assertThat(context).hasSingleBean(DubboOverloadMetrics.class);
                     assertThat(context).hasSingleBean(DubboSlowCallMetrics.class);
                     assertThat(context).hasBean("atengDubboApplicationConfigCustomizer");
+                    assertThat(context).hasSingleBean(DubboNacosCoexistenceDiagnostics.class);
 
                     AtengDubboProperties properties = context.getBean(AtengDubboProperties.class);
                     assertThat(properties.isEnabled()).isTrue();
@@ -264,7 +268,47 @@ class AtengDubboAutoConfigurationTest {
         ApplicationConfig applicationConfig = new ApplicationConfig();
         customizer.customize("applicationConfig", applicationConfig);
         assertThat(applicationConfig.getRegisterMode()).isEqualTo("instance");
+        assertThat(applicationConfig.getProtocol()).isEqualTo("tri");
         assertThat(applicationConfig.getShutwait()).isEqualTo("20000");
+
+        RegistryConfig registryConfig = new RegistryConfig();
+        customizer.customize("registryConfig", registryConfig);
+        assertThat(registryConfig.getRegisterMode()).isEqualTo("instance");
+    }
+
+    @Test
+    @DisplayName("AtengDubboConfigBeanCustomizer: 不覆盖显式 Config 且协同对齐原生 Environment 配置")
+    void testCustomizeRespectsExplicitAndNativeProperties() {
+        AtengDubboProperties defaultProps = new AtengDubboProperties();
+        MockEnvironment nativeEnv = new MockEnvironment()
+                .withProperty("dubbo.protocol.name", "dubbo")
+                .withProperty("dubbo.application.register-mode", "interface");
+
+        AtengDubboAutoConfiguration.AtengDubboConfigBeanCustomizer customizer =
+                new AtengDubboAutoConfiguration.AtengDubboConfigBeanCustomizer(defaultProps, nativeEnv);
+
+        // 1. 当用户通过原生 dubbo.* 配置时，协同对齐原生值而非强行回退 tri / instance
+        ApplicationConfig appFromNativeEnv = new ApplicationConfig();
+        customizer.customize("applicationConfig", appFromNativeEnv);
+        assertThat(appFromNativeEnv.getProtocol()).isEqualTo("dubbo");
+        assertThat(appFromNativeEnv.getRegisterMode()).isEqualTo("interface");
+
+        RegistryConfig regFromNativeEnv = new RegistryConfig();
+        customizer.customize("registryConfig", regFromNativeEnv);
+        assertThat(regFromNativeEnv.getRegisterMode()).isEqualTo("interface");
+
+        // 2. 用户在 Bean 上显式设置时绝不覆写
+        ApplicationConfig explicitApp = new ApplicationConfig();
+        explicitApp.setProtocol("hessian");
+        explicitApp.setRegisterMode("all");
+        customizer.customize("explicitApp", explicitApp);
+        assertThat(explicitApp.getProtocol()).isEqualTo("hessian");
+        assertThat(explicitApp.getRegisterMode()).isEqualTo("all");
+
+        RegistryConfig explicitReg = new RegistryConfig();
+        explicitReg.setRegisterMode("all");
+        customizer.customize("explicitReg", explicitReg);
+        assertThat(explicitReg.getRegisterMode()).isEqualTo("all");
     }
 
     @Test

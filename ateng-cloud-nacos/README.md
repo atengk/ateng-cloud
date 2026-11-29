@@ -32,7 +32,9 @@
 | `NacosConnectionEvent` | 领域事件类 | 描述 Nacos gRPC 长连接连接、断开与重连恢复的应用事件 | 包含通信模块、连接状态、服务端地址与客户端名 |
 | `AtengNacosLoadBalancerAutoConfiguration` | 负载均衡装配类 | 客户端负载均衡自动装配入口，注册 `@LoadBalancerClients` 与 `AdaptiveInstanceWeightCalculator` | 条件装配于 `LoadBalancerClientFactory` 与配置开关 |
 | `AtengNacosLoadBalancerClientConfiguration` | 子上下文配置类 | 为每个微服务客户端子上下文装配 `ZonePreferenceServiceInstanceListSupplier` 与 `NacosWarmupLoadBalancer` | 每服务独立隔离 |
-| `ZonePreferenceServiceInstanceListSupplier` | 负载均衡提供者 | 实现同机房（Zone Affinity）优先路由（`ateng.cloud.nacos.zone` / `spring.cloud.loadbalancer.zone`），本区全宕平滑降级全集群 | 装饰底层 `ServiceInstanceListSupplier` |
+| `NonHttpDubboInstanceGuard` | 负载均衡协议防卫 | 依据实例元数据特征与注册来源识别并剥离 Nacos 同名服务下非 HTTP 纯 Dubbo 应用级 RPC 实例，全过滤为空时 Fail-Closed 返回空列表 | 默认开启（`exclude-non-http-dubbo-instances=true`），不误杀第三方普通 HTTP 实例 |
+| `NonHttpDubboServiceInstanceListSupplier` | 负载均衡前置提供者 | 挂载于网关/流量治理 `Caching` 与灰度隔离层之间，前置剥离纯 Dubbo 实例防误选为基线节点 | 装饰底层 `ServiceInstanceListSupplier` |
+| `ZonePreferenceServiceInstanceListSupplier` | 负载均衡提供者 | 实现非 HTTP Dubbo 实例剔除、动态权重/健康状态筛选与同机房（Zone Affinity）优先路由，本区全宕平滑降级全集群 | 装饰底层 `ServiceInstanceListSupplier` |
 | `NacosWarmupLoadBalancer` | 负载均衡选择器 | 融合 `nacos.weight` 静态权重、60s 线性预热、自适应负载均衡与全集群过载熔断的平滑加权轮询器 | 等权且大于 0 自动退化为均匀轮询 |
 | `InstanceWeightCalculator` | 扩展点 SPI | 候选实例有效权重介入、过载判定与动态调谐扩展点 | `@FunctionalInterface`，标配 `@ConditionalOnMissingBean` |
 | `AdaptiveInstanceWeightCalculator` | 动态加权器 | 基于节点 CPU/内存系统负载的自适应阶梯阻尼平滑降权计算器 | 条件装配于 `adaptive-weight.enabled=true` |
@@ -109,6 +111,7 @@
 | `ateng.cloud.nacos.config.enforce-bean-immutability` | `boolean` | `true` | 是否强制开启业务单例不可变性守卫（严禁 `@RefreshScope` 滥用） |
 | `ateng.cloud.nacos.loadbalancer.enabled` | `boolean` | `true` | 是否激活 Nacos 客户端负载均衡增强 |
 | `ateng.cloud.nacos.loadbalancer.client-supplier-enabled` | `boolean` | `true` | 是否在客户端子上下文中激活默认服务实例提供者（网关场景可关闭让位上层链） |
+| `ateng.cloud.nacos.loadbalancer.exclude-non-http-dubbo-instances` | `boolean` | `true` | 是否在负载均衡链路自动过滤 Nacos 同名服务下非 HTTP 的纯 Dubbo 应用级实例 |
 | `ateng.cloud.nacos.loadbalancer.zone-affinity` | `boolean` | `true` | 是否开启同机房可用区（Zone Affinity）优先调度 |
 | `ateng.cloud.nacos.loadbalancer.warmup` | `boolean` | `true` | 是否开启平滑启动预热（Startup Preheating）加权调度 |
 | `ateng.cloud.nacos.loadbalancer.warmup-floor-weight-ratio` | `double` | `0.10` | 启动预热期间保底底噪权重比例（10%） |
@@ -1011,6 +1014,47 @@ public Result<Double> calculateWeight(
 
 ---
 
+### 5.4 同名服务下非 HTTP 纯 Dubbo 应用级实例协议剥离防线
+
+当业务微服务沿用同一应用名（`spring.application.name` 与 `dubbo.application.name` 同名）向 Nacos 同时注册 Spring Cloud HTTP Web 实例与 Apache Dubbo 3 应用级 RPC 实例（默认端口 `50051`）时，`NonHttpDubboInstanceGuard` 在 Spring Cloud LoadBalancer 链路中自动剔除纯 Dubbo RPC 实例，杜绝网关或 Feign/RestClient 将 HTTP 流量误投递至 Triple RPC 端口。
+
+#### 本特性专属 YAML 配置片段
+
+```yaml
+ateng:
+  cloud:
+    nacos:
+      loadbalancer:
+        enabled: true # 是否激活 Nacos 客户端负载均衡增强
+        exclude-non-http-dubbo-instances: true # 默认开启：自动过滤同名服务下非 HTTP 纯 Dubbo 应用级实例（支持设为 false 兼容关闭）
+```
+
+#### 实战业务代码示例 (逆向提取自 Sample 与协议剥离门面)
+
+```java
+// 1. 业务入口正常发起 LoadBalancer 选址，框架自动前置剥离纯 Dubbo 实例（摘自 NacosLoadBalancerController）
+@GetMapping("/choose")
+public Result<InstanceVO> chooseInstance(@RequestParam(defaultValue = "sample-cloud-nacos") String serviceName) {
+    LoadBalancerClient loadBalancerClient = loadBalancerClientProvider.getIfAvailable();
+    if (loadBalancerClient == null) {
+        return Result.success(null);
+    }
+    ServiceInstance chosen = loadBalancerClient.choose(serviceName);
+    return Result.success(chosen != null ? InstanceVO.fromServiceInstance(chosen) : null);
+}
+
+// 2. 自定义扩展或巡检场景按需显式调用无状态门面 NonHttpDubboInstanceGuard
+List<ServiceInstance> httpInstances = NonHttpDubboInstanceGuard.filterHttpInstances(rawInstances, "order-service");
+```
+
+#### 容灾与边界机制说明
+
+- **精准协议识别不误杀**：仅当实例元数据包含 `dubbo.metadata-service.url-params`、`dubbo.endpoints`、`dubbo.metadata.revision`、`dubbo.metadata.storage-type` 或 `dubbo.metadata-service.urls` 任意一项非空白特征键，**且** `preserved.register.source`（忽略大小写）不等于 `SPRING_CLOUD` 时判定为纯 Dubbo 应用级实例；对未携带 `preserved.register.source` 的第三方或手工注册普通 HTTP 实例**绝不误杀**；
+- **全过滤为空严格 Fail-Closed**：若目标服务名下仅注册了纯 Dubbo 实例而无任何 HTTP 实例，过滤后严格返回空列表并输出含 `serviceId` 与剔除数量的 `WARN` 日志，绝不回退路由至 Dubbo RPC 端口；
+- **运维门面全量可见性隔离**：该过滤仅作用于 Spring Cloud LoadBalancer HTTP 路由链路；`NacosTemplate` 与 `ZoneAffinityInstanceFilter` 继续保留对 Nacos 原始全量实例的查询能力，不影响集群运维巡检。
+
+---
+
 ## 6. 全维可观测性与健康自检
 
 ### 6.1 Actuator `/actuator/nacosService` 专属运维端点
@@ -1192,6 +1236,8 @@ ateng:
    - 使用 Nacos 3.x 服务端时，原生已默认关闭旧版 HTTP v1 运维 OpenAPI；`NacosTemplate` 对部分遗留运维接口出现 501 / `no such api` 时已自动附带 `nacos-api-legacy-adapter` 插件指引，常规实例注册、发现、配置监听全量基于稳定 gRPC 长连接运行不受影响。
 8. **网关集成时关闭重复客户端实例提供者**：
    - 在 `ateng-cloud-gateway` 等引入自定义全链路灰度责任链的响应式网关场景，建议配置 `ateng.cloud.nacos.loadbalancer.client-supplier-enabled=false`，避免与上层复合灰度 `ServiceInstanceListSupplier` 发生重复过滤或包装冲突。
+9. **HTTP 与 Dubbo 同名共存 Nacos 时的协议防混路由**：
+   - 若同一服务沿用相同 `spring.application.name` 与 `dubbo.application.name` 注册到 Nacos 同一分组，请保持默认开启 `ateng.cloud.nacos.loadbalancer.exclude-non-http-dubbo-instances=true`（或在 Dubbo 侧改用 `register-mode=interface` / 独立应用名），严禁在未开启防线时直接将 HTTP 流量路由至混杂实例池。
 
 ---
 
@@ -1216,6 +1262,7 @@ ateng:
       loadbalancer:
         enabled: true                        # 是否激活 Nacos 客户端负载均衡增强
         client-supplier-enabled: true        # 是否在客户端子上下文中激活默认服务实例提供者
+        exclude-non-http-dubbo-instances: true # 是否自动过滤同名服务下非 HTTP 的纯 Dubbo 应用级实例
         zone-affinity: true                  # 是否开启同机房可用区（Zone Affinity）优先调度
         warmup: true                         # 是否开启平滑启动预热（Startup Preheating）加权调度
         warmup-floor-weight-ratio: 0.10      # 启动预热期间保底底噪权重比例 (10%)
@@ -1263,5 +1310,5 @@ ateng:
 ## 9. 物理排版与代码全真验证
 
 - **样例沙箱锚定**：上述代码与配置片段 100% 逆向提取自 [`sample-cloud-nacos`](../ateng-cloud-samples/sample-cloud-nacos) 真实运行工程。
-- **核心模块单元测试覆盖**：覆盖 `NacosTemplateTest`（三维坐标服务发现、`Class<T>` / `TypeReference<T>` 配置与订阅重载、空集群降级、上下文隔离、权重非法边界 Fail-Fast）、`NacosContextBarrierTest`、`NacosConfigParserTest`、`NacosConfigRefreshEngineTest`（JSR-303 校验拦截与因果链）、`NacosWarmupLoadBalancerTest`（含关闭预热与自适应开关后 `nacos.weight` 静态基准权重常驻与 SWRR 序列验证）等全部 28 个测试类。
+- **核心模块单元测试覆盖**：覆盖 `NacosTemplateTest`（三维坐标服务发现、`Class<T>` / `TypeReference<T>` 配置与订阅重载、空集群降级、上下文隔离、权重非法边界 Fail-Fast）、`NacosContextBarrierTest`、`NacosConfigParserTest`、`NacosConfigRefreshEngineTest`（JSR-303 校验拦截与因果链）、`NacosWarmupLoadBalancerTest`（含关闭预热与自适应开关后 `nacos.weight` 静态基准权重常驻与 SWRR 序列验证）与 `NonHttpDubboInstanceGuardTest` 等全部 28 个测试类。
 - **样例工程端到端覆盖**：端到端全量验证于 [`SampleCloudNacosApplicationTest`](../ateng-cloud-samples/sample-cloud-nacos/src/test/java/io/github/atengk/cloud/sample/nacos/SampleCloudNacosApplicationTest.java)（16 个双模自适应全容器场景，覆盖配置密文解密、单条/多级 `TypeReference` 风控规则订阅与 `ValidList` 校验拦截、三维 `(serviceName, groupName, clusters)` 发现路由、OrderConfig JSR-303 校验失败联动 `SafeConfigRefreshFailureEvent`、`/actuator/nacosService` 与 `nacos.config.refresh.failure` 计数、双阶段优雅排空以及自适应加权算法）。

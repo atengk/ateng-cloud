@@ -13,7 +13,7 @@ _Avoid_: 灰度标识, 环境参数, 分组标签, 流量头
 _Avoid_: 灰度集群, 虚拟环境, 隔离分组
 
 **Three-Tier Routing Chain**:
-按照「业务版本隔离（Traffic Tag）➔ 拓扑机房亲和（Zone Preference）➔ 启动平滑预热加权（Warmup Weight）」严格时序级联执行的 Spring Cloud LoadBalancer 复合调度责任链。
+按照「前置协议剥离防线（Non-HTTP Dubbo Instance Guard）➔ 业务版本隔离（Traffic Tag）➔ 拓扑机房亲和（Zone Preference）➔ 启动平滑预热加权（Warmup Weight）」严格时序级联执行的 Spring Cloud LoadBalancer 复合调度责任链。
 _Avoid_: 负载均衡过滤器, 实例选择器链, 级联路由
 
 **Lane Continuity**:

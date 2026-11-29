@@ -137,6 +137,76 @@ class ZonePreferenceServiceInstanceListSupplierTest {
         assertThat(supplier.resolveTargetZone()).isEqualTo("hangzhou-az1");
     }
 
+    @Test
+    @DisplayName("非 HTTP Dubbo 过滤：默认剔除混入的 Dubbo Triple 实例并保留 Spring Cloud 与第三方普通 HTTP 实例")
+    void testExcludeNonHttpDubboInstancesDefaultAndPreserveThirdPartyHttp() {
+        AtengNacosProperties properties = new AtengNacosProperties();
+        properties.setZone("beijing-az1");
+
+        ServiceInstance springCloudHttp = createInstanceWithExtraMeta("http-sc", "192.168.1.10", 8080,
+                "beijing-az1", 1.0, true, Map.of("preserved.register.source", "SPRING_CLOUD"));
+        ServiceInstance plainHttp = createInstanceWithExtraMeta("http-plain", "192.168.1.11", 8081,
+                "beijing-az1", 1.0, true, Collections.emptyMap());
+        ServiceInstance dubboTriple = createInstanceWithExtraMeta("dubbo-tri", "192.168.1.12", 50051,
+                "beijing-az1", 1.0, true, Map.of(
+                        "dubbo.endpoints", "[{\"port\":50051,\"protocol\":\"tri\"}]",
+                        "dubbo.metadata.revision", "rev-1"
+                ));
+
+        List<ServiceInstance> candidates = List.of(springCloudHttp, plainHttp, dubboTriple);
+        ZonePreferenceServiceInstanceListSupplier supplier = new ZonePreferenceServiceInstanceListSupplier(
+                new StubServiceInstanceListSupplier("order-service", candidates),
+                properties);
+
+        List<ServiceInstance> result = supplier.filterByZone(candidates);
+        assertThat(result)
+                .extracting(ServiceInstance::getInstanceId)
+                .containsExactlyInAnyOrder("http-sc", "http-plain");
+    }
+
+    @Test
+    @DisplayName("非 HTTP Dubbo 过滤：全为纯 Dubbo 实例时返回空列表，关闭开关时保持不过滤回退")
+    void testExcludeNonHttpDubboInstancesFailClosedAndDisabledToggle() {
+        ServiceInstance dubboTriple = createInstanceWithExtraMeta("dubbo-tri", "192.168.1.12", 50051,
+                "beijing-az1", 1.0, true, Map.of(
+                        "dubbo.metadata-service.url-params", "{\"protocol\":\"tri\"}",
+                        "dubbo.metadata.storage-type", "local"
+                ));
+        ServiceInstance springCloudHttp = createInstanceWithExtraMeta("http-sc", "192.168.1.10", 8080,
+                "beijing-az1", 1.0, true, Map.of("preserved.register.source", "SPRING_CLOUD"));
+
+        // 1. 仅有纯 Dubbo 实例 -> 返回空列表
+        AtengNacosProperties enabledProps = new AtengNacosProperties();
+        enabledProps.setZone("beijing-az1");
+        ZonePreferenceServiceInstanceListSupplier enabledSupplier = new ZonePreferenceServiceInstanceListSupplier(
+                new StubServiceInstanceListSupplier("order-service", List.of(dubboTriple)),
+                enabledProps);
+        assertThat(enabledSupplier.filterByZone(List.of(dubboTriple))).isEmpty();
+
+        // 2. excludeNonHttpDubboInstances=false -> 保留不过滤回退
+        AtengNacosProperties disabledProps = new AtengNacosProperties();
+        disabledProps.setZone("beijing-az1");
+        disabledProps.getLoadbalancer().setExcludeNonHttpDubboInstances(false);
+        ZonePreferenceServiceInstanceListSupplier disabledSupplier = new ZonePreferenceServiceInstanceListSupplier(
+                new StubServiceInstanceListSupplier("order-service", List.of(springCloudHttp, dubboTriple)),
+                disabledProps);
+        assertThat(disabledSupplier.filterByZone(List.of(springCloudHttp, dubboTriple)))
+                .extracting(ServiceInstance::getInstanceId)
+                .containsExactlyInAnyOrder("http-sc", "dubbo-tri");
+    }
+
+    private ServiceInstance createInstanceWithExtraMeta(String id, String host, int port, String zone,
+                                                        double weight, boolean healthy,
+                                                        Map<String, String> extraMeta) {
+        Map<String, String> metadata = new HashMap<>(extraMeta);
+        if (zone != null) {
+            metadata.put("zone", zone);
+        }
+        metadata.put("nacos.weight", String.valueOf(weight));
+        metadata.put("nacos.healthy", String.valueOf(healthy));
+        return new DefaultServiceInstance(id, "order-service", host, port, false, metadata);
+    }
+
     private ServiceInstance createInstance(String id, String host, int port, String zone, double weight, boolean healthy) {
         Map<String, String> metadata = new HashMap<>();
         if (zone != null) {

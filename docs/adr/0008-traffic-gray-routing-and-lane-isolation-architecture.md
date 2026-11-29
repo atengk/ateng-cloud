@@ -28,9 +28,9 @@
    - 接入 `ateng-boot-core` 的 `AsyncContextSnapshotProvider` SPI 与 TTL，实现异步线程池任务 100% 上下文穿透；在 Filter 出口处的 `finally` 块中强制执行幂等清理，彻底杜绝线程复用污染。
 3. **Spring Cloud LoadBalancer 三层复合责任链调度 (Three-Tier Routing Chain)**：
    - 实现 `TrafficTagServiceInstanceListSupplier` 实例过滤器；
-   - 与 Nacos 同机房亲和及平滑启动预热构成严格的三层调度责任链：
-     `TrafficTagServiceInstanceListSupplier` (灰度版本隔离) ➔ `ZonePreferenceServiceInstanceListSupplier` (机房亲和) ➔ `NacosWarmupLoadBalancer` (平滑预热加权轮询)；
-   - 业务版本隔离级优先于物理机房亲和级，机房亲和级优先于启动预热加权级。
+   - 与 Nacos 前置协议剥离防线、同机房亲和及平滑启动预热构成严格嵌套的复合调度责任链：
+     `DiscoveryClient` ➔ `Caching(3s)` ➔ `NonHttpDubboServiceInstanceListSupplier` (协议剥离防线，可选 Nacos 依赖存在时激活) ➔ `TrafficTagServiceInstanceListSupplier` (灰度版本隔离) ➔ `ZonePreferenceServiceInstanceListSupplier` (机房亲和) ➔ `NacosWarmupLoadBalancer` (平滑预热加权轮询)；
+   - 在 `Caching` 与 `TrafficTag` 之间通过 `context.getClassLoader()` 动态探测并借助内部静态 `Helper` 安全隔离挂载 `NonHttpDubboServiceInstanceListSupplier`（缺失 `ateng-cloud-nacos` 时零异常直通降级），防止东西向 Feign/RestClient/RestTemplate/WebClient 在全灰度 HTTP 实例与未染色 Dubbo 实例共存场景下将 Dubbo 误选为基线节点或干扰严格泳道隔离判定；协议剥离防线优先于业务版本隔离级，业务版本隔离级优先于物理机房亲和级，机房亲和级优先于启动预热加权级。
 4. **轻量内聚规则引擎与一致性哈希粘性切流 (Sticky Hash & Lightweight Matcher)**：
    - 交付强类型 `TrafficRule` 与 `TrafficCondition` 模型，支持 `EXACT`、`NOT_EXACT`、`IN`、`NOT_IN`、`PREFIX`、`SUFFIX`、`CONTAINS`、`REGEX`（内建线程安全有界 LRU 预编译缓存）高效谓词；坚决杜绝引入 SpEL 等重量级脚本引擎；反向谓词（`NOT_EXACT` / `NOT_IN`）在请求缺失该字段（`null`）时按“不属于排除集合”判定为 `true`；
    - 百分比抽样基于 `MurmurHash3` 一致性哈希实现，以 **100 桶（`0 ~ 99`）** 作为单值 `percentage` 与区间 `percentageRange: [min, max)` 的统一基准空间，支持指定 hash 依据（userId、IP、Cookie、Header、Query），确保从单值放量演进为多金丝雀分桶时 100% 零横跳且与 `/actuator/traffic/simulate` 的 `hashBucket` 完全自洽。

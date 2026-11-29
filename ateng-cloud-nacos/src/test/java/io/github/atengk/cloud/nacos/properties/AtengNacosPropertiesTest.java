@@ -61,6 +61,10 @@ class AtengNacosPropertiesTest {
         // 默认监控指标配置
         AtengNacosProperties.MetricsProperties metrics = props.getMetrics();
         assertThat(metrics.isEnabled()).isTrue();
+
+        // 默认负载均衡防线开关
+        assertThat(props.getLoadbalancer().isExcludeNonHttpDubboInstances()).isTrue();
+        assertThat(props.isExcludeNonHttpDubboInstances()).isTrue();
     }
 
     @Test
@@ -80,6 +84,7 @@ class AtengNacosPropertiesTest {
         map.put("ateng.cloud.nacos.config.timeout", "5s");
         map.put("ateng.cloud.nacos.config.default-group", "MY_GROUP");
         map.put("ateng.cloud.nacos.config.check-on-startup", "false");
+        map.put("ateng.cloud.nacos.loadbalancer.exclude-non-http-dubbo-instances", "false");
 
         ConfigurationPropertySource source = new MapConfigurationPropertySource(map);
         Binder binder = new Binder(source);
@@ -97,5 +102,7 @@ class AtengNacosPropertiesTest {
         assertThat(props.getConfig().getTimeout()).isEqualTo(Duration.ofSeconds(5));
         assertThat(props.getConfig().getDefaultGroup()).isEqualTo("MY_GROUP");
         assertThat(props.getConfig().isCheckOnStartup()).isFalse();
+        assertThat(props.getLoadbalancer().isExcludeNonHttpDubboInstances()).isFalse();
+        assertThat(props.isExcludeNonHttpDubboInstances()).isFalse();
     }
 }

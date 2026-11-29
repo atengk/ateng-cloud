@@ -92,6 +92,10 @@ _Avoid_: 局部负载均衡, 客户端寻址器, 权重放大器
 协同下游节点自身系统负载（CPU/内存）与调用端选择器，在实例过载时按阶梯阻尼曲线动态调低调度权重并在全集群过载时自动兜底防雪崩的自适应保护机制。
 _Avoid_: 动态权重, 动态限流, 资源调度
 
+**Non-HTTP Dubbo Instance Guard**:
+在 Spring Cloud LoadBalancer 负载均衡链路中，依据实例元数据特征与注册来源精准识别并剥离同名 Nacos 服务下非 HTTP 的纯 Dubbo 应用级 RPC 实例的协议隔离防线，对正常 Spring Cloud 与第三方普通 HTTP 实例保持零误杀。
+_Avoid_: Dubbo过滤开关, 协议拦截器, 端口黑名单
+
 **Typed Config Subscription**:
 基于强类型 `Class<T>` 与复杂泛型 `TypeReference<T>`（集合/字典）自动反序列化、三元上下文快照隔离屏障与生命周期受管注销的动态配置编程式订阅机制。
 _Avoid_: 动态监听器, 原始回调, 字符串钩子

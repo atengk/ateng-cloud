@@ -38,7 +38,7 @@
 | `GatewayRouteRefreshListener` | 路由热更监听器 | Spring 事件监听 | 监听主配置 `spring.cloud.gateway.routes` 变更，`ReentrantLock` 守护快照并广播 `RefreshRoutesEvent` | `dynamic-route.enabled=true`（默认开启） |
 | `NacosRouteDefinitionRepository` | 动态路由仓库 | `RouteDefinitionRepository` | 监听 Nacos `gateway-routes.json`（Track A）原子更新与破损配置快照兜底，持久化卸载至 `boundedElastic` | 存在 `NacosConfigManager` 时自动装配 |
 | `GatewayRouteValidator` | 静态校验工具 | 路由校验前哨 | 校验双轨动态路由 ID 唯一性、URI 合法性、谓词/过滤器非空，非法配置抛出 `IllegalArgumentException` | 工具类直接调用 |
-| `GrayLoadBalancerClientConfiguration` | 负载均衡配置 | Client 子上下文 | 装配复合责任链：`DiscoveryClient` → `Caching(3s)` → `Gray` → `ZonePreference` → `NacosWarmupLoadBalancer` | `@LoadBalancerClients(defaultConfiguration)` |
+| `GrayLoadBalancerClientConfiguration` | 负载均衡配置 | Client 子上下文 | 装配复合责任链：`DiscoveryClient` → `Caching(3s)` → `NonHttpDubboFilter`（存在 `ateng-cloud-nacos` 时） → `Gray` → `ZonePreference` → `NacosWarmupLoadBalancer` | `@LoadBalancerClients(defaultConfiguration)` |
 | `GrayServiceInstanceListSupplier` | 灰度实例选择器 | 负载供应器 | 按 `X-Traffic-Tag` 精确匹配 Nacos `metadata.tag`；灰度全下线在 `fallback-to-default=true` 时平滑回退基线 | 默认嵌套于复合责任链 |
 | `GatewayPanoramaEndpoint` | Actuator 端点 | `@Endpoint(id = "atengGateway")` | 无锁内存快照聚合输出双轨路由、灰度负载、边缘安全、开放加签、边缘加解密五维只读报告（默认 `/actuator/atengGateway`；仅当 `endpoint.hyphenated-path=true` 时注册 `PathMapper` 映射 `/actuator/ateng-gateway`） | 存在 Actuator `@Endpoint` 类且 `endpoint.enabled=true` 时激活 |
 | `GatewayPanoramaReport` | 强类型报告 Record | 诊断数据模型 | 封装 `dynamicRoute`、`grayLoadBalancer`、`edgeSecurity`、`signGuard`、`cryptoGuard` 五维快照（敏感列表仅输出计数） | 强类型不可变 Record |
@@ -250,7 +250,7 @@ flowchart TD
     Tenant --> TrafficTag["GatewayTrafficTagFilter (-80): TrafficTagResolver 决议 X-Traffic-Tag"]
     TrafficTag --> RateLimit["GatewayRateLimitResponseFilter (-20): 429 释放原 Buffer 并转译 Result"]
 
-    RateLimit --> LBChain["复合负载均衡责任链 (Discovery -> Caching 3s -> Gray -> Zone -> NacosWarmup)"]
+    RateLimit --> LBChain["复合负载均衡责任链 (Discovery -> Caching 3s -> NonHttpDubboFilter -> Gray -> Zone -> NacosWarmup)"]
     LBChain --> RetryGuard{"AtengRetryGatewayFilterFactory: GET/HEAD TCP 建连异常?"}
     RetryGuard -- "是" --> RetryOnce["受控重试 1 次"]
     RetryGuard -- "否 (写操作 / 5xx / 读超时)" --> ForwardDownstream["直接路由转发至下游微服务"]
@@ -869,7 +869,7 @@ public TrafficTagResolver customTrafficTagResolver() {
 
 **③ 核心机制与微服务边界防御说明**：
 
-- **业务隔离优先于拓扑亲和（Gray First）**：`GrayLoadBalancerClientConfiguration` 严格按 `DiscoveryClient` → `Caching(3s)` → `GrayServiceInstanceListSupplier`（按 `X-Traffic-Tag` 过滤 Nacos `metadata.tag`）→ `ZonePreferenceServiceInstanceListSupplier`（同可用区优选）→ `NacosWarmupLoadBalancer`（冷启动预热 + SWRR 加权 + 过载自降权）嵌套。
+- **协议剥离与业务隔离优先（Protocol Guard -> Gray First）**：`GrayLoadBalancerClientConfiguration` 严格按 `DiscoveryClient` → `Caching(3s)` → `NonHttpDubboServiceInstanceListSupplier`（按 `context.getClassLoader()` 动态探测并经静态 `Helper` 隔离可选 `ateng-cloud-nacos` 依赖，缺失时零异常安全直通降级） → `GrayServiceInstanceListSupplier`（按 `X-Traffic-Tag` 过滤 Nacos `metadata.tag`） → `ZonePreferenceServiceInstanceListSupplier`（同可用区优选） → `NacosWarmupLoadBalancer`（冷启动预热 + SWRR 加权 + 过载自降权）嵌套。在全灰度 HTTP 实例与未染色纯 Dubbo 应用级实例共存场景下，前置剥离层先剔除纯 Dubbo 节点，杜绝 `GrayServiceInstanceListSupplier` 将其误选为基线实例（可通过 `ateng.cloud.nacos.loadbalancer.exclude-non-http-dubbo-instances=false` 兼容关闭）。
 - **权威防渗透染色**：当自定义 `TrafficTagResolver` 返回非空标签时，网关强制覆写下游 `X-Traffic-Tag`；返回空值时立即剥离外部客户端携带的任何伪造 `X-Traffic-Tag` 标头，保证只有受信路由规则才能进入金丝雀泳道。
 
 ---
@@ -1133,6 +1133,7 @@ void testGatewayPanoramaEndpointReturns200AndStructuredReport() {
 | 加密接口返回 HTTP 400（提示密钥版本未知/禁用、GCM 校验失败或 SPA 缺握手头） | 请求 `X-Key-Id` 对应 `keys.<keyId>.enabled=false`、客户端 AAD 拼接与 `appId\|keyId\|algorithm` 不匹配，或 `REQUEST_SESSION_KEY` 模式无体 `GET` 遗漏 `X-Encrypt-Key` | 核对启用态 `keyId` 与双端 AAD 开关一致；SPA 端对所有受保护接口（含 `GET`）统一附带 `X-Encrypt-Key` 请求头 |
 | 浏览器跨域请求后前端 JS 读取不到 `X-Signature` 或 `X-Encrypt-*` 响应头 | 跨域响应未将自定义签名与加解密响应头加入 `Access-Control-Expose-Headers` | 保持 `ateng.cloud.gateway.security-headers.enabled=true` 并确保配置有效 CORS 来源，`GatewaySecurityHeadersFilter` 将在 `beforeCommit` 阶段自动合并暴露实际已写出的安全标头 |
 | 滚动发布下游微服务时网关仍持续数秒报错连接拒绝 | 原生 Spring Cloud LoadBalancer 默认实例缓存 TTL 长达 35 秒 | 保持默认注入的 `ateng.cloud.gateway.traffic.cache-ttl: 3s` 并协同下游 `ateng-cloud-nacos` 优雅摘流停机时序 |
+| 网关转发 `lb://<service>` 偶发命中 50051 端口或报 `404` / 协议异常 | 下游微服务同时使用相同应用名注册了 HTTP 实例与 Dubbo Triple 应用级实例（`register-mode=instance`） | 引入 `ateng-cloud-nacos` 并保持默认 `ateng.cloud.nacos.loadbalancer.exclude-non-http-dubbo-instances=true`，网关将在 `Gray` 层前自动剔除纯 Dubbo 实例 |
 | 修改 `gateway-routes.json` 后路由未生效或依然走旧路由 | 新推送 JSON 存在语法错误、重复 `routeId` 或非法 URI，`GatewayRouteValidator` 触发快照兜底保护 | 查看网关 `ERROR` 日志定位校验失败项并修正 JSON，修正推送前内存将继续安全维持上一份 Last-Known Good Snapshot |
 | 大文件上传请求或大报文加解密被熔断返回 HTTP 413 | 触发全局 `max-in-memory-size: 2MB`（或 `sign`/`crypto.max-body-size`）Netty 堆外内存硬护栏 | **严禁放宽网关内存限制做文件中转**，文件上传与下载统一走 `ateng-boot-storage` S3 预签名 URL 直传，流式通知切换为 SSE/二进制以触发直通绕过 |
 | 生产环境公网可直接打开 `/docs` 或 `/swagger-ui.html` | 上线未切换 `ateng.cloud.gateway.openapi.guard-mode`，沿用了开发期 `PUBLIC` 模式 | 生产配置中心强制锁定 `guard-mode: DISABLED`（一键 404 关闭）或 `SA_TOKEN` 管理员鉴权 |
