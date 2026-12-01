@@ -47,7 +47,7 @@
 6. **基于 Reactor ContextView 的响应式无锁链路追踪与流量染色 (Reactive Trace & Traffic Tag)**：
    - 实现高优先级 `GatewayTraceFilter`：提取或生成分布式追踪唯一标识 `X-Trace-Id`，写入出站下游请求头；
    - 流量染色入口（Traffic Tag Ingress）：按“HTTP 标头 `X-Traffic-Tag` 优先，URL 参数 `traffic_tag` 兜底”提取灰度标识，规范重注入下游请求头；
-   - 绑定 Reactor `ContextView` 与 `ServerWebExchange` 属性，通过响应式钩子提供日志追踪支持，出站响应头自动回写 `X-Trace-Id`；严禁常驻底层静态 ThreadLocal，彻底杜绝 EventLoop 线程污染。
+   - 绑定 Reactor `ContextView` 与 `ServerWebExchange` 属性，通过响应式钩子提供日志追踪支持，严禁常驻底层静态 ThreadLocal 以杜绝 EventLoop 线程污染；出站 `X-Trace-Id` 响应头禁止在转发前预写，统一在 `beforeCommit` 阶段以网关权威值无条件 `set` 归一为单值，防止 Spring Cloud Gateway `NettyRoutingFilter` 以 `addAll` 合并下游 `TraceFilter` 响应头时产生多值重复叠加。
 
 7. **SpringDoc 动态微服务契约聚合与三模生产守卫 (Multi-Mode OpenAPI Guard)**：
    - 集成 `springdoc-openapi-starter-webflux-ui`，统一文档入口为 `/docs`（兼容 `/swagger-ui.html`），自动通过 Nacos 注册表发现各微服务 `/v3/api-docs` 并生成一站式聚合下拉菜单；

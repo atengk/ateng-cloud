@@ -21,7 +21,7 @@ _Avoid_: 动态路由刷新, Nacos路由更新, 路由热加载
 _Avoid_: 报文限制, 内存防爆, 请求体大小拦截
 
 **Reactive Trace Propagation**:
-基于 Project Reactor 的 `ContextView` 绑定链路唯一标识并在请求转发与响应头间透传，严禁在 Netty EventLoop 线程常驻未清理的静态 ThreadLocal 导致线程污染的响应式链路追踪范式。
+基于 Project Reactor 的 `ContextView` 绑定链路唯一标识并在请求转发与响应头间透传，网关作为边缘权威源在出站响应提交前对链路追踪响应头执行单值归一（防止与下游追踪组件双写叠加），且严禁在 Netty EventLoop 线程常驻未清理的静态 ThreadLocal 导致线程污染的响应式链路追踪范式。
 _Avoid_: 响应式MDC, WebFlux追踪, 线程变量传递
 
 **Multi-Mode OpenAPI Guard**:

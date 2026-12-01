@@ -7,6 +7,9 @@ import org.springframework.boot.test.autoconfigure.web.reactive.AutoConfigureWeb
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.web.reactive.server.WebTestClient;
 
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 
@@ -96,6 +99,7 @@ public class SampleGatewayExceptionIntegrationTest {
                 .exchange()
                 .expectStatus().isUnauthorized()
                 .expectHeader().exists("X-Trace-Id")
+                .expectHeader().values("X-Trace-Id", SampleGatewayExceptionIntegrationTest::assertSingleTraceIdHeader)
                 .expectBody()
                 .jsonPath("$.code").isEqualTo(401)
                 .jsonPath("$.msg").value(containsString("未登录"))
@@ -110,6 +114,7 @@ public class SampleGatewayExceptionIntegrationTest {
                 .exchange()
                 .expectStatus().isForbidden()
                 .expectHeader().exists("X-Trace-Id")
+                .expectHeader().values("X-Trace-Id", SampleGatewayExceptionIntegrationTest::assertSingleTraceIdHeader)
                 .expectBody()
                 .jsonPath("$.code").isEqualTo(403)
                 .jsonPath("$.msg").value(containsString("无权限"))
@@ -152,6 +157,7 @@ public class SampleGatewayExceptionIntegrationTest {
                 .exchange()
                 .expectStatus().isEqualTo(429)
                 .expectHeader().exists("X-Trace-Id")
+                .expectHeader().values("X-Trace-Id", SampleGatewayExceptionIntegrationTest::assertSingleTraceIdHeader)
                 .expectHeader().valueEquals("Retry-After", "1")
                 .expectBody()
                 .jsonPath("$.code").isEqualTo(429)
@@ -181,6 +187,7 @@ public class SampleGatewayExceptionIntegrationTest {
                 .exchange()
                 .expectStatus().isForbidden()
                 .expectHeader().exists("X-Trace-Id")
+                .expectHeader().values("X-Trace-Id", SampleGatewayExceptionIntegrationTest::assertSingleTraceIdHeader)
                 .expectBody()
                 .jsonPath("$.code").isEqualTo(403)
                 .jsonPath("$.msg").value(containsString("授权拦截"))
@@ -195,10 +202,16 @@ public class SampleGatewayExceptionIntegrationTest {
                 .exchange()
                 .expectStatus().isEqualTo(429)
                 .expectHeader().exists("X-Trace-Id")
+                .expectHeader().values("X-Trace-Id", SampleGatewayExceptionIntegrationTest::assertSingleTraceIdHeader)
                 .expectHeader().valueEquals("Retry-After", "1")
                 .expectBody()
                 .jsonPath("$.code").isEqualTo(429)
                 .jsonPath("$.msg").value(containsString("流量控制"))
                 .jsonPath("$.traceId").isNotEmpty();
+    }
+
+    private static void assertSingleTraceIdHeader(List<String> values) {
+        assertThat(values).hasSize(1);
+        assertThat(values.get(0)).isNotBlank().doesNotContain(",");
     }
 }

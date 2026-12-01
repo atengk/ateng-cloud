@@ -1,5 +1,6 @@
 package io.github.atengk.cloud.sample.gateway;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
 import io.github.atengk.cloud.gateway.route.NacosRouteDefinitionRepository;
@@ -85,6 +86,9 @@ public class SampleGatewayHttpBoundaryE2EIntegrationTest {
     @Autowired
     private ConfigurableEnvironment environment;
 
+    @Autowired
+    private ObjectMapper objectMapper;
+
     @BeforeAll
     static void initMockClusters() {
         // 1. 灰度精准匹配集群 (zone-a 与 zone-b)
@@ -135,6 +139,12 @@ public class SampleGatewayHttpBoundaryE2EIntegrationTest {
                 createInstanceWithCpu("all-overloaded-service", "srv-all-overload-1", srvAllOverload1.port(), "zone-a", 1.0, true, "0.95"),
                 createInstanceWithCpu("all-overloaded-service", "srv-all-overload-2", srvAllOverload2.port(), "zone-a", 1.0, true, "0.95")
         ));
+
+        // 7. 链路追踪回写与冲突模拟下游集群
+        DisposableServer srvTraceEcho = startTraceEchoServer("srv-trace-echo");
+        SERVICE_REGISTRY.put("trace-echo-service", List.of(
+                createInstance("trace-echo-service", "srv-trace-echo", srvTraceEcho.port(), "zone-a", null, 1.0, true, 3600_000, null)
+        ));
     }
 
     @AfterAll
@@ -152,6 +162,32 @@ public class SampleGatewayHttpBoundaryE2EIntegrationTest {
                         res.header("Content-Type", "application/json")
                                 .sendString(Mono.just("{\"code\":200,\"data\":{\"instanceId\":\"" + instanceId + "\"}}"))
                 ))
+                .bindNow();
+        MOCK_SERVERS.put(instanceId, server);
+        return server;
+    }
+
+    private static DisposableServer startTraceEchoServer(String instanceId) {
+        DisposableServer server = HttpServer.create()
+                .host("127.0.0.1")
+                .port(0)
+                .route(routes -> routes
+                        .get("/echo", (req, res) -> {
+                            String incomingTraceId = req.requestHeaders().get(GatewayConstants.X_TRACE_ID);
+                            if (incomingTraceId != null && !incomingTraceId.isBlank()) {
+                                res.header(GatewayConstants.X_TRACE_ID, incomingTraceId);
+                            }
+                            String safeTraceId = incomingTraceId != null ? incomingTraceId.replace("\"", "") : "";
+                            return res.header("Content-Type", "application/json")
+                                    .sendString(Mono.just("{\"code\":200,\"data\":{\"instanceId\":\"" + instanceId
+                                            + "\",\"downstreamTraceId\":\"" + safeTraceId + "\"}}"));
+                        })
+                        .get("/conflict", (req, res) -> res
+                                .addHeader("x-trace-id", "downstream-override-1")
+                                .addHeader(GatewayConstants.X_TRACE_ID, "downstream-override-2")
+                                .header("Content-Type", "application/json")
+                                .sendString(Mono.just("{\"code\":200,\"data\":{\"instanceId\":\"" + instanceId + "\"}}")))
+                )
                 .bindNow();
         MOCK_SERVERS.put(instanceId, server);
         return server;
@@ -360,6 +396,66 @@ public class SampleGatewayHttpBoundaryE2EIntegrationTest {
         applicationContext.publishEvent(new EnvironmentChangeEvent(Set.of("spring.cloud.gateway.routes")));
     }
 
+    @Test
+    @DisplayName("端到端断言：真实 Netty 下游回写同名 X-Trace-Id 时网关出站响应头严格为单值")
+    void testHttpBoundaryDownstreamTraceIdEchoDeduplicated() throws Exception {
+        // 1. 客户端显式传入 X-Trace-Id，下游同值回写后不重复叠加
+        String explicitTraceId = "e2e-explicit-trace-001";
+        webTestClient.get()
+                .uri("/api/lb/trace-echo/echo")
+                .header(GatewayConstants.X_TRACE_ID, explicitTraceId)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.code").isEqualTo(200)
+                .jsonPath("$.data.downstreamTraceId").isEqualTo(explicitTraceId)
+                .consumeWith(result -> {
+                    assertThat(result.getResponseHeaders().get(GatewayConstants.X_TRACE_ID))
+                            .containsExactly(explicitTraceId);
+                    assertThat(result.getResponseHeaders().getValuesAsList(GatewayConstants.X_TRACE_ID))
+                            .containsExactly(explicitTraceId);
+                });
+
+        // 2. 客户端未传 X-Trace-Id，网关生成后透传下游并经下游回写，最终响应头仍严格单值一致
+        byte[] bodyBytes = webTestClient.get()
+                .uri("/api/lb/trace-echo/echo")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .consumeWith(result -> {
+                    List<String> rawHeaders = result.getResponseHeaders().get(GatewayConstants.X_TRACE_ID);
+                    List<String> values = result.getResponseHeaders().getValuesAsList(GatewayConstants.X_TRACE_ID);
+                    assertThat(rawHeaders).hasSize(1);
+                    assertThat(values).hasSize(1);
+                    assertThat(values.get(0)).hasSize(32).doesNotContain(",");
+                })
+                .returnResult()
+                .getResponseBody();
+
+        JsonNode json = objectMapper.readTree(bodyBytes);
+        String downstreamTraceId = json.path("data").path("downstreamTraceId").asText();
+        assertThat(downstreamTraceId).hasSize(32);
+    }
+
+    @Test
+    @DisplayName("端到端断言：真实 Netty 下游返回异值多值 X-Trace-Id 时网关以权威单值覆盖归一")
+    void testHttpBoundaryDownstreamTraceIdConflictNormalized() {
+        String inboundTraceId = "e2e-authoritative-trace-999";
+        webTestClient.get()
+                .uri("/api/lb/trace-echo/conflict")
+                .header(GatewayConstants.X_TRACE_ID, inboundTraceId)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.code").isEqualTo(200)
+                .consumeWith(result -> {
+                    assertThat(result.getResponseHeaders().get(GatewayConstants.X_TRACE_ID))
+                            .containsExactly(inboundTraceId);
+                    assertThat(result.getResponseHeaders().getValuesAsList(GatewayConstants.X_TRACE_ID))
+                            .containsExactly(inboundTraceId);
+                });
+    }
+
     @TestConfiguration
     static class HttpBoundaryTestConfig {
 
@@ -384,6 +480,9 @@ public class SampleGatewayHttpBoundaryE2EIntegrationTest {
                     .route("lb-all-overloaded", r -> r.path("/api/lb/all-overloaded/**")
                             .filters(f -> f.stripPrefix(3))
                             .uri("lb://all-overloaded-service"))
+                    .route("lb-trace-echo", r -> r.path("/api/lb/trace-echo/**")
+                            .filters(f -> f.stripPrefix(3))
+                            .uri("lb://trace-echo-service"))
                     .build();
         }
 

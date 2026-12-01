@@ -20,7 +20,7 @@ import java.util.UUID;
  * <ul>
  *     <li>优先继承上游入站 {@code X-Trace-Id} 或 W3C {@code traceparent} 标识，若缺失则自动生成高熵 32 位 UUID；</li>
  *     <li>绑定至当前 Exchange 上下文属性（{@link GatewayConstants#ATTR_TRACE_ID}）与 Reactor {@link reactor.util.context.ContextView}；</li>
- *     <li>向下游微服务请求注入规范标头 {@code X-Trace-Id}，并在网关出站响应头中自动回写回传客户端；</li>
+ *     <li>向下游微服务请求注入规范标头 {@code X-Trace-Id}，并在 {@code beforeCommit} 阶段无条件归一为单值回传客户端，杜绝与下游服务双写重复叠加；</li>
  *     <li>全程纯响应式无锁实现，彻底杜绝静态 ThreadLocal 在 Netty EventLoop 线程池引发的跨请求脏读与内存泄漏。</li>
  * </ul>
  * </p>
@@ -40,14 +40,11 @@ public class GatewayTraceFilter implements GlobalFilter, Ordered {
         // 2. 存入 Exchange 属性供网关异常处理器、限流与审计日志统一读取
         exchange.getAttributes().put(GatewayConstants.ATTR_TRACE_ID, traceId);
 
-        // 3. 注册响应提交钩子并预写响应头，确保无论是流式响应还是异常响应均能回写 traceId
+        // 3. 注册响应提交前钩子，无条件将出站 X-Trace-Id 归一为网关权威单值，避免与下游响应头追加叠加
         exchange.getResponse().beforeCommit(() -> {
-            if (!exchange.getResponse().getHeaders().containsKey(GatewayConstants.X_TRACE_ID)) {
-                exchange.getResponse().getHeaders().set(GatewayConstants.X_TRACE_ID, traceId);
-            }
+            exchange.getResponse().getHeaders().set(GatewayConstants.X_TRACE_ID, traceId);
             return Mono.empty();
         });
-        exchange.getResponse().getHeaders().set(GatewayConstants.X_TRACE_ID, traceId);
 
         // 4. 重写入站下游请求头
         ServerHttpRequest mutatedRequest = exchange.getRequest().mutate()
