@@ -3,8 +3,11 @@ package io.github.atengk.cloud.gateway.dao;
 import cn.dev33.satoken.SaManager;
 import cn.dev33.satoken.dao.SaTokenDao;
 import cn.dev33.satoken.dao.SaTokenDaoDefaultImpl;
+import cn.dev33.satoken.json.SaJsonTemplate;
+import cn.dev33.satoken.json.SaJsonTemplateForJackson;
 import cn.dev33.satoken.session.SaSession;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -58,9 +61,22 @@ class GatewaySaTokenRedisDaoTest {
     @Mock
     private RedisSerializer<String> stringSerializer;
 
+    private SaTokenDao previousTokenDao;
+
+    private SaJsonTemplate previousJsonTemplate;
+
+    @BeforeEach
+    void setUp() {
+        previousTokenDao = SaManager.getSaTokenDao();
+        previousJsonTemplate = SaManager.getSaJsonTemplate();
+    }
+
     @AfterEach
     void tearDown() {
-        SaManager.setSaTokenDao(new SaTokenDaoDefaultImpl());
+        SaManager.setSaTokenDao(previousTokenDao != null ? previousTokenDao : new SaTokenDaoDefaultImpl());
+        if (previousJsonTemplate != null) {
+            SaManager.setSaJsonTemplate(previousJsonTemplate);
+        }
     }
 
     @Test
@@ -176,6 +192,8 @@ class GatewaySaTokenRedisDaoTest {
 
         GatewaySaTokenRedisDao dao = new GatewaySaTokenRedisDao(memoryTemplate);
         SaManager.setSaTokenDao(dao);
+        // 纯 Mockito 单元测试未启动 Spring SaBeanInject，需显式装配 Jackson 模板以消除测试执行顺序依赖
+        SaManager.setSaJsonTemplate(new SaJsonTemplateForJackson());
 
         SaSession session = new SaSession("satoken-app:login:token-session:tok-100");
         session.set("login_user", Map.of("userId", "1001", "tenantId", "10", "roles", List.of("manager")));
