@@ -69,4 +69,6 @@ mvn spring-boot:run -pl ateng-cloud-samples/sample-cloud-gateway -Dspring-boot.r
 mvn test -pl ateng-cloud-gateway,ateng-cloud-samples/sample-cloud-gateway -am -T 1C -nsu -B
 ```
 
+- 回归用例涵盖 `SampleGatewayHttpBoundaryE2EIntegrationTest`（真实 Netty 代理 `X-Trace-Id` 严格单值、2MB 边界与异常透传）与 `SampleGatewayExceptionIntegrationTest`（短路异常响应单值 `X-Trace-Id` 及错误信封校验）。
+
 > 详细原理机制、配置清单与扩展定制，请参阅核心 Starter 文档：[ateng-cloud-gateway README](../../ateng-cloud-gateway/README.md)。

@@ -22,7 +22,7 @@
 | `GatewayGlobalExceptionHandler` | 全局异常处理器 | `@Order(-2)` (`-2`) | 统一拦截网络、路由、Sentinel、Sa-Token 与 `BusinessException`，转译状态对齐的 `Result<Void>` JSON | `@ConditionalOnMissingBean` |
 | `GatewaySecurityHeadersFilter` | 响应式 `WebFilter` | `ORDER_SECURITY_HEADERS` (`HIGHEST_PRECEDENCE` = `-2147483648`) | 注入 OWASP 等保三级安全响应头、去重重复 CORS 头，并在跨域生效时自动增量追加签名/加密头至 `Access-Control-Expose-Headers` | `security-headers.enabled=true`（默认开启） |
 | `GatewayPathValidationFilter` | `GlobalFilter` | `ORDER_PATH_VALIDATION` (`HIGHEST_PRECEDENCE + 1` = `-2147483647`) | 折叠多重斜杠并校验 URI，拦截 `..`、`%2e%2e` 与空字节目录穿越攻击直接 400 阻断 | `security.path-validation-enabled=true`（默认开启） |
-| `GatewayTraceFilter` | `GlobalFilter` | `ORDER_TRACE` (`HIGHEST_PRECEDENCE + 2` = `-2147483646`) | 提取/生成 32 位无横杠 `X-Trace-Id`（兼容 W3C `traceparent`），绑定 Reactor `ContextView` 与响应头回写 | `security.trace-enabled=true`（默认开启） |
+| `GatewayTraceFilter` | `GlobalFilter` | `ORDER_TRACE` (`HIGHEST_PRECEDENCE + 2` = `-2147483646`) | 提取/生成 32 位无横杠 `X-Trace-Id`（兼容 W3C `traceparent`），绑定 Reactor `ContextView` 并在 `beforeCommit` 阶段无条件单值归一响应头（消除与下游服务双写叠加） | `security.trace-enabled=true`（默认开启） |
 | `GatewayHeaderSanitizeFilter` | `GlobalFilter` | `ORDER_HEADER_SANITIZE` (`HIGHEST_PRECEDENCE + 3` = `-2147483645`) | 物理剥离公网伪造的 `X-User-Id`、`X-Tenant-Id`、`Same-Token`、`TX_XID`、`X-Traffic-*` 等内部受信标头 | `security.header-sanitize-enabled=true`（默认开启） |
 | `GatewayClientIpFilter` | `GlobalFilter` | `ORDER_CLIENT_IP` (`HIGHEST_PRECEDENCE + 4` = `-2147483644`) | 依据 `trusted-proxy-count` 从右向左安全倒推真实客户端 IP，写入 `ATTR_CLIENT_IP` 与 `X-Real-IP` | `security.client-ip-enabled=true`（默认开启） |
 | `GatewayIpFilter` | `GlobalFilter` | `ORDER_IP_FILTER` (`HIGHEST_PRECEDENCE + 5` = `-2147483643`) | 依托 `IpFilterProvider` 执行 IPv4/IPv6 与 CIDR 掩码黑白名单匹配，未授权直接 403 熔断 | `security.ip-filter-enabled=true`（默认开启） |
@@ -233,7 +233,7 @@ flowchart TD
     Client["公网客户端 / OpenAPI / SPA 调用方"] --> NettyCodec["Netty WebFlux 接收层 (2MB 硬限制 / 超限 413)"]
     NettyCodec --> SecHeaders["GatewaySecurityHeadersFilter (-2147483648): 等保安全头、CORS 去重与 Expose 合并"]
     SecHeaders --> PathGuard["GatewayPathValidationFilter (-2147483647): 目录穿越与空字节阻断 (400)"]
-    PathGuard --> TraceFilter["GatewayTraceFilter (-2147483646): W3C / X-Trace-Id 生成与响应回写"]
+    PathGuard --> TraceFilter["GatewayTraceFilter (-2147483646): W3C / X-Trace-Id 生成与 beforeCommit 单值归一"]
     TraceFilter --> Sanitize["GatewayHeaderSanitizeFilter (-2147483645): 剥离伪造内部受信标头"]
     Sanitize --> ClientIp["GatewayClientIpFilter (-2147483644): 右向可信跳数倒推真实 IP"]
     ClientIp --> IpGuard["GatewayIpFilter (-2147483643): IP / CIDR 黑白名单 (403)"]
@@ -491,6 +491,7 @@ public class GatewaySecurityGuardController {
 **③ 核心机制与微服务边界防御说明**：
 
 - **路径穿越 Fail-Fast 阻断**：`GatewayPathValidationFilter`（`HIGHEST_PRECEDENCE + 1`）先自动规范化 `///api///path` 为 `/api/path`，一旦在原始或一次 URL 解码后发现 `..`、`%2e%2e` 或 `\0` 空字节立即以 HTTP 400 Bad Request 拦截。
+- **出站 `X-Trace-Id` 严格单值归一**：`GatewayTraceFilter` 移除转发前响应头预写，在响应提交前（`beforeCommit`）执行 `headers.set("X-Trace-Id", traceId)` 无条件单值覆盖，彻底根除与下游微服务（如 `ateng-boot-web` `TraceFilter`）双向回写导致的逗号叠加重复值（锚定单测 `GatewayTraceFilterTest` 与 `SampleGatewayHttpBoundaryE2EIntegrationTest`）。
 - **右向左可信跳数防 IP 欺诈**：恶意客户端常在请求头伪造 `X-Forwarded-For: 1.1.1.1`，经过 1 层可信 SLB 后变为 `1.1.1.1, 203.0.113.195`；`ClientIpResolver` 按 `trusted-proxy-count=1` 从右向左跳过代理节点精准提取真实的 `203.0.113.195`，供限流、日志审计与 `IpFilterProvider` 使用。
 
 ---
