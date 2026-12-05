@@ -236,7 +236,8 @@ public class GatewayGlobalExceptionHandler implements ErrorWebExceptionHandler, 
         }
 
         // 模式 6：下游调用读取超时 (504 Gateway Timeout)
-        if (isCausedBy(ex, TimeoutException.class)) {
+        if (isCausedBy(ex, TimeoutException.class)
+                || isCausedBy(ex, io.netty.handler.timeout.TimeoutException.class)) {
             return new ErrorContext(
                     HttpStatus.GATEWAY_TIMEOUT,
                     504,

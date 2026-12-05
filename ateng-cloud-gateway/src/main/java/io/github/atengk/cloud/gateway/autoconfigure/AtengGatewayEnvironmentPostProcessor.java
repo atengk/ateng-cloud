@@ -26,6 +26,7 @@ public class AtengGatewayEnvironmentPostProcessor implements EnvironmentPostProc
 
     public static final String PROPERTY_SOURCE_NAME = "atengGatewayDefaultProperties";
     public static final String DEFAULT_CACHE_TTL = "3s";
+    public static final String DEFAULT_RESPONSE_TIMEOUT = "10s";
 
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
@@ -42,11 +43,26 @@ public class AtengGatewayEnvironmentPostProcessor implements EnvironmentPostProc
             defaults.put("spring.cloud.loadbalancer.zone", gatewayZone.trim());
         }
 
+        // 将网关响应超时基线对齐至 Spring Cloud Gateway 原生参数，交由 NettyRoutingFilter 按路由元数据覆盖生效
+        boolean gatewayEnabled = environment.getProperty("ateng.cloud.gateway.enabled", Boolean.class, Boolean.TRUE);
+        if (gatewayEnabled) {
+            String responseTimeout = environment.getProperty("ateng.cloud.gateway.response-timeout");
+            if (!StringUtils.hasText(responseTimeout)) {
+                responseTimeout = DEFAULT_RESPONSE_TIMEOUT;
+            }
+            defaults.put("spring.cloud.gateway.httpclient.response-timeout", responseTimeout.trim());
+        }
+
         // 网关客户端子上下文由 GrayLoadBalancerClientConfiguration 复合责任链接管，解耦 Nacos 默认独立提供者
         defaults.put("ateng.cloud.nacos.loadbalancer.client-supplier-enabled", "false");
 
         // 挂载至最低优先级，确保用户的 application.yml 与显式配置绝对优先生效
-        environment.getPropertySources().addLast(new MapPropertySource(PROPERTY_SOURCE_NAME, defaults));
+        MapPropertySource defaultPropertySource = new MapPropertySource(PROPERTY_SOURCE_NAME, defaults);
+        if (environment.getPropertySources().contains(PROPERTY_SOURCE_NAME)) {
+            environment.getPropertySources().replace(PROPERTY_SOURCE_NAME, defaultPropertySource);
+        } else {
+            environment.getPropertySources().addLast(defaultPropertySource);
+        }
     }
 
     @Override

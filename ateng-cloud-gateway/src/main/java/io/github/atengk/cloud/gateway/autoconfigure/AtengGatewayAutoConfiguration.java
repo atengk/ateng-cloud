@@ -55,6 +55,7 @@ import org.springframework.boot.web.codec.CodecCustomizer;
 import org.springframework.cloud.gateway.config.GatewayAutoConfiguration;
 import org.springframework.cloud.gateway.config.GatewayProperties;
 import org.springframework.cloud.gateway.config.HttpClientCustomizer;
+import org.springframework.cloud.gateway.config.HttpClientProperties;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.cloud.gateway.route.RouteDefinitionRepository;
 import org.springframework.cloud.loadbalancer.annotation.LoadBalancerClients;
@@ -106,23 +107,30 @@ public class AtengGatewayAutoConfiguration {
     }
 
     /**
-     * 注册 Netty 响应式 HTTP 客户端生产级双阶超时定制器 (connectTimeout + responseTimeout)
+     * 注册 Netty 响应式 HTTP 客户端连接超时定制器 (connectTimeout；响应超时委托 Gateway 原生按路由元数据放宽与 SSE 流式穿透)
      *
      * @param properties 网关配置属性
+     * @param httpClientPropertiesProvider Spring Cloud Gateway 原生 HttpClient 配置属性提供者
      * @return HttpClientCustomizer
      */
     @Bean
     @ConditionalOnMissingBean
     @ConditionalOnClass(HttpClientCustomizer.class)
-    public HttpClientCustomizer gatewayHttpClientCustomizer(AtengGatewayProperties properties) {
+    public HttpClientCustomizer gatewayHttpClientCustomizer(
+            AtengGatewayProperties properties,
+            ObjectProvider<HttpClientProperties> httpClientPropertiesProvider) {
+        // 兜底对齐：若测试或定制上下文未触发 EnvironmentPostProcessor，仍确保默认 responseTimeout 落入原生 HttpClientProperties
+        HttpClientProperties httpClientProperties = httpClientPropertiesProvider.getIfAvailable();
+        if (httpClientProperties != null
+                && httpClientProperties.getResponseTimeout() == null
+                && properties.getResponseTimeout() != null) {
+            httpClientProperties.setResponseTimeout(properties.getResponseTimeout());
+        }
         return httpClient -> {
             reactor.netty.http.client.HttpClient client = httpClient;
             if (properties.getConnectTimeout() != null) {
                 client = client.option(io.netty.channel.ChannelOption.CONNECT_TIMEOUT_MILLIS,
                         (int) properties.getConnectTimeout().toMillis());
-            }
-            if (properties.getResponseTimeout() != null) {
-                client = client.responseTimeout(properties.getResponseTimeout());
             }
             return client;
         };
