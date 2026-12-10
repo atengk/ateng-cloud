@@ -17,8 +17,9 @@
 | `AtengGatewaySaTokenRedisAutoConfiguration` | Sa-Token Redis 装配 | `@AutoConfigureBefore(AtengGatewayAutoConfiguration)` | 按 `StringRedisTemplate` > `ReactiveStringRedisTemplate` 自动装配分布式 `SaTokenDao`，对齐下游零自定义前缀 JSON 协议 | `security.enabled=true`、`sa-token-enabled=true`、`sa-token-redis-dao-enabled=true` |
 | `AtengGatewayActuatorAutoConfiguration` | 诊断端点装配 | `@AutoConfigureAfter(WebEndpointAutoConfiguration, AtengGatewayAutoConfiguration)` | 注册受控只读 `GatewayPanoramaEndpoint`（默认 `/actuator/atengGateway`）及可选短横线 `PathMapper` | `enabled=true`、`endpoint.enabled=true` |
 | `AtengGatewaySignRedisAutoConfiguration` | Redis 防重放装配 | `@AutoConfigureBefore(AtengGatewayAutoConfiguration)` | 当类路径存在 `ReactiveStringRedisTemplate` 时优先注册分布式 `RedisReactiveGatewayNonceValidator` | `sign.enabled=true` & 存在 `ReactiveStringRedisTemplate` |
+| `AtengGatewayWsTicketRedisAutoConfiguration` | Redis WS 短票据装配 | `@AutoConfigureBefore(AtengGatewayAutoConfiguration)` | 隔离可选 Redis 依赖，按 `ReactiveStringRedisTemplate` &gt; `StringRedisTemplate` 优先装配 Lua `GET + DEL` 原子短票据核销器 | `security.enabled=true` & `sa-token-enabled=true` & 存在 `RedisOperations` |
 | `AtengGatewayCryptoAutoConfiguration` | 混合加解密装配 | `@AutoConfigureAfter(AtengGatewayAutoConfiguration)` | 注册 `RSA_AES_GCM`/`SM2_SM4_GCM` 引擎、多版本密钥提供者与 `GatewayCryptoFilter` | `crypto.enabled=true`（默认关闭） |
-| `AtengGatewayEnvironmentPostProcessor` | 环境后置处理器 | `LOWEST_PRECEDENCE` | 注入 `spring.cloud.loadbalancer.cache.ttl=3s`、`zone` 映射与 Nacos 负载解耦标记 | `EnvironmentPostProcessor.imports` 自动加载 |
+| `AtengGatewayEnvironmentPostProcessor` | 环境后置处理器 | `LOWEST_PRECEDENCE` | 注入 `spring.cloud.loadbalancer.cache.ttl=3s`、`zone` 映射、Nacos 负载解耦标记及 `websocket.*` 到 `spring.cloud.gateway.httpclient.websocket.*` 代理参数映射 | `EnvironmentPostProcessor.imports` 自动加载 |
 | `GatewayGlobalExceptionHandler` | 全局异常处理器 | `@Order(-2)` (`-2`) | 统一拦截网络、路由、Sentinel、Sa-Token 与 `BusinessException`，转译状态对齐的 `Result<Void>` JSON | `@ConditionalOnMissingBean` |
 | `GatewaySecurityHeadersFilter` | 响应式 `WebFilter` | `ORDER_SECURITY_HEADERS` (`HIGHEST_PRECEDENCE` = `-2147483648`) | 注入 OWASP 等保三级安全响应头、去重重复 CORS 头，并在跨域生效时自动增量追加签名/加密头至 `Access-Control-Expose-Headers` | `security-headers.enabled=true`（默认开启） |
 | `GatewayPathValidationFilter` | `GlobalFilter` | `ORDER_PATH_VALIDATION` (`HIGHEST_PRECEDENCE + 1` = `-2147483647`) | 折叠多重斜杠并校验 URI，拦截 `..`、`%2e%2e` 与空字节目录穿越攻击直接 400 阻断 | `security.path-validation-enabled=true`（默认开启） |
@@ -28,8 +29,8 @@
 | `GatewayIpFilter` | `GlobalFilter` | `ORDER_IP_FILTER` (`HIGHEST_PRECEDENCE + 5` = `-2147483643`) | 依托 `IpFilterProvider` 执行 IPv4/IPv6 与 CIDR 掩码黑白名单匹配，未授权直接 403 熔断 | `security.ip-filter-enabled=true`（默认开启） |
 | `OpenApiGuardFilter` | 响应式 `WebFilter` | `ORDER_OPENAPI_GUARD` (`HIGHEST_PRECEDENCE + 6` = `-2147483642`) | 守卫 `/docs`、`/v3/api-docs/**` 与 Swagger 资源，提供 `DISABLED`/`BASIC`/`SA_TOKEN`/`PUBLIC` 四模管控 | `openapi.enabled=true`（默认开启） |
 | `GatewaySignGuardFilter` | `GlobalFilter` | `ORDER_SIGN_GUARD` (`-101`) | 校验开放平台四签名头（支持自定义头名、禁静态回退、`LEGACY`/`STANDARD`、多算法 `HMAC_SHA256`/`RSA`/`SM2`、401/403 分级拒止、受信上下文下游透传及可选出站响应回签） | `sign.enabled=true`（默认关闭） |
-| `SaTokenGatewayFilter` | `GlobalFilter` | `ORDER_SA_TOKEN` (`-100`) | 反应式集中登录校验（支持多账号 `login-type-mappings` 路由、`<tokenName>-<loginType>` 懒加载、`login_user` JSON 与 `{tenantId}_{userId}` 解包、超管身份解析）、纯匿名通道隔离（`anonymous-only-paths`）与白名单同步；按 `same-token-enabled` 动态签发 `Same-Token`/`SAME_TOKEN`/`SA-SAME-TOKEN` 与 `X-User-Id` | `security.sa-token-enabled=true`（默认开启） |
-| `GatewayCryptoFilter` | `GlobalFilter` | `ORDER_CRYPTO` (`-95`) | 边缘 `RSA_AES_GCM`/`SM2_SM4_GCM` 混合加解密、多版本密钥轮转、AAD 绑定、SPA `REQUEST_SESSION_KEY` 无体握手，与 `-101` 构成 `Encrypt-then-Sign` | `crypto.enabled=true`（默认关闭） |
+| `SaTokenGatewayFilter` | `GlobalFilter` | `ORDER_SA_TOKEN` (`-100`) | 反应式集中登录校验（支持多账号 `login-type-mappings` 路由、`<tokenName>-<loginType>` 懒加载、`login_user` JSON 与 `{tenantId}_{userId}` 解包、超管身份解析）、纯匿名通道隔离（`anonymous-only-paths`）、WebSocket 握手一次性短票据核销与 `Sec-WebSocket-Protocol` Bearer 剥离及白名单同步；按 `same-token-enabled` 动态签发 `Same-Token`/`SAME_TOKEN`/`SA-SAME-TOKEN`、`X-User-Id` 与租户锁定标记 | `security.sa-token-enabled=true`（默认开启） |
+| `GatewayCryptoFilter` | `GlobalFilter` | `ORDER_CRYPTO` (`-95`) | 边缘 `RSA_AES_GCM`/`SM2_SM4_GCM` 混合加解密、多版本密钥轮转、AAD 绑定、SPA `REQUEST_SESSION_KEY` 无体握手，放行流式传输与 `GET` + `Upgrade: websocket` 握手，与 `-101` 构成 `Encrypt-then-Sign` | `crypto.enabled=true`（默认关闭） |
 | `GatewayTenantFilter` | `GlobalFilter` | `ORDER_TENANT` (`-90`) | 鉴权优先锁定会话 `tenantId`；支持平台超管在 `allow-super-admin-switch=true` 下经格式与 `GatewayTenantSwitchValidator` 校验后受控切租户；匿名流量受 `tenant.allow-header` 控制 | `tenant.enabled=true`（默认开启） |
 | `GatewayTrafficTagFilter` | `GlobalFilter` | `ORDER_TRAFFIC_TAG` (`-80`) | 依托 `TrafficTagResolver` 决议全链路灰度标签 `X-Traffic-Tag`；未解析出标签时剥离外部伪造值 | `traffic.enabled=true`（默认开启） |
 | `GatewayRateLimitResponseFilter` | `GlobalFilter` | `ORDER_RATE_LIMIT_RESPONSE` (`-20`) | 拦截 HTTP 429，在 `writeWith`/`writeAndFlushWith` 中确定性释放原始 `DataBuffer` 后改写 `Result` JSON 与 `Retry-After` | `rate-limiter.enabled=true`（默认开启） |
@@ -78,6 +79,7 @@
 | `SaTokenGatewayFilter` | `getOrCreateStpLogic(loginType)` | `StpLogic` | 获取或 `ReentrantLock` 无 Pinning 懒加载注册多账号 `StpLogic` | 默认返回 `StpUtil.stpLogic`，非默认使用 `<tokenName>-<loginType>` |
 | `GatewaySaTokenRedisDao` | `setObject(key, obj, timeout)` / `getObject(key)` | `void` / `Object` | 同步 `StringRedisTemplate` 支撑的零自定义前缀纯 JSON `SaTokenDao` 读写，实现网关与下游微服务会话/Same-Token 跨进程互通 | 遵循 `SaTokenDao.NEVER_EXPIRE`（`-1`）持久化语义 |
 | `ReactiveGatewaySaTokenRedisDao` | `setObject(key, obj, timeout)` / `getObject(key)` | `void` / `Object` | 仅存在 `ReactiveStringRedisTemplate` 时的响应式桥接 `SaTokenDao`，内置可控超时上限 | 受 `sa-token-redis-timeout` 限制 |
+| `ReactiveGatewayWsTicketResolver` | `resolveAndConsume(exchange, ticket, loginType)` | `Mono<GatewayWsTicketPrincipal>` | WebSocket 握手一次性短票据原子读取、销毁与多格式身份解包扩展点 | 按自定义 Bean &gt; 响应式 Redis Lua &gt; 同步 Redis 弹性 Lua &gt; `SaTokenDao` 64 分段锁自动降级 |
 
 ---
 
@@ -91,6 +93,8 @@
 | `ateng.cloud.gateway.max-in-memory-size` | `DataSize` | `2MB` | Netty WebFlux 编解码器堆外直接内存请求体硬限制（超限直断 HTTP 413） |
 | `ateng.cloud.gateway.connect-timeout` | `Duration` | `3s` | 网关转发下游微服务的 Netty 默认 TCP 建连超时阈值 |
 | `ateng.cloud.gateway.response-timeout` | `Duration` | `10s` | 网关等待下游微服务响应的默认读取超时阈值 |
+| `ateng.cloud.gateway.websocket.max-frame-payload-length` | `DataSize` | `512KB` | WebSocket 代理客户端与升级握手允许的单帧最大载荷长度（须 `&gt; 0` 且 `&lt;= 2GB`） |
+| `ateng.cloud.gateway.websocket.proxy-ping` | `boolean` | `true` | 是否向对端透传 WebSocket `Ping` 保活控制帧 |
 | `ateng.cloud.gateway.security.enabled` | `boolean` | `true` | 是否启用边缘安全防卫与鉴权子装配模块总开关 |
 | `ateng.cloud.gateway.security.path-validation-enabled` | `boolean` | `true` | 是否启用 URI 规范化与目录穿越防卫过滤器 |
 | `ateng.cloud.gateway.security.header-sanitize-enabled` | `boolean` | `true` | 是否启用入站敏感与内部受信标头物理剥离过滤器 |
@@ -110,6 +114,11 @@
 | `ateng.cloud.gateway.security.composite-login-id-enabled` | `boolean` | `true` | 缺少 `login_user` 会话载荷时是否受控按首个 `_` 解包 `{tenantId}_{userId}` 复合主键 |
 | `ateng.cloud.gateway.security.sa-token-redis-dao-enabled` | `boolean` | `true` | 是否自动装配分布式 Redis 版 `SaTokenDao`（存在 `StringRedisTemplate` 或 `ReactiveStringRedisTemplate` 时启用） |
 | `ateng.cloud.gateway.security.sa-token-redis-timeout` | `Duration` | `3s` | 仅存在 `ReactiveStringRedisTemplate` 回退为 `ReactiveGatewaySaTokenRedisDao` 时的单次操作超时上限 |
+| `ateng.cloud.gateway.security.strip-subprotocol-bearer` | `boolean` | `false` | 是否在 `GET + Upgrade: websocket` 握手阶段剥离 `Sec-WebSocket-Protocol` 中的 Bearer 令牌（Opt-in） |
+| `ateng.cloud.gateway.security.ws-ticket.enabled` | `boolean` | `false` | 是否启用 WebSocket 握手期 URL Query 一次性短票据原子消费与身份还原（Opt-in） |
+| `ateng.cloud.gateway.security.ws-ticket.param-names` | `List<String>` | `["ticket", "ws_ticket", "wsTicket"]` | 按顺序匹配提取握手短票据的 Query 参数名列表（同步纳入审计日志自动脱敏） |
+| `ateng.cloud.gateway.security.ws-ticket.strip-query-param` | `boolean` | `true` | 短票据核销成功后是否从转发下游 URI 中物理剥离命中的票据参数 |
+| `ateng.cloud.gateway.security.ws-ticket.redis-key-prefix` | `String` | `null` | 自定义 WS 短票据存储键前缀；为空时自动派生为 `&lt;saTokenName&gt;:temp-token:` |
 | `ateng.cloud.gateway.security-headers.enabled` | `boolean` | `true` | 是否启用 OWASP 等保三级安全响应头注入、CORS 去重与 `Access-Control-Expose-Headers` 合并 |
 | `ateng.cloud.gateway.security-headers.content-type-options` | `String` | `nosniff` | 防 MIME 类型嗅探 `X-Content-Type-Options` 标头值 |
 | `ateng.cloud.gateway.security-headers.frame-options` | `String` | `SAMEORIGIN` | 防点击劫持 `X-Frame-Options` 标头值 |
@@ -186,7 +195,7 @@
 | `ateng.cloud.gateway.access-log.slow-threshold` | `Duration` | `3s` | 触发 WARN 级慢请求日志打印的耗时阈值 |
 | `ateng.cloud.gateway.access-log.exclude-paths` | `List<String>` | `["/actuator/**", "/favicon.ico"]` | 跳过访问审计日志记录的 Ant 风格路径列表 |
 | `ateng.cloud.gateway.access-log.include-query` | `boolean` | `false` | 是否在访问日志中打印 URL Query 参数（自动触发脱敏与截断护栏） |
-| `ateng.cloud.gateway.access-log.mask-keys` | `List<String>` | `[]` | 除内置 12 类敏感词外额外追加的 Query 脱敏参数名列表（不区分大小写） |
+| `ateng.cloud.gateway.access-log.mask-keys` | `List<String>` | `[]` | 除内置 16 类敏感词与自动收集的 Sa-Token / 多账号体系令牌名、WS 票据参数名外额外追加的 Query 脱敏参数名列表 |
 | `ateng.cloud.gateway.endpoint.enabled` | `boolean` | `true` | 是否注册网关全景运维诊断 Actuator 端点 (`GatewayPanoramaEndpoint`) |
 | `ateng.cloud.gateway.endpoint.hyphenated-path` | `boolean` | `false` | 是否通过 Actuator 原生 `PathMapper` 将 `/actuator/atengGateway` 重映射为 `/actuator/ateng-gateway` |
 
@@ -1065,6 +1074,56 @@ public Flux<ServerSentEvent<String>> orderEvents() {
 
 ---
 
+### 6.2 WebSocket 握手全链路安全加固与大帧传输治理
+
+**① 本节专属 YAML 配置 (`application.yml`)**：
+
+```yaml
+ateng:
+  cloud:
+    gateway:
+      websocket:
+        max-frame-payload-length: 512KB # 解决大屏快照初始帧 64KB 截断痛点
+        proxy-ping: true
+      security:
+        strip-subprotocol-bearer: true # Opt-in：清理 Sec-WebSocket-Protocol 中的 Bearer 令牌
+        ws-ticket:
+          enabled: true # Opt-in：开启握手 Query 一次性短票据原子消费与身份还原
+          param-names:
+            - ticket
+            - ws_ticket
+            - wsTicket
+          strip-query-param: true # 核销成功后仅剥离票据参数，保留其余业务 Query
+          redis-key-prefix: "" # 留空按 <saTokenName>:temp-token: 互通 TempTokenHelper
+```
+
+**② 真实 Sample 场景验证片段（摘自 `sample-cloud-gateway` `SampleGatewayWebSocketIntegrationTest`）**：
+
+```java
+String largePayload = "W".repeat(200 * 1024);
+
+String echoed = HttpClient.create()
+        .responseTimeout(Duration.ofSeconds(10))
+        .headers(h -> h.add(GatewayConstants.X_TENANT_ID, "tenant-hacked-target"))
+        .websocket(WebsocketClientSpec.builder()
+                .maxFramePayloadLength(1024 * 1024)
+                .protocols("bearer, eyJjwt.secret.token, realtime.v1")
+                .build())
+        .uri("ws://127.0.0.1:" + gatewayPort + "/ws/echo?ticket=ws-tk-e2e-1&room=screen-a")
+        .handle((inbound, outbound) -> outbound.sendString(Mono.just(largePayload))
+                .then()
+                .thenMany(inbound.aggregateFrames(1024 * 1024).receive().asString().take(1)))
+        .blockFirst(Duration.ofSeconds(10));
+```
+
+**③ 核心机制与微服务边界防御说明**：
+
+- **日志防泄密与动态键感知**：`GatewayQuerySanitizer` 内置密码、令牌、`satoken`、`ticket`、`ws_ticket`、`wsticket` 等 16 类默认敏感键；`GatewayAccessLogFilter` 启动时自动收集 `sa-token.token-name`、`<tokenName>-<loginType>` 多账号令牌名及 `security.ws-ticket.param-names` 同步脱敏，避免握手短票据与令牌明文落盘。
+- **短票据原子消费、跨体系隔离与租户锁定**：遵循 `anonymous-only-paths` 最高匿名隔离优先级；开启 `ws-ticket.enabled` 后，`GET + Upgrade: websocket` 请求只要携带任一票据参数即按四阶 `ReactiveGatewayWsTicketResolver` 原子 `GET + DEL` 消费（Redis 故障 Fail-Closed HTTP 503，票据失效/重放/跨 `loginType` 严格 HTTP 401，即使命中白名单亦不回退匿名放行），核销成功后注入 `X-User-Id`、`X-Tenant-Id`、`Same-Token` 并标记 `ATTR_TENANT_LOCKED` 锁定票据工作租户，仅剥离命中的票据 Query 参数。
+- **子协议清洗、Crypto 严格绕行与大帧护栏**：开启 `strip-subprotocol-bearer` 时兼容 `Bearer <tok>`、`Bearer.<tok>` 及 `bearer, <tok>, realtime.v1` 多格式清洗并保留业务 RFC 6455 子协议协商；`GatewayCryptoFilter` 仅在 `HttpMethod.GET` 且 `Upgrade: websocket`（含 `isExplicitStreamingAccept`）时跳过加解密与强制信封校验，阻断非 `GET` 伪造 `Upgrade` 绕过；`AtengGatewayEnvironmentPostProcessor` 默认将 WebSocket 单帧限制提升至 `512KB` 并校验 `(0, 2GB]` 边界。
+
+---
+
 ## 7. 响应式可观测性、审计脱敏与全景诊断端点
 
 ### 7.1 无阻塞访问审计脱敏与 `/actuator/atengGateway` 全景只读诊断
@@ -1127,7 +1186,7 @@ void testGatewayPanoramaEndpointReturns200AndStructuredReport() {
     "mainConfigRoute": { "snapshotHealthy": true, "lastRefreshSuccess": true }
   },
   "grayLoadBalancer": { "enabled": true, "fallbackToDefault": true, "cacheTtl": "3s" },
-  "edgeSecurity": { "enabled": true, "ipBlacklistCount": 2, "ipWhitelistCount": 0, "defaultLoginType": "login", "loginTypeMappingCount": 2 },
+  "edgeSecurity": { "enabled": true, "ipBlacklistCount": 2, "ipWhitelistCount": 0, "defaultLoginType": "login", "loginTypeMappingCount": 2, "wsTicketEnabled": false, "stripSubprotocolBearer": false, "wsMaxFramePayloadBytes": 524288 },
   "signGuard": { "enabled": true, "bodyEnabled": true, "timestampThreshold": "5m", "canonicalMode": "LEGACY", "algorithm": "HMAC_SHA256", "signResponse": false, "reactiveNonceMode": "IN_MEMORY" },
   "cryptoGuard": { "enabled": false, "algorithm": "RSA_AES_GCM", "responseKeyMode": "CLIENT_PUBLIC_KEY", "activeKeyId": "v1", "keyVersionCount": 0, "bindAad": false, "required": true }
 }
@@ -1135,7 +1194,7 @@ void testGatewayPanoramaEndpointReturns200AndStructuredReport() {
 
 **③ 核心机制与微服务边界防御说明**：
 
-- **安全脱敏与旁路隔离**：`GatewayQuerySanitizer` 内置密码/令牌/密钥等 12 类敏感字段识别并结合 `mask-keys` 统一掩码为 `***`，超长 Query 在 `256` 字符截断并追加 `...(truncated)`，遇到畸形编码降级输出 `[malformed-query]` 绝不抛错影响主业务流。
+- **安全脱敏与旁路隔离**：`GatewayQuerySanitizer` 内置密码/令牌/`satoken`/`ticket` 等 16 类敏感字段识别，并协同 `GatewayAccessLogFilter` 自动叠加全局及多账号 Sa-Token 令牌名、`ws-ticket.param-names` 与 `mask-keys` 统一掩码为 `***`，超长 Query 在 `256` 字符截断并追加 `...(truncated)`，遇到畸形编码降级输出 `[malformed-query]` 绝不抛错影响主业务流。
 - **Actuator 原生收敛、可控映射与防泄密红线**：`GatewayPanoramaEndpoint` 完全收敛于 `AtengGatewayActuatorAutoConfiguration` 管理的 Spring Boot Actuator 原生端点体系（严格服从 `management.server.port` 与 `management.endpoints.web.exposure.include`，严禁主业务端口旁路），默认暴露 `/actuator/atengGateway`；仅当显式开启 `ateng.cloud.gateway.endpoint.hyphenated-path=true`（且未手工配置 `management.endpoints.web.path-mapping`）时通过 `PathMapper` 映射至 `/actuator/ateng-gateway`。全链路读取内存无锁快照且绝对隐藏 CIDR 明文、内部路径清单与任何非对称/对称密钥内容（密钥版本字典仅返回 `keyVersionCount` 数量）。
 
 ---
@@ -1156,6 +1215,8 @@ void testGatewayPanoramaEndpointReturns200AndStructuredReport() {
 | 修改 `gateway-routes.json` 后路由未生效或依然走旧路由 | 新推送 JSON 存在语法错误、重复 `routeId` 或非法 URI，`GatewayRouteValidator` 触发快照兜底保护 | 查看网关 `ERROR` 日志定位校验失败项并修正 JSON，修正推送前内存将继续安全维持上一份 Last-Known Good Snapshot |
 | 大文件上传请求或大报文加解密被熔断返回 HTTP 413 | 触发全局 `max-in-memory-size: 2MB`（或 `sign`/`crypto.max-body-size`）Netty 堆外内存硬护栏 | **严禁放宽网关内存限制做文件中转**，文件上传与下载统一走 `ateng-boot-storage` S3 预签名 URL 直传，流式通知切换为 SSE/二进制以触发直通绕过 |
 | 生产环境公网可直接打开 `/docs` 或 `/swagger-ui.html` | 上线未切换 `ateng.cloud.gateway.openapi.guard-mode`，沿用了开发期 `PUBLIC` 模式 | 生产配置中心强制锁定 `guard-mode: DISABLED`（一键 404 关闭）或 `SA_TOKEN` 管理员鉴权 |
+| WebSocket 推送大屏首帧时连接异常断开（超 `65536` 字节） | Spring Cloud Gateway / Reactor Netty 默认单帧上限仅为 `64KB` | 使用默认 `512KB` 或按业务快照体积上调 `ateng.cloud.gateway.websocket.max-frame-payload-length: 1MB`，同时确保下游服务端与客户端同步放大帧上限 |
+| 开启 `crypto.enabled=true` 后 WS 握手报 400 或端侧子协议承载 JWT 透传上游 | 非规范客户端使用 `POST` 发起升级被拦截，或未开启 `ws-ticket` / `strip-subprotocol-bearer` | 确保客户端严格使用 `GET` + `Upgrade: websocket`；按需开启 `security.ws-ticket.enabled=true` 与 `security.strip-subprotocol-bearer=true` |
 
 ---
 
@@ -1195,6 +1256,9 @@ ateng:
       max-in-memory-size: 2MB
       connect-timeout: 3s
       response-timeout: 10s
+      websocket:
+        max-frame-payload-length: 512KB
+        proxy-ping: true
       security:
         enabled: true
         path-validation-enabled: true
@@ -1232,6 +1296,15 @@ ateng:
           - "/api/auth/login"
         anonymous-only-paths:
           - "/api/open/**"
+        strip-subprotocol-bearer: false
+        ws-ticket:
+          enabled: false
+          param-names:
+            - ticket
+            - ws_ticket
+            - wsTicket
+          strip-query-param: true
+          redis-key-prefix: ""
       security-headers:
         enabled: true
         content-type-options: nosniff

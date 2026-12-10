@@ -14,6 +14,7 @@ import io.github.atengk.cloud.gateway.crypto.model.GatewayEncryptedPayload;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayCryptoProperties;
 import io.github.atengk.cloud.gateway.spi.GatewayApiCipher;
 import io.github.atengk.cloud.gateway.spi.GatewayCryptoKeyProvider;
+import io.github.atengk.cloud.gateway.support.GatewayWsTicketSupport;
 import io.github.atengk.cloud.gateway.util.GatewayResponseUtils;
 import org.reactivestreams.Publisher;
 import org.slf4j.Logger;
@@ -113,6 +114,10 @@ public class GatewayCryptoFilter implements GlobalFilter, Ordered {
 
         String path = exchange.getRequest().getPath().value();
         if (matchesAny(path, properties.getExcludePaths())) {
+            return chain.filter(exchange);
+        }
+
+        if (GatewayWsTicketSupport.isWebSocketUpgradeRequest(exchange)) {
             return chain.filter(exchange);
         }
 

@@ -12,7 +12,7 @@ import java.util.Set;
  * 网关访问审计 Query 参数脱敏、截断与旁路隔离工具类
  *
  * <p>核心治理语义：
- * 1. 内置 12 类高频敏感参数键匹配（不区分大小写），统一替换为 {@code ***}；
+ * 1. 内置 16 类高频敏感参数键匹配（不区分大小写，覆盖常规凭据、Sa-Token 及 WS 短票据参数），统一替换为 {@code ***}；
  * 2. 支持自定义敏感参数列表扩展，原样保留键名与非敏感值；
  * 3. 截断硬限制最大保留 256 字符，超出追加 {@code ...(truncated)}；
  * 4. 绝对旁路隔离防线：若遇到非法 {@code %} 转义或畸形控制字符，降级输出 {@code [malformed-query]}，坚决不中断业务请求流转。</p>
@@ -48,7 +48,7 @@ public final class GatewayQuerySanitizer {
     public static final String MASK_REPLACEMENT = "***";
 
     /**
-     * 内置 12 类高频敏感参数键名（小写集合）
+     * 内置 16 类高频敏感参数键名（小写集合）
      */
     public static final Set<String> DEFAULT_MASK_KEYS = Set.of(
             "password",
@@ -60,6 +60,10 @@ public final class GatewayQuerySanitizer {
             "auth",
             "access_token",
             "refresh_token",
+            "satoken",
+            "ticket",
+            "ws_ticket",
+            "wsticket",
             "mobile",
             "phone",
             "idcard"

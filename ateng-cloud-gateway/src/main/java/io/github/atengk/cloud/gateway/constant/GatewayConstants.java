@@ -139,6 +139,16 @@ public final class GatewayConstants {
      */
     public static final String X_ENCRYPT_ALG = "X-Encrypt-Alg";
 
+    /**
+     * WebSocket 握手协议升级标识值
+     */
+    public static final String UPGRADE_WEBSOCKET = "websocket";
+
+    /**
+     * WebSocket 子协议协商请求/响应头名称
+     */
+    public static final String SEC_WEBSOCKET_PROTOCOL = "Sec-WebSocket-Protocol";
+
     // --- Exchange Attributes 键名 ---
 
     /**
@@ -195,6 +205,16 @@ public final class GatewayConstants {
      * 挂载在 ServerWebExchange Attributes 中的请求入站开始时间戳 (毫秒)
      */
     public static final String ATTR_START_TIME = "ateng.gateway.startTime";
+
+    /**
+     * 挂载在 ServerWebExchange Attributes 中的 WebSocket 短票据认证完成标记键
+     */
+    public static final String ATTR_WS_TICKET_AUTHENTICATED = "ateng.gateway.wsTicketAuthenticated";
+
+    /**
+     * 挂载在 ServerWebExchange Attributes 中的租户锁定标记键（禁止握手阶段通过请求头二次覆写工作租户）
+     */
+    public static final String ATTR_TENANT_LOCKED = "ateng.gateway.tenantLocked";
 
     // --- 动态路由配置属性前缀常量 ---
 

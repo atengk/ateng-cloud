@@ -74,7 +74,8 @@ public class GatewayTenantFilter implements GlobalFilter, Ordered {
                 || StringUtils.hasText(authenticatedTenantId);
 
         if (isAuthenticated) {
-            if (canSuperAdminSwitch(exchange, authenticatedTenantId)) {
+            if (!Boolean.TRUE.equals(exchange.getAttribute(GatewayConstants.ATTR_TENANT_LOCKED))
+                    && canSuperAdminSwitch(exchange, authenticatedTenantId)) {
                 String requestedTenantId = resolveRequestedTenantId(exchange, headerName);
                 if (StringUtils.hasText(requestedTenantId)) {
                     return handleSuperAdminTenantSwitch(

@@ -105,7 +105,7 @@ _Avoid_: 阿里限流适配, 哨兵熔断处理, Sentinel拦截
 _Avoid_: 网关状态端点, 路由监控接口, Actuator路由检查
 
 **Sanitized Query Audit**:
-网关访问日志在记录请求 Query 参数时，自动对密码、令牌、密钥等敏感 Key 实施基于掩码的脱敏审计机制。
+网关访问日志在记录请求 Query 参数时，自动对密码、令牌、密钥、实时握手票据以及安全配置衍生的多账号体系动态令牌参数实施基于掩码的脱敏与防爆截断审计机制。
 _Avoid_: 参数日志打印, Query脱敏, 请求参数审计
 
 **Premature Close Adaptation**:
@@ -175,6 +175,18 @@ _Avoid_: 单一全局静态密钥, 无版本覆盖更新, 停机全网换钥
 **Crypto Additional Authenticated Data (AAD)**:
 将当次请求的不可篡改上下文元信息（`appId|keyId|algorithm`）绑定写入 AEAD 对称分组加密（GCM）附加认证数据段，防止攻击者跨应用或跨密钥版本截取并替换合法密文信封进行重放的上下文密码绑定防线。
 _Avoid_: 上下文脱离密文, 仅靠业务字段判重, 手工拼接明文校验码
+
+**WebSocket Handshake Ticket**:
+浏览器原生 WebSocket 握手期间通过 URL Query 传递、由网关在边缘原子核销并剥离的一次性短效认证凭证，用于在握手阶段安全还原操作用户、锁定工作租户与签发内部同源凭证而不暴露长效令牌。
+_Avoid_: 长效 WS Token, Query 会话令牌, 重复消费票据
+
+**Subprotocol Token Stripping**:
+网关在代理转发 WebSocket 握手请求前，从子协议协商首部中精确剔除 Bearer 凭据片段并保留合法业务子协议名的边缘防泄漏机制。
+_Avoid_: 清空子协议头, 子协议透传令牌
+
+**WebSocket Frame Guardrail**:
+网关针对 WebSocket 长连接代理暴露并对齐的单帧最大载荷上限与代理心跳透传边界治理机制，在防范大屏快照初始帧截断断连的同时守住直接内存安全基线。
+_Avoid_: 放开 HTTP 2MB 限制, 无界 WS 帧缓存
 
 **Anonymous-Only Channel**:
 面向开放平台 API（配合独立签名验签）或受控只读投屏等入口的网关纯匿名直通通道（`ateng.cloud.gateway.security.anonymous-only-paths`）：优先级高于普通白名单 `exclude-paths`，命中后强制跳过主会话登录态与租户身份提取以隔离顺带携带的客户端 Cookie/Token，仅保留上游签名伙伴上下文并按开关签发内部零信任 `Same-Token`。

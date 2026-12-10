@@ -101,6 +101,12 @@ public class AtengGatewayProperties {
     @NestedConfigurationProperty
     private AtengGatewayEndpointProperties endpoint = new AtengGatewayEndpointProperties();
 
+    /**
+     * WebSocket 代理传输与帧容量护栏配置
+     */
+    @NestedConfigurationProperty
+    private AtengGatewayWebSocketProperties websocket = new AtengGatewayWebSocketProperties();
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -219,5 +225,13 @@ public class AtengGatewayProperties {
 
     public void setEndpoint(AtengGatewayEndpointProperties endpoint) {
         this.endpoint = endpoint;
+    }
+
+    public AtengGatewayWebSocketProperties getWebsocket() {
+        return websocket;
+    }
+
+    public void setWebsocket(AtengGatewayWebSocketProperties websocket) {
+        this.websocket = websocket != null ? websocket : new AtengGatewayWebSocketProperties();
     }
 }

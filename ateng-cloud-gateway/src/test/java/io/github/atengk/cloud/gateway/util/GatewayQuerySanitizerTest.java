@@ -26,10 +26,10 @@ public class GatewayQuerySanitizerTest {
     }
 
     @Test
-    @DisplayName("测试内置 12 类高频敏感词脱敏（大小写不敏感匹配，原样保留键名）")
+    @DisplayName("测试内置 16 类高频敏感词脱敏（含 satoken/ticket/ws_ticket/wsTicket，大小写不敏感匹配，原样保留键名）")
     void testSanitizeBuiltinSensitiveKeysCaseInsensitive() {
-        String query = "password=p1&PWD=p2&token=t1&Secret=s1&KEY=k1&authorization=a1&Auth=a2&access_token=at1&REFRESH_TOKEN=rt1&mobile=13800000000&Phone=13900000000&IdCard=110101199003072394";
-        String expected = "password=***&PWD=***&token=***&Secret=***&KEY=***&authorization=***&Auth=***&access_token=***&REFRESH_TOKEN=***&mobile=***&Phone=***&IdCard=***";
+        String query = "password=p1&PWD=p2&token=t1&Secret=s1&KEY=k1&authorization=a1&Auth=a2&access_token=at1&REFRESH_TOKEN=rt1&satoken=st1&ticket=tk1&ws_ticket=wt1&wsTicket=wt2&mobile=13800000000&Phone=13900000000&IdCard=110101199003072394";
+        String expected = "password=***&PWD=***&token=***&Secret=***&KEY=***&authorization=***&Auth=***&access_token=***&REFRESH_TOKEN=***&satoken=***&ticket=***&ws_ticket=***&wsTicket=***&mobile=***&Phone=***&IdCard=***";
         String result = GatewayQuerySanitizer.sanitize(query);
         assertEquals(expected, result);
     }

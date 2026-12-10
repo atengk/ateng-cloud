@@ -101,7 +101,10 @@ public record GatewayPanoramaReport(
             int ipWhitelistCount,
             int sanitizeHeadersCount,
             String defaultLoginType,
-            int loginTypeMappingCount
+            int loginTypeMappingCount,
+            boolean wsTicketEnabled,
+            boolean stripSubprotocolBearer,
+            long wsMaxFramePayloadBytes
     ) implements Serializable {
 
         public EdgeSecurityReport(
@@ -117,7 +120,25 @@ public record GatewayPanoramaReport(
         ) {
             this(enabled, saTokenEnabled, pathValidationEnabled, headerSanitizeEnabled,
                     clientIpEnabled, ipFilterEnabled, ipBlacklistCount, ipWhitelistCount,
-                    sanitizeHeadersCount, "login", 0);
+                    sanitizeHeadersCount, "login", 0, false, false, 512L * 1024L);
+        }
+
+        public EdgeSecurityReport(
+                boolean enabled,
+                boolean saTokenEnabled,
+                boolean pathValidationEnabled,
+                boolean headerSanitizeEnabled,
+                boolean clientIpEnabled,
+                boolean ipFilterEnabled,
+                int ipBlacklistCount,
+                int ipWhitelistCount,
+                int sanitizeHeadersCount,
+                String defaultLoginType,
+                int loginTypeMappingCount
+        ) {
+            this(enabled, saTokenEnabled, pathValidationEnabled, headerSanitizeEnabled,
+                    clientIpEnabled, ipFilterEnabled, ipBlacklistCount, ipWhitelistCount,
+                    sanitizeHeadersCount, defaultLoginType, loginTypeMappingCount, false, false, 512L * 1024L);
         }
     }
 

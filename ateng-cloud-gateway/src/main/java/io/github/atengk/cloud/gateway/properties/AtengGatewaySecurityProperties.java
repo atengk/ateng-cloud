@@ -1,6 +1,7 @@
 package io.github.atengk.cloud.gateway.properties;
 
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
+import org.springframework.boot.context.properties.NestedConfigurationProperty;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -127,6 +128,17 @@ public class AtengGatewaySecurityProperties {
      * IP 白名单列表 (若配置非空，则仅放行白名单 IP，其它直接 403 阻断)
      */
     private List<String> ipWhitelist = new ArrayList<>();
+
+    /**
+     * 是否在 WebSocket 握手请求中从 {@code Sec-WebSocket-Protocol} 首部受控剥离 Bearer Token 凭据片段而不透传下游（默认 false，Opt-in）
+     */
+    private boolean stripSubprotocolBearer = false;
+
+    /**
+     * WebSocket 握手一次性短票据核销配置（默认关闭，按需 Opt-in 开启）
+     */
+    @NestedConfigurationProperty
+    private AtengGatewayWsTicketProperties wsTicket = new AtengGatewayWsTicketProperties();
 
     public boolean isEnabled() {
         return enabled;
@@ -278,5 +290,21 @@ public class AtengGatewaySecurityProperties {
 
     public void setIpWhitelist(List<String> ipWhitelist) {
         this.ipWhitelist = ipWhitelist;
+    }
+
+    public boolean isStripSubprotocolBearer() {
+        return stripSubprotocolBearer;
+    }
+
+    public void setStripSubprotocolBearer(boolean stripSubprotocolBearer) {
+        this.stripSubprotocolBearer = stripSubprotocolBearer;
+    }
+
+    public AtengGatewayWsTicketProperties getWsTicket() {
+        return wsTicket;
+    }
+
+    public void setWsTicket(AtengGatewayWsTicketProperties wsTicket) {
+        this.wsTicket = wsTicket != null ? wsTicket : new AtengGatewayWsTicketProperties();
     }
 }

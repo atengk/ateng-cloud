@@ -161,6 +161,10 @@ public class GatewayPanoramaEndpoint {
                 }
             }
         }
+        boolean wsTicketEnabled = secProps.getWsTicket() != null && secProps.getWsTicket().isEnabled();
+        long wsMaxFrameBytes = (props.getWebsocket() != null && props.getWebsocket().getMaxFramePayloadLength() != null)
+                ? props.getWebsocket().getMaxFramePayloadLength().toBytes()
+                : 512L * 1024L;
         GatewayPanoramaReport.EdgeSecurityReport secReport = new GatewayPanoramaReport.EdgeSecurityReport(
                 secProps.isEnabled(),
                 secProps.isSaTokenEnabled(),
@@ -172,7 +176,10 @@ public class GatewayPanoramaEndpoint {
                 secProps.getIpWhitelist() != null ? secProps.getIpWhitelist().size() : 0,
                 secProps.getSanitizeHeaders() != null ? secProps.getSanitizeHeaders().size() : 0,
                 defaultLoginType,
-                loginTypeMappingCount
+                loginTypeMappingCount,
+                wsTicketEnabled,
+                secProps.isStripSubprotocolBearer(),
+                wsMaxFrameBytes
         );
 
         // 4. 开放接口 API 签名防篡改诊断

@@ -11,8 +11,10 @@ import cn.dev33.satoken.session.SaSession;
 import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
+import io.github.atengk.cloud.gateway.model.GatewayWsTicketPrincipal;
 import io.github.atengk.cloud.gateway.properties.AtengGatewaySecurityProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayTenantProperties;
+import io.github.atengk.cloud.gateway.spi.ReactiveGatewayWsTicketResolver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -20,6 +22,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.http.HttpCookie;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
@@ -27,9 +30,12 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
+import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -443,5 +449,207 @@ class SaTokenGatewayFilterTest {
             }
             return StpUtil.getTokenValue();
         });
+    }
+
+    @Test
+    @DisplayName("WS 握手一次性短票据还原身份并剥离 Query 参数及防重放")
+    void testWsShortTicketAuthenticationAndSingleUseReplayBlock() {
+        AtengGatewaySecurityProperties properties = new AtengGatewaySecurityProperties();
+        properties.setSameTokenEnabled(false);
+        properties.getWsTicket().setEnabled(true);
+        properties.getWsTicket().setStripQueryParam(true);
+
+        Map<String, GatewayWsTicketPrincipal> oneTimeTickets = new ConcurrentHashMap<>();
+        oneTimeTickets.put("tk-valid-1", new GatewayWsTicketPrincipal("u-9527", "t-ws-01"));
+
+        ReactiveGatewayWsTicketResolver resolver = (ex, ticket, loginType) -> {
+            GatewayWsTicketPrincipal principal = oneTimeTickets.remove(ticket);
+            return Mono.justOrEmpty(principal);
+        };
+
+        SaTokenGatewayFilter filter = new SaTokenGatewayFilter(properties, new AtengGatewayTenantProperties(), resolver);
+
+        // 1. 首次合法握手：还原身份、锁定租户、剥离 ticket 参数并保留其余 Query 参数
+        MockServerWebExchange firstExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/ws/realtime?ticket=tk-valid-1&room=screen-a&lang=zh")
+                        .header("Upgrade", "websocket")
+                        .header("Connection", "Upgrade")
+                        .build());
+        ServerWebExchange passedExchange = executeAndCaptureExchange(filter, firstExchange);
+        assertEquals("u-9527", passedExchange.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
+        assertEquals("t-ws-01", passedExchange.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+        assertEquals(Boolean.TRUE, passedExchange.getAttribute(GatewayConstants.ATTR_AUTHENTICATED));
+        assertEquals(Boolean.TRUE, passedExchange.getAttribute(GatewayConstants.ATTR_WS_TICKET_AUTHENTICATED));
+        assertEquals(Boolean.TRUE, passedExchange.getAttribute(GatewayConstants.ATTR_TENANT_LOCKED));
+        URI forwardedUri = passedExchange.getRequest().getURI();
+        assertNull(passedExchange.getRequest().getQueryParams().getFirst("ticket"));
+        assertEquals("room=screen-a&lang=zh", forwardedUri.getRawQuery());
+
+        // 2. 重放同票据：已被核销销毁，严格阻断 401
+        MockServerWebExchange replayExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/ws/realtime?ticket=tk-valid-1&room=screen-a")
+                        .header("Upgrade", "websocket")
+                        .header("Connection", "Upgrade")
+                        .build());
+        ResponseStatusException replayEx = assertThrows(ResponseStatusException.class,
+                () -> executeAndCaptureExchange(filter, replayExchange));
+        assertEquals(HttpStatus.UNAUTHORIZED, replayEx.getStatusCode());
+    }
+
+    @Test
+    @DisplayName("WS 握手白名单路径若显式携带无效票据仍 Fail-Closed 且跨账号体系严禁越界")
+    void testWsTicketFailClosedOnWhitelistAndCrossLoginTypeMismatch() {
+        setupRealReactorSaContext();
+        AtengGatewaySecurityProperties properties = new AtengGatewaySecurityProperties();
+        properties.setSameTokenEnabled(false);
+        properties.setExcludePaths(List.of("/ws/public/**"));
+        Map<String, List<String>> mappings = new LinkedHashMap<>();
+        mappings.put("admin", List.of("/ws/admin/**"));
+        properties.setLoginTypeMappings(mappings);
+        properties.getWsTicket().setEnabled(true);
+
+        Map<String, GatewayWsTicketPrincipal> store = new ConcurrentHashMap<>();
+        store.put("tk-member", new GatewayWsTicketPrincipal("m-100", "t-1", "member"));
+        ReactiveGatewayWsTicketResolver resolver = (ex, ticket, lt) -> Mono.justOrEmpty(store.remove(ticket));
+
+        SaTokenGatewayFilter filter = new SaTokenGatewayFilter(properties, new AtengGatewayTenantProperties(), resolver);
+
+        // 1. 即使命中白名单路径，只要显式携带无效票据，必须 Fail-Closed 拒绝 401（绝不回退匿名放行）
+        MockServerWebExchange invalidWhitelistWs = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/ws/public/stream?ws_ticket=invalid-tk")
+                        .header("Upgrade", "WebSocket")
+                        .build());
+        ResponseStatusException ex1 = assertThrows(ResponseStatusException.class,
+                () -> executeAndCaptureExchange(filter, invalidWhitelistWs));
+        assertEquals(HttpStatus.UNAUTHORIZED, ex1.getStatusCode());
+
+        // 2. 票据显式声明属于 member 体系，访问 /ws/admin/live（要求 admin 体系）必须阻断 401
+        MockServerWebExchange crossTypeWs = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/ws/admin/live?ticket=tk-member")
+                        .header("Upgrade", "websocket")
+                        .build());
+        ResponseStatusException ex2 = assertThrows(ResponseStatusException.class,
+                () -> executeAndCaptureExchange(filter, crossTypeWs));
+        assertEquals(HttpStatus.UNAUTHORIZED, ex2.getStatusCode());
+
+        // 3. 白名单路径未携带任何票据参数时按原有白名单语义放行
+        MockServerWebExchange cleanWhitelistWs = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/ws/public/stream")
+                        .header("Upgrade", "websocket")
+                        .build());
+        ServerWebExchange passedWhitelist = executeAndCaptureExchange(filter, cleanWhitelistWs);
+        assertNull(passedWhitelist.getAttribute(GatewayConstants.ATTR_WS_TICKET_AUTHENTICATED));
+    }
+
+    @Test
+    @DisplayName("anonymous-only-paths 对 WS 票据保持最高隔离优先级并支持同步剥离协议 Bearer")
+    void testAnonymousOnlyPathsSkipWsTicketExtractionButStripSubprotocolBearer() {
+        AtengGatewaySecurityProperties properties = new AtengGatewaySecurityProperties();
+        properties.setSameTokenEnabled(true);
+        properties.setAnonymousOnlyPaths(List.of("/public/ws/**"));
+        properties.getWsTicket().setEnabled(true);
+        properties.setStripSubprotocolBearer(true);
+
+        try (MockedStatic<SaSameUtil> mockedSame = Mockito.mockStatic(SaSameUtil.class)) {
+            mockedSame.when(SaSameUtil::getToken).thenReturn("same-anon-ws");
+
+            AtomicBoolean resolverInvoked = new AtomicBoolean(false);
+            ReactiveGatewayWsTicketResolver resolver = (ex, ticket, lt) -> {
+                resolverInvoked.set(true);
+                return Mono.just(new GatewayWsTicketPrincipal("should-not-use", "t-bad"));
+            };
+
+            SaTokenGatewayFilter filter = new SaTokenGatewayFilter(properties, new AtengGatewayTenantProperties(), resolver);
+            MockServerWebExchange exchange = MockServerWebExchange.from(
+                    MockServerHttpRequest.get("/public/ws/notice?ticket=tk-999")
+                            .header("Upgrade", "websocket")
+                            .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "bearer, raw.jwt.secret, realtime.v1")
+                            .build());
+            exchange.getAttributes().put(GatewayConstants.ATTR_USER_ID, "stale-user");
+
+            ServerWebExchange passed = executeAndCaptureExchange(filter, exchange);
+            assertFalse(resolverInvoked.get(), "纯匿名通道禁止提取或核销 WS 票据");
+            assertNull(passed.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
+            assertNull(passed.getAttribute(GatewayConstants.ATTR_USER_ID));
+            assertNull(passed.getAttribute(GatewayConstants.ATTR_WS_TICKET_AUTHENTICATED));
+            assertEquals("same-anon-ws", passed.getRequest().getHeaders().getFirst(GatewayConstants.SAME_TOKEN));
+            assertEquals("bearer, realtime.v1",
+                    passed.getRequest().getHeaders().getFirst(GatewayConstants.SEC_WEBSOCKET_PROTOCOL));
+        }
+    }
+
+    @Test
+    @DisplayName("Sec-WebSocket-Protocol 鉴权令牌多格式受控剥离并保留 RFC 6455 子协议与默认关闭态")
+    void testStripSubprotocolBearerMultiFormatsAndOptInSwitch() {
+        AtengGatewaySecurityProperties properties = new AtengGatewaySecurityProperties();
+        properties.setSameTokenEnabled(false);
+        properties.setExcludePaths(List.of("/ws/**"));
+        properties.setStripSubprotocolBearer(true);
+
+        SaTokenGatewayFilter enabledFilter = new SaTokenGatewayFilter(properties);
+
+        // 格式 1："bearer, <token>, realtime.v1" -> 保留 "bearer" 与 "realtime.v1"
+        MockServerWebExchange ex1 = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/ws/chat")
+                        .header("Upgrade", "websocket")
+                        .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "bearer, eyJhbGciOiJIUzI1NiJ9.payload.sig, realtime.v1")
+                        .build());
+        ServerWebExchange passed1 = executeAndCaptureExchange(enabledFilter, ex1);
+        assertEquals("bearer, realtime.v1",
+                passed1.getRequest().getHeaders().getFirst(GatewayConstants.SEC_WEBSOCKET_PROTOCOL));
+
+        // 格式 2："Bearer <token>, custom.v2" -> 仅剩 "custom.v2"
+        MockServerWebExchange ex2 = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/ws/chat")
+                        .header("Upgrade", "websocket")
+                        .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig, custom.v2")
+                        .build());
+        ServerWebExchange passed2 = executeAndCaptureExchange(enabledFilter, ex2);
+        assertEquals("custom.v2",
+                passed2.getRequest().getHeaders().getFirst(GatewayConstants.SEC_WEBSOCKET_PROTOCOL));
+
+        // 格式 3：仅包含 "Bearer.<token>" -> 剥离后列表为空，整行移除请求头
+        MockServerWebExchange ex3 = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/ws/chat")
+                        .header("Upgrade", "websocket")
+                        .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "Bearer.eyJtoken")
+                        .build());
+        ServerWebExchange passed3 = executeAndCaptureExchange(enabledFilter, ex3);
+        assertFalse(passed3.getRequest().getHeaders().containsKey(GatewayConstants.SEC_WEBSOCKET_PROTOCOL));
+
+        // 边界 4：非 GET Upgrade 请求（如普通 HTTP POST）不触发剥离
+        MockServerWebExchange nonWsEx = MockServerWebExchange.from(
+                MockServerHttpRequest.method(HttpMethod.POST, "/ws/chat")
+                        .header("Upgrade", "websocket")
+                        .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "Bearer.eyJtoken, realtime.v1")
+                        .build());
+        ServerWebExchange passedNonWs = executeAndCaptureExchange(enabledFilter, nonWsEx);
+        assertEquals("Bearer.eyJtoken, realtime.v1",
+                passedNonWs.getRequest().getHeaders().getFirst(GatewayConstants.SEC_WEBSOCKET_PROTOCOL));
+
+        // 边界 5：默认 stripSubprotocolBearer=false 时不清洗任何元素
+        AtengGatewaySecurityProperties disabledProps = new AtengGatewaySecurityProperties();
+        disabledProps.setSameTokenEnabled(false);
+        disabledProps.setExcludePaths(List.of("/ws/**"));
+        assertFalse(disabledProps.isStripSubprotocolBearer());
+        SaTokenGatewayFilter disabledFilter = new SaTokenGatewayFilter(disabledProps);
+        MockServerWebExchange untouchedEx = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/ws/chat")
+                        .header("Upgrade", "websocket")
+                        .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "bearer, secret.token, realtime.v1")
+                        .build());
+        ServerWebExchange passedUntouched = executeAndCaptureExchange(disabledFilter, untouchedEx);
+        assertEquals("bearer, secret.token, realtime.v1",
+                passedUntouched.getRequest().getHeaders().getFirst(GatewayConstants.SEC_WEBSOCKET_PROTOCOL));
+    }
+
+    private ServerWebExchange executeAndCaptureExchange(SaTokenGatewayFilter filter, MockServerWebExchange exchange) {
+        AtomicReference<ServerWebExchange> captured = new AtomicReference<>();
+        GatewayFilterChain chain = ex -> {
+            captured.set(ex);
+            return Mono.empty();
+        };
+        filter.filter(exchange, chain).block();
+        return captured.get();
     }
 }

@@ -25,6 +25,7 @@ import io.github.atengk.cloud.gateway.provider.InMemorySignSecretProvider;
 import io.github.atengk.cloud.gateway.provider.LegacyGatewayNonceValidatorAdapter;
 import io.github.atengk.cloud.gateway.provider.PropertiesGatewaySignKeyProvider;
 import io.github.atengk.cloud.gateway.provider.PropertiesIpFilterProvider;
+import io.github.atengk.cloud.gateway.provider.SaTokenDaoReactiveGatewayWsTicketResolver;
 import io.github.atengk.cloud.gateway.ratelimit.ApiKeyResolver;
 import io.github.atengk.cloud.gateway.ratelimit.HeaderKeyResolver;
 import io.github.atengk.cloud.gateway.ratelimit.IpKeyResolver;
@@ -42,6 +43,7 @@ import io.github.atengk.cloud.gateway.spi.GatewaySignKeyProvider;
 import io.github.atengk.cloud.gateway.spi.GatewayTenantSwitchValidator;
 import io.github.atengk.cloud.gateway.spi.IpFilterProvider;
 import io.github.atengk.cloud.gateway.spi.ReactiveGatewayNonceValidator;
+import io.github.atengk.cloud.gateway.spi.ReactiveGatewayWsTicketResolver;
 import io.github.atengk.cloud.gateway.spi.SignSecretProvider;
 import io.github.atengk.cloud.gateway.spi.TrafficTagResolver;
 import org.springframework.beans.factory.ObjectProvider;
@@ -74,7 +76,7 @@ import org.springframework.core.env.Environment;
  * @since 2026-10-28
  */
 @AutoConfiguration
-@AutoConfigureAfter(AtengGatewaySignRedisAutoConfiguration.class)
+@AutoConfigureAfter({AtengGatewaySignRedisAutoConfiguration.class, AtengGatewayWsTicketRedisAutoConfiguration.class})
 @AutoConfigureBefore(value = GatewayAutoConfiguration.class, name = "io.github.atengk.cloud.nacos.loadbalancer.AtengNacosLoadBalancerAutoConfiguration")
 @ConditionalOnClass(GlobalFilter.class)
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.REACTIVE)
@@ -120,13 +122,26 @@ public class AtengGatewayAutoConfiguration {
     @ConditionalOnClass(HttpClientCustomizer.class)
     public HttpClientCustomizer gatewayHttpClientCustomizer(
             AtengGatewayProperties properties,
-            ObjectProvider<HttpClientProperties> httpClientPropertiesProvider) {
-        // 兜底对齐：若测试或定制上下文未触发 EnvironmentPostProcessor，仍确保默认 responseTimeout 落入原生 HttpClientProperties
+            ObjectProvider<HttpClientProperties> httpClientPropertiesProvider,
+            Environment environment) {
+        // 兜底对齐：若测试或定制上下文未触发 EnvironmentPostProcessor，仍确保默认 responseTimeout 与 WebSocket 参数落入原生 HttpClientProperties
         HttpClientProperties httpClientProperties = httpClientPropertiesProvider.getIfAvailable();
-        if (httpClientProperties != null
-                && httpClientProperties.getResponseTimeout() == null
-                && properties.getResponseTimeout() != null) {
-            httpClientProperties.setResponseTimeout(properties.getResponseTimeout());
+        if (httpClientProperties != null) {
+            if (httpClientProperties.getResponseTimeout() == null
+                    && properties.getResponseTimeout() != null) {
+                httpClientProperties.setResponseTimeout(properties.getResponseTimeout());
+            }
+            if (properties.getWebsocket() != null) {
+                HttpClientProperties.Websocket wsProps = httpClientProperties.getWebsocket();
+                if (wsProps.getMaxFramePayloadLength() == null
+                        && properties.getWebsocket().getMaxFramePayloadLength() != null) {
+                    wsProps.setMaxFramePayloadLength(AtengGatewayEnvironmentPostProcessor.resolveMaxFramePayloadBytes(
+                            properties.getWebsocket().getMaxFramePayloadLength(), null));
+                }
+                if (environment == null || !environment.containsProperty("spring.cloud.gateway.httpclient.websocket.proxy-ping")) {
+                    wsProps.setProxyPing(properties.getWebsocket().isProxyPing());
+                }
+            }
         }
         return httpClient -> {
             reactor.netty.http.client.HttpClient client = httpClient;
@@ -216,8 +231,8 @@ public class AtengGatewayAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     @ConditionalOnProperty(prefix = "ateng.cloud.gateway.access-log", name = "enabled", havingValue = "true", matchIfMissing = false)
-    public GatewayAccessLogFilter gatewayAccessLogFilter(AtengGatewayProperties properties) {
-        return new GatewayAccessLogFilter(properties.getAccessLog());
+    public GatewayAccessLogFilter gatewayAccessLogFilter(AtengGatewayProperties properties, Environment environment) {
+        return new GatewayAccessLogFilter(properties.getAccessLog(), properties.getSecurity(), environment);
     }
 
     /**
@@ -407,18 +422,35 @@ public class AtengGatewayAutoConfiguration {
         }
 
         /**
+         * 注册无 Redis 环境下基于 SaTokenDao 的单机兜底 WebSocket 握手短票据原子消费解析器
+         */
+        @Bean
+        @ConditionalOnMissingBean(ReactiveGatewayWsTicketResolver.class)
+        @ConditionalOnProperty(prefix = "ateng.cloud.gateway.security", name = "sa-token-enabled", havingValue = "true", matchIfMissing = true)
+        public ReactiveGatewayWsTicketResolver saTokenDaoReactiveGatewayWsTicketResolver(
+                AtengGatewayProperties properties,
+                ObjectProvider<ObjectMapper> objectMapperProvider) {
+            return new SaTokenDaoReactiveGatewayWsTicketResolver(
+                    properties.getSecurity(),
+                    objectMapperProvider.getIfAvailable()
+            );
+        }
+
+        /**
          * 注册 Sa-Token 反应式微服务网关集中安全鉴权与零信任防御全局过滤器
          */
         @Bean
         @ConditionalOnMissingBean
         @ConditionalOnProperty(prefix = "ateng.cloud.gateway.security", name = "sa-token-enabled", havingValue = "true", matchIfMissing = true)
-        public SaTokenGatewayFilter saTokenGatewayFilter(AtengGatewayProperties properties) {
+        public SaTokenGatewayFilter saTokenGatewayFilter(
+                AtengGatewayProperties properties,
+                ObjectProvider<ReactiveGatewayWsTicketResolver> wsTicketResolverProvider) {
             // 定制 Sa-Token 防火墙检测失败处理逻辑，转译为统一 HTTP 400 Bad Request
             cn.dev33.satoken.strategy.SaFirewallStrategy.instance.checkFailHandle = (e, req, res, ext) -> {
                 throw new org.springframework.web.server.ResponseStatusException(
                         org.springframework.http.HttpStatus.BAD_REQUEST, "非法请求路径：检测到目录穿越或畸形字符", e);
             };
-            return new SaTokenGatewayFilter(properties.getSecurity(), properties.getTenant());
+            return new SaTokenGatewayFilter(properties.getSecurity(), properties.getTenant(), wsTicketResolverProvider);
         }
     }
 

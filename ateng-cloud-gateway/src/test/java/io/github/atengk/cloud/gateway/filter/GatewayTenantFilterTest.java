@@ -236,4 +236,42 @@ class GatewayTenantFilterTest {
             return Mono.empty();
         }).block();
     }
+
+    @Test
+    @DisplayName("WS 握手短票据锁定租户（ATTR_TENANT_LOCKED=true）时禁止超管二次切换工作租户")
+    void testTenantLockedBlocksSuperAdminSwitch() {
+        AtengGatewayTenantProperties properties = new AtengGatewayTenantProperties();
+        properties.setAllowSuperAdminSwitch(true);
+        properties.setPlatformTenantIds(List.of("0"));
+        GatewayTenantFilter tenantFilter = new GatewayTenantFilter(properties);
+
+        MockServerWebExchange lockedExchange = MockServerWebExchange.from(MockServerHttpRequest.get("/ws/chat").build());
+        lockedExchange.getAttributes().put(GatewayConstants.ATTR_AUTHENTICATED, Boolean.TRUE);
+        lockedExchange.getAttributes().put(GatewayConstants.ATTR_TENANT_LOCKED, Boolean.TRUE);
+        lockedExchange.getAttributes().put(GatewayConstants.ATTR_USER_ID, "1");
+        lockedExchange.getAttributes().put(GatewayConstants.ATTR_TENANT_ID, "2002");
+        lockedExchange.getAttributes().put(GatewayConstants.ATTR_SUPER_ADMIN, Boolean.TRUE);
+        lockedExchange.getAttributes().put(GatewayConstants.ATTR_REQUESTED_TENANT_ID, "9999");
+
+        tenantFilter.filter(lockedExchange, ex -> {
+            assertEquals("2002", ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertEquals("2002", ex.getAttribute(GatewayConstants.ATTR_TENANT_ID));
+            return Mono.empty();
+        }).block();
+
+        // 无租户的锁定会话（如平台全局票据）仍强制清理外部注入头
+        MockServerWebExchange lockedNoTenant = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/ws/chat").header(GatewayConstants.X_TENANT_ID, "9999").build());
+        lockedNoTenant.getAttributes().put(GatewayConstants.ATTR_AUTHENTICATED, Boolean.TRUE);
+        lockedNoTenant.getAttributes().put(GatewayConstants.ATTR_TENANT_LOCKED, Boolean.TRUE);
+        lockedNoTenant.getAttributes().put(GatewayConstants.ATTR_USER_ID, "1");
+        lockedNoTenant.getAttributes().put(GatewayConstants.ATTR_SUPER_ADMIN, Boolean.TRUE);
+        lockedNoTenant.getAttributes().put(GatewayConstants.ATTR_REQUESTED_TENANT_ID, "9999");
+
+        tenantFilter.filter(lockedNoTenant, ex -> {
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertNull(ex.getAttribute(GatewayConstants.ATTR_TENANT_ID));
+            return Mono.empty();
+        }).block();
+    }
 }

@@ -17,6 +17,7 @@ import reactor.netty.http.client.HttpClient;
 import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 网关超时基线与 Reactor Netty HttpClient 解耦契约测试
@@ -88,6 +89,66 @@ class AtengGatewayResponseTimeoutTest {
                             .isNull();
                     assertThat(gatewayProps.getResponseTimeout()).isEqualTo(Duration.ofSeconds(12));
                     assertThat(scgProps.getResponseTimeout()).isEqualTo(Duration.ofSeconds(12));
+                    assertThat(scgProps.getWebsocket().getMaxFramePayloadLength()).isEqualTo(512 * 1024);
+                    assertThat(scgProps.getWebsocket().isProxyPing()).isTrue();
+                });
+    }
+
+    @Test
+    @DisplayName("EnvironmentPostProcessor：默认与自定义 WebSocket max-frame-payload-length 与 proxy-ping 对齐及显式原生配置优先")
+    void shouldPropagateWebSocketPropertiesAndRespectExplicitOverrides() {
+        MockEnvironment defaultEnv = new MockEnvironment();
+        new AtengGatewayEnvironmentPostProcessor().postProcessEnvironment(defaultEnv, new SpringApplication(Object.class));
+        assertThat(defaultEnv.getProperty("spring.cloud.gateway.httpclient.websocket.max-frame-payload-length"))
+                .isEqualTo(String.valueOf(512 * 1024));
+        assertThat(defaultEnv.getProperty("spring.cloud.gateway.httpclient.websocket.proxy-ping"))
+                .isEqualTo("true");
+
+        MockEnvironment customEnv = new MockEnvironment()
+                .withProperty("ateng.cloud.gateway.websocket.max-frame-payload-length", "1MB")
+                .withProperty("ateng.cloud.gateway.websocket.proxy-ping", "false");
+        new AtengGatewayEnvironmentPostProcessor().postProcessEnvironment(customEnv, new SpringApplication(Object.class));
+        assertThat(customEnv.getProperty("spring.cloud.gateway.httpclient.websocket.max-frame-payload-length"))
+                .isEqualTo(String.valueOf(1024 * 1024));
+        assertThat(customEnv.getProperty("spring.cloud.gateway.httpclient.websocket.proxy-ping"))
+                .isEqualTo("false");
+
+        MockEnvironment explicitNativeEnv = new MockEnvironment()
+                .withProperty("ateng.cloud.gateway.websocket.max-frame-payload-length", "1MB")
+                .withProperty("ateng.cloud.gateway.websocket.proxy-ping", "false")
+                .withProperty("spring.cloud.gateway.httpclient.websocket.max-frame-payload-length", "262144")
+                .withProperty("spring.cloud.gateway.httpclient.websocket.proxy-ping", "true");
+        new AtengGatewayEnvironmentPostProcessor().postProcessEnvironment(explicitNativeEnv, new SpringApplication(Object.class));
+        assertThat(explicitNativeEnv.getProperty("spring.cloud.gateway.httpclient.websocket.max-frame-payload-length"))
+                .isEqualTo("262144");
+        assertThat(explicitNativeEnv.getProperty("spring.cloud.gateway.httpclient.websocket.proxy-ping"))
+                .isEqualTo("true");
+
+        MockEnvironment disabledEnv = new MockEnvironment()
+                .withProperty("ateng.cloud.gateway.enabled", "false");
+        new AtengGatewayEnvironmentPostProcessor().postProcessEnvironment(disabledEnv, new SpringApplication(Object.class));
+        assertThat(disabledEnv.getProperty("spring.cloud.gateway.httpclient.websocket.max-frame-payload-length")).isNull();
+
+        MockEnvironment invalidSizeEnv = new MockEnvironment()
+                .withProperty("ateng.cloud.gateway.websocket.max-frame-payload-length", "0B");
+        assertThatThrownBy(() -> new AtengGatewayEnvironmentPostProcessor()
+                .postProcessEnvironment(invalidSizeEnv, new SpringApplication(Object.class)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("gatewayHttpClientCustomizer：兜底同步 WebSocket 帧上限与 proxyPing 且不覆盖显式原生配置")
+    void shouldFallbackAlignWebSocketHttpClientProperties() {
+        contextRunner
+                .withBean(HttpClientProperties.class, HttpClientProperties::new)
+                .withPropertyValues(
+                        "ateng.cloud.gateway.websocket.max-frame-payload-length=768KB",
+                        "ateng.cloud.gateway.websocket.proxy-ping=false"
+                )
+                .run(context -> {
+                    HttpClientProperties scgProps = context.getBean(HttpClientProperties.class);
+                    assertThat(scgProps.getWebsocket().getMaxFramePayloadLength()).isEqualTo(768 * 1024);
+                    assertThat(scgProps.getWebsocket().isProxyPing()).isFalse();
                 });
     }
 }

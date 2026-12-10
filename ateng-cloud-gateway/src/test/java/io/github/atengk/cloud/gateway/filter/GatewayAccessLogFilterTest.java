@@ -2,16 +2,22 @@ package io.github.atengk.cloud.gateway.filter;
 
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayAccessLogProperties;
+import io.github.atengk.cloud.gateway.properties.AtengGatewaySecurityProperties;
+import io.github.atengk.cloud.gateway.util.GatewayQuerySanitizer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -143,6 +149,46 @@ public class GatewayAccessLogFilterTest {
         };
 
         filter.filter(exchange, chain).block();
+        assertTrue(executed.get());
+    }
+
+    @Test
+    @DisplayName("自动联动脱敏自定义 token-name、多账号 <tokenName>-<loginType> 及 WS 短票据参数名")
+    void testAccessLogAutoMasksCustomTokenNamesAndWsTicketParams() {
+        AtengGatewayAccessLogProperties logProps = new AtengGatewayAccessLogProperties();
+        logProps.setEnabled(true);
+        logProps.setIncludeQuery(true);
+        logProps.setMaskKeys(List.of("customSecret"));
+
+        AtengGatewaySecurityProperties secProps = new AtengGatewaySecurityProperties();
+        secProps.setDefaultLoginType("member");
+        secProps.setLoginTypeMappings(Map.of(
+                "admin", List.of("/admin/**"),
+                "vip", List.of("/vip/**")
+        ));
+        secProps.getWsTicket().setParamNames(List.of("ticket", "customWsTkt"));
+
+        MockEnvironment env = new MockEnvironment()
+                .withProperty("sa-token.token-name", "ateng-auth");
+
+        GatewayAccessLogFilter filter = new GatewayAccessLogFilter(logProps, secProps, env);
+
+        String sanitized = GatewayQuerySanitizer.sanitize(
+                "ateng-auth=t0&ateng-auth-admin=t1&ateng-auth-vip=t2&ateng-auth-member=t3&customWsTkt=wt1&customSecret=s1&room=lobby",
+                filter.resolveEffectiveMaskKeys()
+        );
+        assertEquals(
+                "ateng-auth=***&ateng-auth-admin=***&ateng-auth-vip=***&ateng-auth-member=***&customWsTkt=***&customSecret=***&room=lobby",
+                sanitized
+        );
+
+        MockServerHttpRequest request = MockServerHttpRequest.get("/ws/chat?ateng-auth-admin=secretToken&customWsTkt=oneTimeTicket&room=lobby")
+                .build();
+        AtomicBoolean executed = new AtomicBoolean(false);
+        filter.filter(MockServerWebExchange.from(request), ex -> {
+            executed.set(true);
+            return Mono.empty();
+        }).block();
         assertTrue(executed.get());
     }
 }

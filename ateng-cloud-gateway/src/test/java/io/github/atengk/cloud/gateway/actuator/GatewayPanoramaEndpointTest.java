@@ -78,6 +78,9 @@ public class GatewayPanoramaEndpointTest {
                 "admin", Collections.singletonList("/admin/**"),
                 "member", Collections.singletonList("/app/**")
         ));
+        props.getSecurity().getWsTicket().setEnabled(true);
+        props.getSecurity().setStripSubprotocolBearer(true);
+        props.getWebsocket().setMaxFramePayloadLength(org.springframework.util.unit.DataSize.ofMegabytes(1));
         props.getSign().setEnabled(true);
         props.getSign().setBodyEnabled(true);
         props.getSign().setIncludePaths(Collections.singletonList("/api/open/**"));
@@ -157,6 +160,9 @@ public class GatewayPanoramaEndpointTest {
         assertEquals(1, sec.ipWhitelistCount(), "IP 白名单应准确计数为 1 条");
         assertEquals("member", sec.defaultLoginType());
         assertEquals(2, sec.loginTypeMappingCount());
+        assertTrue(sec.wsTicketEnabled());
+        assertTrue(sec.stripSubprotocolBearer());
+        assertEquals(1024L * 1024L, sec.wsMaxFramePayloadBytes());
 
         // 4. 开放接口签名检验
         GatewayPanoramaReport.SignGuardReport sign = report.signGuard();
@@ -312,5 +318,11 @@ public class GatewayPanoramaEndpointTest {
         assertEquals("RSA_AES_GCM", legacyReport.cryptoGuard().algorithm());
         assertEquals("CLIENT_PUBLIC_KEY", legacyReport.cryptoGuard().responseKeyMode());
         assertEquals("v1", legacyReport.cryptoGuard().activeKeyId());
+
+        GatewayPanoramaReport.EdgeSecurityReport legacy11Arg = new GatewayPanoramaReport.EdgeSecurityReport(
+                true, true, true, true, true, true, 0, 0, 9, "login", 0);
+        assertFalse(legacy11Arg.wsTicketEnabled());
+        assertFalse(legacy11Arg.stripSubprotocolBearer());
+        assertEquals(512L * 1024L, legacy11Arg.wsMaxFramePayloadBytes());
     }
 }

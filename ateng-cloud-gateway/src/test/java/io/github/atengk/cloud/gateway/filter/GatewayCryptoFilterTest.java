@@ -22,6 +22,7 @@ import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.core.io.buffer.NettyDataBuffer;
 import org.springframework.core.io.buffer.NettyDataBufferFactory;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
@@ -538,5 +539,80 @@ class GatewayCryptoFilterTest {
         assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, outMissingPub500.getResponse().getStatusCode());
         assertFalse(outMissingPub500.getResponse().getHeaders().containsKey("X-Custom-Key"));
         assertFalse(outMissingPub500.getResponse().getHeaders().containsKey("X-Custom-Iv"));
+    }
+
+    @Test
+    @DisplayName("开启全局加密且 required=true 时 GET+Upgrade:websocket 完整直通放行，非 GET 伪造 Upgrade 仍被拦截")
+    void shouldBypassGetWebSocketUpgradeAndRejectForgedPostUpgrade() {
+        KeyPair serverKp = RsaUtil.generateKeyPair();
+        KeyPair clientKp = RsaUtil.generateKeyPair();
+
+        // 1. REQUEST_SESSION_KEY + required=true 下 GET + Upgrade: websocket 直接透传不返回 400
+        AtengGatewayCryptoProperties spaProps = baseProperties(serverKp, null);
+        spaProps.setIncludePaths(List.of());
+        spaProps.setResponseKeyMode(GatewayCryptoResponseKeyMode.REQUEST_SESSION_KEY);
+        spaProps.setRequired(true);
+        GatewayCryptoFilter spaFilter = createFilter(spaProps);
+
+        MockServerHttpRequest wsGetReq = MockServerHttpRequest.get("/ws/realtime")
+                .header(HttpHeaders.UPGRADE, "WebSocket")
+                .header(HttpHeaders.CONNECTION, "Upgrade")
+                .build();
+        MockServerWebExchange wsGetExchange = MockServerWebExchange.from(wsGetReq);
+        AtomicBoolean wsDownstreamCalled = new AtomicBoolean(false);
+        spaFilter.filter(wsGetExchange, ex -> {
+            wsDownstreamCalled.set(true);
+            ex.getResponse().setStatusCode(HttpStatus.SWITCHING_PROTOCOLS);
+            return ex.getResponse().setComplete();
+        }).block();
+
+        assertTrue(wsDownstreamCalled.get());
+        assertEquals(HttpStatus.SWITCHING_PROTOCOLS, wsGetExchange.getResponse().getStatusCode());
+
+        // 2. CLIENT_PUBLIC_KEY + required=true + encryptError=true 下 GET + Upgrade: websocket 直接透传且不加密响应
+        AtengGatewayCryptoProperties pubProps = baseProperties(serverKp, clientKp);
+        pubProps.setIncludePaths(List.of());
+        pubProps.setRequired(true);
+        pubProps.setEncryptError(true);
+        GatewayCryptoFilter pubFilter = createFilter(pubProps);
+
+        MockServerWebExchange pubWsExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/ws/screen").header(HttpHeaders.UPGRADE, "websocket").build());
+        pubFilter.filter(pubWsExchange, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.BAD_REQUEST);
+            return ex.getResponse().writeWith(Mono.just(
+                    ex.getResponse().bufferFactory().wrap("{\"code\":400}".getBytes(StandardCharsets.UTF_8))));
+        }).block();
+        assertEquals("{\"code\":400}", pubWsExchange.getResponse().getBodyAsString().block());
+        assertFalse(pubWsExchange.getResponse().getHeaders().containsKey(GatewayConstants.X_ENCRYPT_KEY));
+
+        // 3. 恶意 POST 请求伪造 Upgrade: websocket 不得绕过强制解密，必须返回 400
+        MockServerHttpRequest forgedPostReq = MockServerHttpRequest.method(HttpMethod.POST, "/api/crypto/checkout")
+                .header(HttpHeaders.UPGRADE, "websocket")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body("{\"plain\":true}");
+        MockServerWebExchange forgedPostExchange = MockServerWebExchange.from(forgedPostReq);
+        AtomicBoolean forgedDownstreamCalled = new AtomicBoolean(false);
+        spaFilter.filter(forgedPostExchange, ex -> {
+            forgedDownstreamCalled.set(true);
+            return Mono.empty();
+        }).block();
+
+        assertFalse(forgedDownstreamCalled.get());
+        assertEquals(HttpStatus.BAD_REQUEST, forgedPostExchange.getResponse().getStatusCode());
+
+        // 4. 恶意无体 POST 请求伪造 Upgrade: websocket 在 REQUEST_SESSION_KEY + required=true 下同样不得绕过，必须返回 400
+        MockServerHttpRequest forgedEmptyPostReq = MockServerHttpRequest.method(HttpMethod.POST, "/api/crypto/spa/profile")
+                .header(HttpHeaders.UPGRADE, "websocket")
+                .build();
+        MockServerWebExchange forgedEmptyPostExchange = MockServerWebExchange.from(forgedEmptyPostReq);
+        AtomicBoolean forgedEmptyDownstreamCalled = new AtomicBoolean(false);
+        spaFilter.filter(forgedEmptyPostExchange, ex -> {
+            forgedEmptyDownstreamCalled.set(true);
+            return Mono.empty();
+        }).block();
+
+        assertFalse(forgedEmptyDownstreamCalled.get());
+        assertEquals(HttpStatus.BAD_REQUEST, forgedEmptyPostExchange.getResponse().getStatusCode());
     }
 }
