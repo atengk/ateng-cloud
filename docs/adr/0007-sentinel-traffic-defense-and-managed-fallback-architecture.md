@@ -28,7 +28,7 @@
    - 统一归一化非根路径尾部斜杠，内置 36 位 UUID、24/32 位 Hex 哈希串与纯数字收敛，并支持配置预编译的有序 `custom-patterns` 正则规则；
    - 支持 `exclude-patterns` 白名单机制（默认收敛 `/actuator/**`、`/v3/api-docs/**` 等探针），命中时返回空字符串，跳过 Sentinel 资源创建。
 4. **多维调用源解析器 (Multi-Dimensional Origin Resolution)**：
-   - 提供 `AtengRequestOriginParser`，按 `X-Origin-Service` $\rightarrow$ `X-Gateway-Caller` $\rightarrow$ 可选多租户上下文（`TenantContextHolder`，带 `tenant:` 命名空间前缀） $\rightarrow$ 客户端真实 IP $\rightarrow$ 默认值 优先级解析请求调用方，支撑服务级、网关级与租户级授权与流控。
+   - 提供 `AtengRequestOriginParser`，默认保持 `X-Origin-Service` $\rightarrow$ `X-Gateway-Caller` $\rightarrow$ 可选多租户上下文（`TenantContextHolder`，带 `tenant:` 命名空间前缀） $\rightarrow$ 客户端真实 IP $\rightarrow$ 默认值 优先级不变；同时支持可选有序 `origin-headers` 列表（如 `X-App-Key`）、`BEFORE_INTERNAL`/`AFTER_INTERNAL` 顺位控制、全局或按头前缀映射以及非法字符清洗与长度截断，支撑开放应用级、服务级、网关级与租户级授权与流控。
 5. **受管 Feign 降级工厂基类 (Managed Fallback Factory)**：
    - 提供抽象基类 `AtengFallbackFactory<T>`：① 若 `cause` 已是下游普通 `BusinessException` 则原样透传；② 若包含 `BlockException` 则按具体规则类型精准映射为对应 `SentinelResultCode` 并源头联动 `SentinelBlockCounter`；③ 其余网络异常转译为携带原始 `cause` 的 `BusinessException(SentinelResultCode.DEGRADE)`；④ 放行接口 `default` 方法，并对 `List`/`Set`/`Map`/`Optional` 的空降级返回自动执行空集合/`Optional.empty()` 安全保底。
 6. **注解切面逃逸防御与 Web 异常熔断追踪桥接 (Aspect Escape Defense & Exception Trace Bridge)**：

@@ -24,7 +24,7 @@
 | `.properties` | `AtengSentinelNacosRuleProperties` | Nacos 规则订阅强类型配置（`ateng.cloud.sentinel.nacos-rules.*`），含四级上下文继承与 `RuleItemProperties`（5 类规则后缀与开关） |
 | `.handler` | `AtengBlockExceptionHandler` | Spring MVC `BlockExceptionHandler` 默认实现：429/503 状态码对齐、`Result<Void>`、`X-Sentinel-Block-Rule` 与 `Retry-After` 响应头输出 |
 | `.cleaner` | `AtengUrlCleaner` | `UrlCleaner` 实现：支持数字、UUID、长十六进制串及自定义正则归一化（防高基数 URI OOM），并支持 Ant 白名单免检旁路 |
-| `.parser` | `AtengRequestOriginParser` | `RequestOriginParser` 实现：按请求来源头 $\rightarrow$ 网关头 $\rightarrow$ 多租户上下文回退 $\rightarrow$ 客户端 IP 回退 $\rightarrow$ 默认兜底五级解析调用源 |
+| `.parser` | `AtengRequestOriginParser` | `RequestOriginParser` 实现：支持可选有序 `origin-headers` 列表（含前缀、清洗与截断）及请求来源头 $\rightarrow$ 网关头 $\rightarrow$ 多租户上下文回退 $\rightarrow$ 客户端 IP 回退 $\rightarrow$ 默认兜底解析调用源 |
 | `.advice` | `SentinelBlockExceptionAdvice` | `@RestControllerAdvice` + `HandlerExceptionResolver`（`HIGHEST_PRECEDENCE + 100`）：捕获逃逸 `BlockException`、动态代理/反射包装异常及出站受管 `BusinessException(SentinelResultCode)`（带源头防重守卫） |
 | `.advice` | `SentinelExceptionTraceAdvice` | `HandlerExceptionResolver`（`HIGHEST_PRECEDENCE + 50`）：在全局异常切面消化前单次请求幂等执行 `Tracer.trace(ex)`，自动豁免 `BlockException`、4xx、常规 `BusinessException` 与自定义忽略异常 |
 | `.fallback` | `AtengFallbackFactory<T>` | 泛型 JDK 动态代理 `FallbackFactory<T>` 基类：普通 `BusinessException` 原样透传、`BlockException` 精准映射、`SentinelBlockTracked` 源头计数防重、接口 `default` 方法放行、集合/`Optional`/基本类型空安全兜底 |
@@ -62,6 +62,11 @@
 | `ateng.cloud.sentinel.origin-parser.enable-client-ip-fallback` | `boolean` | `true` | 是否在请求头（与可选租户上下文）缺失时回退取客户端真实 IP 作为来源标识 |
 | `ateng.cloud.sentinel.origin-parser.enable-tenant-fallback` | `boolean` | `false` | 是否启用多租户回退：从 `ateng-boot-core` `TenantContextHolder` 提取当前租户 ID（位于请求头之后、客户端 IP 之前） |
 | `ateng.cloud.sentinel.origin-parser.tenant-prefix` | `String` | `"tenant:"` | 启用多租户回退后自动追加的来源前缀（例如租户 `t001` 解析为 `tenant:t001`） |
+| `ateng.cloud.sentinel.origin-parser.origin-headers` | `List<String>` | `[]` | 自定义外部来源请求头有序列表（如 `["X-App-Key"]`；为空时 100% 保持原四级顺序不变） |
+| `ateng.cloud.sentinel.origin-parser.origin-headers-order` | `OriginHeadersOrder` | `BEFORE_INTERNAL` | `origin-headers` 解析顺位：`BEFORE_INTERNAL`（最高优先级）或 `AFTER_INTERNAL`（内部服务/网关头之后、租户上下文之前） |
+| `ateng.cloud.sentinel.origin-parser.origin-header-prefix` | `String` | `""` | 从 `origin-headers` 提取有效值后附加的统一前缀（如 `"app:"` 防与服务名/IP 碰撞） |
+| `ateng.cloud.sentinel.origin-parser.origin-header-prefixes` | `Map<String, String>` | `{}` | 按请求头名称定制来源前缀映射（不区分大小写，优先于 `origin-header-prefix`） |
+| `ateng.cloud.sentinel.origin-parser.origin-max-length` | `int` | `128` | 自定义来源头解析输出的最大字符长度上限（超长截断与非法字符清洗防资源树膨胀） |
 | `ateng.cloud.sentinel.block-advice.enabled` | `boolean` | `true` | 是否启用 `@SentinelResource` 切面逃逸与受管降级异常全局兜底处理器 `SentinelBlockExceptionAdvice` |
 | `ateng.cloud.sentinel.block-advice.http-status-align` | `boolean` | `true` | 切面拦截兜底响应是否同样遵循 HTTP 429/503/403 状态码对齐策略 |
 | `ateng.cloud.sentinel.block-advice.code-mode` | `BlockCodeMode` | `SENTINEL_CODE` | 切面兜底响应 `Result.code` 口径模式：`SENTINEL_CODE`（`4201~4205`）或 `HTTP_STATUS`（`429/503/403`） |
@@ -294,6 +299,12 @@ ateng:
     sentinel:
       origin-parser:
         enabled: true
+        origin-headers:
+          - "X-App-Key"
+        origin-headers-order: BEFORE_INTERNAL
+        origin-header-prefix: "app:"
+        origin-header-prefixes: {}
+        origin-max-length: 128
         origin-header: "X-Origin-Service"
         gateway-header: "X-Gateway-Caller" # 样例工程中演示覆盖为 "X-Gateway-From"
         default-origin: "gateway"
@@ -313,8 +324,9 @@ public Result<String> adminDashboard() {
 
 #### 3) 核心机制与防线解析
 
-`AtengRequestOriginParser` 严格按照五级优先级逐层探测来源标识并修剪首尾空白：
+`AtengRequestOriginParser` 严格按照可配置优先级逐层探测来源标识并修剪首尾空白（当 `origin-headers` 为空时 100% 保持既有顺序）：
 
+0. **自定义有序来源请求头列表**（`origin-headers` 非空时按声明顺序提取首个非空白、经过非法字符过滤与 `origin-max-length` 截断的值，并附加 `origin-header-prefixes` / `origin-header-prefix`；支持 `BEFORE_INTERNAL` 最高优先级或 `AFTER_INTERNAL` 置于内部头之后）
 1. **内部直传服务来源头**（默认 `X-Origin-Service`，兼容旧键 `header-name`）
 2. **网关透传调用者头**（默认 `X-Gateway-Caller`）
 3. **多租户上下文回退**（`enable-tenant-fallback: true` 时读取 `ateng-boot-core` 的 `TenantContextHolder.getTenantId()`，非空时拼接 `tenant-prefix`，如 `tenant:t1001`，实现零请求头改造的多租户独立限流与黑名单封禁）
@@ -1003,6 +1015,11 @@ ateng:
           - "/favicon.ico"
       origin-parser:
         enabled: true
+        origin-headers: []
+        origin-headers-order: BEFORE_INTERNAL
+        origin-header-prefix: ""
+        origin-header-prefixes: {}
+        origin-max-length: 128
         origin-header: "X-Origin-Service"
         gateway-header: "X-Gateway-Caller"
         default-origin: "default"

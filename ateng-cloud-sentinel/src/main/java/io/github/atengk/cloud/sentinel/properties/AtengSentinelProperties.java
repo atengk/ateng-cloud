@@ -5,7 +5,9 @@ import org.springframework.boot.context.properties.NestedConfigurationProperty;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Sentinel 流量防卫底座核心配置属性
@@ -413,6 +415,45 @@ public class AtengSentinelProperties {
          */
         private String tenantPrefix = "tenant:";
 
+        /**
+         * 自定义外部来源请求头有序列表（默认空列表，100% 保持原四级解析顺序不变；配置后按顺序提取首个非空白清洗值，如 ["X-App-Key", "X-Partner-Id"]）
+         */
+        private List<String> originHeaders = new ArrayList<>();
+
+        /**
+         * 自定义 {@link #originHeaders} 与内部服务/网关标头的解析优先级位置（默认 BEFORE_INTERNAL 优先于 X-Origin-Service/X-Gateway-Caller）
+         */
+        private OriginHeadersOrder originHeadersOrder = OriginHeadersOrder.BEFORE_INTERNAL;
+
+        /**
+         * 从 {@link #originHeaders} 提取到有效来源标识后默认附加的统一前缀（默认空字符串，可按需配置如 "app:" 防与 IP/服务名碰撞）
+         */
+        private String originHeaderPrefix = "";
+
+        /**
+         * 按请求头名称定制来源前缀映射（Key 为请求头名称不区分大小写，Value 为对应前缀；优先于 {@link #originHeaderPrefix}）
+         */
+        private Map<String, String> originHeaderPrefixes = new LinkedHashMap<>();
+
+        /**
+         * 自定义来源头解析输出的最大字符长度上限（超长截断防资源监控树膨胀，默认 128）
+         */
+        private int originMaxLength = 128;
+
+        /**
+         * 自定义来源请求头列表 {@link #originHeaders} 相对内部来源标头的解析顺位枚举
+         */
+        public enum OriginHeadersOrder {
+            /**
+             * 最高优先级：优先于 originHeader 与 gatewayHeader 执行提取（适合网关透传外部 AppKey 等调用标识场景）
+             */
+            BEFORE_INTERNAL,
+            /**
+             * 次级优先级：位于 originHeader 与 gatewayHeader 之后、多租户上下文与客户端 IP 之前
+             */
+            AFTER_INTERNAL
+        }
+
         public boolean isEnabled() {
             return enabled;
         }
@@ -481,6 +522,48 @@ public class AtengSentinelProperties {
 
         public void setTenantPrefix(String tenantPrefix) {
             this.tenantPrefix = tenantPrefix;
+        }
+
+        public List<String> getOriginHeaders() {
+            return originHeaders;
+        }
+
+        public void setOriginHeaders(List<String> originHeaders) {
+            this.originHeaders = originHeaders != null ? new ArrayList<>(originHeaders) : new ArrayList<>();
+        }
+
+        public OriginHeadersOrder getOriginHeadersOrder() {
+            return originHeadersOrder;
+        }
+
+        public void setOriginHeadersOrder(OriginHeadersOrder originHeadersOrder) {
+            this.originHeadersOrder = originHeadersOrder != null ? originHeadersOrder : OriginHeadersOrder.BEFORE_INTERNAL;
+        }
+
+        public String getOriginHeaderPrefix() {
+            return originHeaderPrefix;
+        }
+
+        public void setOriginHeaderPrefix(String originHeaderPrefix) {
+            this.originHeaderPrefix = originHeaderPrefix != null ? originHeaderPrefix : "";
+        }
+
+        public Map<String, String> getOriginHeaderPrefixes() {
+            return originHeaderPrefixes;
+        }
+
+        public void setOriginHeaderPrefixes(Map<String, String> originHeaderPrefixes) {
+            this.originHeaderPrefixes = originHeaderPrefixes != null
+                    ? new LinkedHashMap<>(originHeaderPrefixes)
+                    : new LinkedHashMap<>();
+        }
+
+        public int getOriginMaxLength() {
+            return originMaxLength;
+        }
+
+        public void setOriginMaxLength(int originMaxLength) {
+            this.originMaxLength = originMaxLength > 0 ? originMaxLength : 128;
         }
     }
 

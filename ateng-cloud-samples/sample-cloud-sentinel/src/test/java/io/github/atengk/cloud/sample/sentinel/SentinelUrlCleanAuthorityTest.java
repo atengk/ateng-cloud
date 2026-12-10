@@ -69,6 +69,8 @@ class SentinelUrlCleanAuthorityTest {
         RequestContextHolder.resetRequestAttributes();
         blockCounter.reset();
         sentinelProperties.getOriginParser().setEnableTenantFallback(false);
+        sentinelProperties.getOriginParser().setOriginHeaders(Collections.emptyList());
+        sentinelProperties.getOriginParser().setOriginHeaderPrefix("");
     }
 
     @Test
@@ -224,6 +226,32 @@ class SentinelUrlCleanAuthorityTest {
         // 白名单租户正常放行
         TenantContextHolder.setTenantId("vip-1001");
         mockMvc.perform(get("/sample/cloud/sentinel/security/admin/dashboard"))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    @DisplayName("自定义来源头列表 origin-headers 端到端授权：按 X-App-Key 与前缀策略识别开放应用来源并执行白名单校验")
+    void testCustomOriginHeadersAuthorityEndToEnd() throws Exception {
+        sentinelProperties.getOriginParser().setOriginHeaders(List.of("X-App-Key"));
+        sentinelProperties.getOriginParser().setOriginHeaderPrefix("app:");
+
+        AuthorityRule rule = new AuthorityRule();
+        rule.setResource("/sample/cloud/sentinel/security/admin/dashboard");
+        rule.setStrategy(RuleConstant.AUTHORITY_WHITE);
+        rule.setLimitApp("app:partner-vip");
+        AuthorityRuleManager.loadRules(List.of(rule));
+
+        // 1. 携带未授权 AppKey（即使携带内部服务头）按 BEFORE_INTERNAL 优先级命中 app:partner-free -> 429 阻断
+        mockMvc.perform(get("/sample/cloud/sentinel/security/admin/dashboard")
+                        .header("X-App-Key", "partner-free")
+                        .header("X-Origin-Service", "trusted-service"))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .string("X-Sentinel-Block-Rule", "AUTHORITY"));
+
+        // 2. 携带白名单 AppKey -> 解析为 app:partner-vip 并放行
+        mockMvc.perform(get("/sample/cloud/sentinel/security/admin/dashboard")
+                        .header("X-App-Key", "partner-vip"))
                 .andExpect(status().isOk());
     }
 }

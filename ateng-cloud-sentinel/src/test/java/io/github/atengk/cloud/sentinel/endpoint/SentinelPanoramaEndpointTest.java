@@ -268,6 +268,10 @@ class SentinelPanoramaEndpointTest {
         properties.getOriginParser().setOriginHeader("X-Tenant-Origin");
         properties.getOriginParser().setEnableTenantFallback(true);
         properties.getOriginParser().setTenantPrefix("biz-tenant:");
+        properties.getOriginParser().setOriginHeaders(List.of("X-App-Key", "X-Partner-Id"));
+        properties.getOriginParser().setOriginHeadersOrder(
+                AtengSentinelProperties.OriginParserProperties.OriginHeadersOrder.AFTER_INTERNAL);
+        properties.getOriginParser().setOriginHeaderPrefix("app:");
         properties.getBlockHandler().setHttpStatusAlign(false);
         properties.getBlockHandler().setRetryAfter(java.time.Duration.ofSeconds(30));
         properties.getBlockAdvice().setRetryAfter(java.time.Duration.ofSeconds(15));
@@ -296,6 +300,9 @@ class SentinelPanoramaEndpointTest {
         assertThat(webMvc.originParser().originHeader()).isEqualTo("X-Tenant-Origin");
         assertThat(webMvc.originParser().enableTenantFallback()).isTrue();
         assertThat(webMvc.originParser().tenantPrefix()).isEqualTo("biz-tenant:");
+        assertThat(webMvc.originParser().originHeaders()).containsExactly("X-App-Key", "X-Partner-Id");
+        assertThat(webMvc.originParser().originHeadersOrder()).isEqualTo("AFTER_INTERNAL");
+        assertThat(webMvc.originParser().originHeaderPrefix()).isEqualTo("app:");
         assertThat(webMvc.blockHandler().httpStatusAlign()).isFalse();
         assertThat(webMvc.blockHandler().retryAfterSeconds()).isEqualTo(30);
         assertThat(webMvc.blockAdvice().retryAfterSeconds()).isEqualTo(15);
@@ -320,6 +327,13 @@ class SentinelPanoramaEndpointTest {
                 new SentinelPanoramaReport.OriginParserReport("X-Origin", "X-Gw", "default", true);
         assertThat(legacyOrigin.enableTenantFallback()).isFalse();
         assertThat(legacyOrigin.tenantPrefix()).isEqualTo("tenant:");
+        assertThat(legacyOrigin.originHeaders()).isEmpty();
+        assertThat(legacyOrigin.originHeadersOrder()).isEqualTo("BEFORE_INTERNAL");
+        assertThat(legacyOrigin.originHeaderPrefix()).isEmpty();
+
+        SentinelPanoramaReport.OriginParserReport legacySixArgOrigin =
+                new SentinelPanoramaReport.OriginParserReport("X-Origin", "X-Gw", "default", true, true, "t:");
+        assertThat(legacySixArgOrigin.originHeaders()).isEmpty();
 
         SentinelPanoramaReport.BlockHandlerReport legacyHandler =
                 new SentinelPanoramaReport.BlockHandlerReport(true, true);

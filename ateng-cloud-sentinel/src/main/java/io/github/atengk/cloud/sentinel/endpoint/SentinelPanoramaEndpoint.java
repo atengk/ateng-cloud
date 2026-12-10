@@ -265,13 +265,19 @@ public class SentinelPanoramaEndpoint {
         );
 
         AtengSentinelProperties.OriginParserProperties originParser = props.getOriginParser();
+        String originHeadersOrder = originParser.getOriginHeadersOrder() != null
+                ? originParser.getOriginHeadersOrder().name()
+                : AtengSentinelProperties.OriginParserProperties.OriginHeadersOrder.BEFORE_INTERNAL.name();
         SentinelPanoramaReport.OriginParserReport originReport = new SentinelPanoramaReport.OriginParserReport(
                 originParser.getOriginHeader(),
                 originParser.getGatewayHeader(),
                 originParser.getDefaultOrigin(),
                 originParser.isEnableClientIpFallback(),
                 originParser.isEnableTenantFallback(),
-                originParser.getTenantPrefix()
+                originParser.getTenantPrefix(),
+                originParser.getOriginHeaders(),
+                originHeadersOrder,
+                originParser.getOriginHeaderPrefix()
         );
 
         SentinelPanoramaReport.BlockHandlerReport handlerReport = new SentinelPanoramaReport.BlockHandlerReport(

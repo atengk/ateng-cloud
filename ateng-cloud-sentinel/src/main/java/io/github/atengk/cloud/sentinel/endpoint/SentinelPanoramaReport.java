@@ -215,8 +215,36 @@ public record SentinelPanoramaReport(
             String defaultOrigin,
             boolean enableClientIpFallback,
             boolean enableTenantFallback,
-            String tenantPrefix
+            String tenantPrefix,
+            List<String> originHeaders,
+            String originHeadersOrder,
+            String originHeaderPrefix
     ) implements Serializable {
+
+        public OriginParserReport {
+            if (originHeaders == null || originHeaders.isEmpty()) {
+                originHeaders = Collections.emptyList();
+            } else {
+                originHeaders = originHeaders.stream()
+                        .filter(h -> h != null && !h.isBlank())
+                        .map(String::trim)
+                        .toList();
+            }
+        }
+
+        /**
+         * 兼容存量 6 参数构造器
+         */
+        public OriginParserReport(
+                String originHeader,
+                String gatewayHeader,
+                String defaultOrigin,
+                boolean enableClientIpFallback,
+                boolean enableTenantFallback,
+                String tenantPrefix) {
+            this(originHeader, gatewayHeader, defaultOrigin, enableClientIpFallback,
+                    enableTenantFallback, tenantPrefix, Collections.emptyList(), "BEFORE_INTERNAL", "");
+        }
 
         /**
          * 兼容存量 4 参数构造器

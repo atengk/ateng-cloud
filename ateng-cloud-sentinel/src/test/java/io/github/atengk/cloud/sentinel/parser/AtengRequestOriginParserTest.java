@@ -2,11 +2,15 @@ package io.github.atengk.cloud.sentinel.parser;
 
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.cloud.sentinel.properties.AtengSentinelProperties;
+import io.github.atengk.cloud.sentinel.properties.AtengSentinelProperties.OriginParserProperties.OriginHeadersOrder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
+
+import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -148,5 +152,89 @@ class AtengRequestOriginParserTest {
         MockHttpServletRequest noHeaderRequest = new MockHttpServletRequest("GET", "/api/data");
         noHeaderRequest.addHeader("X-Forwarded-For", "203.0.113.195");
         assertThat(parser.parseOrigin(noHeaderRequest)).isEqualTo("203.0.113.195");
+    }
+
+    @Test
+    @DisplayName("自定义有序 origin-headers：按顺序读取首个有效值且默认优先级高于内部服务与网关标头")
+    void testOrderedCustomOriginHeadersDefaultBeforeInternal() {
+        properties.getOriginParser().setOriginHeaders(List.of("X-App-Key", "X-Partner-Id"));
+
+        // 1. 同时携带 X-App-Key、X-Partner-Id 与 X-Origin-Service 时，X-App-Key 优先
+        MockHttpServletRequest reqPrimary = new MockHttpServletRequest("GET", "/api/open/orders");
+        reqPrimary.addHeader("X-Origin-Service", "order-service");
+        reqPrimary.addHeader("X-Gateway-Caller", "api-gateway");
+        reqPrimary.addHeader("X-Partner-Id", "partner-02");
+        reqPrimary.addHeader("X-App-Key", "  app-alpha-01  ");
+        assertThat(parser.parseOrigin(reqPrimary)).isEqualTo("app-alpha-01");
+
+        // 2. X-App-Key 缺失或为空白时按序读取 X-Partner-Id
+        MockHttpServletRequest reqSecond = new MockHttpServletRequest("GET", "/api/open/orders");
+        reqSecond.addHeader("X-App-Key", "   ");
+        reqSecond.addHeader("X-Partner-Id", "partner-02");
+        assertThat(parser.parseOrigin(reqSecond)).isEqualTo("partner-02");
+
+        // 3. 所有自定义请求头均缺失时平滑回退到原有四级策略
+        MockHttpServletRequest reqFallback = new MockHttpServletRequest("GET", "/api/open/orders");
+        reqFallback.addHeader("X-Origin-Service", "order-service");
+        assertThat(parser.parseOrigin(reqFallback)).isEqualTo("order-service");
+    }
+
+    @Test
+    @DisplayName("可配置 originHeadersOrder=AFTER_INTERNAL：位于内部服务/网关头之后、租户上下文与客户端 IP 之前")
+    void testOriginHeadersOrderAfterInternal() {
+        TenantContextHolder.setTenantId("t-99");
+        properties.getOriginParser().setEnableTenantFallback(true);
+        properties.getOriginParser().setOriginHeaders(List.of("X-App-Key"));
+        properties.getOriginParser().setOriginHeadersOrder(OriginHeadersOrder.AFTER_INTERNAL);
+
+        // 1. 存在内部服务标头时优先内部标头
+        MockHttpServletRequest reqInternal = new MockHttpServletRequest("GET", "/api/open/orders");
+        reqInternal.addHeader("X-Origin-Service", "billing-service");
+        reqInternal.addHeader("X-App-Key", "app-001");
+        assertThat(parser.parseOrigin(reqInternal)).isEqualTo("billing-service");
+
+        // 2. 内部标头缺失时命中 X-App-Key（优先于 TenantContextHolder 与客户端 IP）
+        MockHttpServletRequest reqApp = new MockHttpServletRequest("GET", "/api/open/orders");
+        reqApp.addHeader("X-App-Key", "app-001");
+        reqApp.addHeader("X-Forwarded-For", "203.0.113.50");
+        assertThat(parser.parseOrigin(reqApp)).isEqualTo("app-001");
+
+        // 3. 自定义头也缺失时回退 TenantContextHolder
+        MockHttpServletRequest reqTenant = new MockHttpServletRequest("GET", "/api/open/orders");
+        assertThat(parser.parseOrigin(reqTenant)).isEqualTo("tenant:t-99");
+    }
+
+    @Test
+    @DisplayName("支持全局与按头来源前缀策略、非法字符清洗与超长截断保护")
+    void testOriginHeaderPrefixesSanitizationAndTruncation() {
+        properties.getOriginParser().setOriginHeaders(List.of("X-App-Key", "X-Partner-Id", "X-Raw-Id"));
+        properties.getOriginParser().setOriginHeaderPrefix("app:");
+        properties.getOriginParser().setOriginHeaderPrefixes(Map.of(
+                "x-partner-id", "partner:",
+                "X-Raw-Id", ""
+        ));
+        properties.getOriginParser().setOriginMaxLength(20);
+
+        // 1. 命中通用前缀 + 清洗换行/逗号/空格等非法字符
+        MockHttpServletRequest reqApp = new MockHttpServletRequest("GET", "/api/open/orders");
+        reqApp.addHeader("X-App-Key", "mch_01\r\n, injected");
+        assertThat(parser.parseOrigin(reqApp)).isEqualTo("app:mch_01injected");
+
+        // 2. 命中按头定制前缀（不区分大小写）
+        MockHttpServletRequest reqPartner = new MockHttpServletRequest("GET", "/api/open/orders");
+        reqPartner.addHeader("X-Partner-Id", "vip-88");
+        assertThat(parser.parseOrigin(reqPartner)).isEqualTo("partner:vip-88");
+
+        // 3. 显式配置空前缀覆盖全局前缀并触发 20 字符长度截断
+        MockHttpServletRequest reqTruncated = new MockHttpServletRequest("GET", "/api/open/orders");
+        reqTruncated.addHeader("X-Raw-Id", "abcdefghijklmnopqrstuvwxyz");
+        String resolved = parser.parseOrigin(reqTruncated);
+        assertThat(resolved).hasSize(20).isEqualTo("abcdefghijklmnopqrst");
+
+        // 4. 仅包含非法/空白字符的头被清洗跳过，自动向后探测有效头
+        MockHttpServletRequest reqAllIllegal = new MockHttpServletRequest("GET", "/api/open/orders");
+        reqAllIllegal.addHeader("X-App-Key", " , \r\n *** ");
+        reqAllIllegal.addHeader("X-Partner-Id", "valid-09");
+        assertThat(parser.parseOrigin(reqAllIllegal)).isEqualTo("partner:valid-09");
     }
 }
