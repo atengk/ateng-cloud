@@ -28,7 +28,7 @@
 | `GatewayIpFilter` | `GlobalFilter` | `ORDER_IP_FILTER` (`HIGHEST_PRECEDENCE + 5` = `-2147483643`) | 依托 `IpFilterProvider` 执行 IPv4/IPv6 与 CIDR 掩码黑白名单匹配，未授权直接 403 熔断 | `security.ip-filter-enabled=true`（默认开启） |
 | `OpenApiGuardFilter` | 响应式 `WebFilter` | `ORDER_OPENAPI_GUARD` (`HIGHEST_PRECEDENCE + 6` = `-2147483642`) | 守卫 `/docs`、`/v3/api-docs/**` 与 Swagger 资源，提供 `DISABLED`/`BASIC`/`SA_TOKEN`/`PUBLIC` 四模管控 | `openapi.enabled=true`（默认开启） |
 | `GatewaySignGuardFilter` | `GlobalFilter` | `ORDER_SIGN_GUARD` (`-101`) | 校验开放平台四签名头（支持自定义头名、禁静态回退、`LEGACY`/`STANDARD`、多算法 `HMAC_SHA256`/`RSA`/`SM2`、401/403 分级拒止、受信上下文下游透传及可选出站响应回签） | `sign.enabled=true`（默认关闭） |
-| `SaTokenGatewayFilter` | `GlobalFilter` | `ORDER_SA_TOKEN` (`-100`) | 反应式集中登录校验（支持多账号 `login-type-mappings` 路由、`<tokenName>-<loginType>` 懒加载、`login_user` JSON 与 `{tenantId}_{userId}` 解包、超管身份解析）与白名单同步；按 `same-token-enabled` 动态签发 `Same-Token`/`SAME_TOKEN`/`SA-SAME-TOKEN` 与 `X-User-Id` | `security.sa-token-enabled=true`（默认开启） |
+| `SaTokenGatewayFilter` | `GlobalFilter` | `ORDER_SA_TOKEN` (`-100`) | 反应式集中登录校验（支持多账号 `login-type-mappings` 路由、`<tokenName>-<loginType>` 懒加载、`login_user` JSON 与 `{tenantId}_{userId}` 解包、超管身份解析）、纯匿名通道隔离（`anonymous-only-paths`）与白名单同步；按 `same-token-enabled` 动态签发 `Same-Token`/`SAME_TOKEN`/`SA-SAME-TOKEN` 与 `X-User-Id` | `security.sa-token-enabled=true`（默认开启） |
 | `GatewayCryptoFilter` | `GlobalFilter` | `ORDER_CRYPTO` (`-95`) | 边缘 `RSA_AES_GCM`/`SM2_SM4_GCM` 混合加解密、多版本密钥轮转、AAD 绑定、SPA `REQUEST_SESSION_KEY` 无体握手，与 `-101` 构成 `Encrypt-then-Sign` | `crypto.enabled=true`（默认关闭） |
 | `GatewayTenantFilter` | `GlobalFilter` | `ORDER_TENANT` (`-90`) | 鉴权优先锁定会话 `tenantId`；支持平台超管在 `allow-super-admin-switch=true` 下经格式与 `GatewayTenantSwitchValidator` 校验后受控切租户；匿名流量受 `tenant.allow-header` 控制 | `tenant.enabled=true`（默认开启） |
 | `GatewayTrafficTagFilter` | `GlobalFilter` | `ORDER_TRAFFIC_TAG` (`-80`) | 依托 `TrafficTagResolver` 决议全链路灰度标签 `X-Traffic-Tag`；未解析出标签时剥离外部伪造值 | `traffic.enabled=true`（默认开启） |
@@ -103,7 +103,8 @@
 | `ateng.cloud.gateway.security.trace-enabled` | `boolean` | `true` | 是否启用无锁响应式 `X-Trace-Id` 链路追踪生成与透传过滤器 |
 | `ateng.cloud.gateway.security.sa-token-enabled` | `boolean` | `true` | 是否启用基于 Sa-Token 的网关层反应式集中身份鉴权 |
 | `ateng.cloud.gateway.security.same-token-enabled` | `boolean` | `true` | 是否向通过网关的下游请求动态签署注入 `Same-Token` 内部同源凭据 |
-| `ateng.cloud.gateway.security.exclude-paths` | `List<String>` | `[]` | 网关集中鉴权白名单路径列表（支持 AntPath；框架默认同时合并放行静态/健康端点与 `/docs/**`） |
+| `ateng.cloud.gateway.security.exclude-paths` | `List<String>` | `[]` | 网关集中鉴权白名单路径列表（支持 AntPath，命中时允许匿名访问，但携带有效令牌仍提取会话身份；框架默认合并放行静态/健康端点与 `/docs/**`） |
+| `ateng.cloud.gateway.security.anonymous-only-paths` | `List<String>` | `[]` | 纯匿名通道 AntPath 路径列表（匹配优先级高于 `exclude-paths`，免登录放行且强制跳过主会话与租户身份提取，忽略顺带 Cookie/Token，仅按开关签发 `Same-Token`） |
 | `ateng.cloud.gateway.security.default-login-type` | `String` | `login` | 未命中多账号路由映射时回退使用的默认 Sa-Token 账号体系标识 |
 | `ateng.cloud.gateway.security.login-type-mappings` | `Map<String, List<String>>` | `{}` | 多账号体系路由映射（Key 为 `loginType`，Value 为 AntPath 模式列表，最具体模式优先仲裁） |
 | `ateng.cloud.gateway.security.composite-login-id-enabled` | `boolean` | `true` | 缺少 `login_user` 会话载荷时是否受控按首个 `_` 解包 `{tenantId}_{userId}` 复合主键 |
@@ -302,6 +303,9 @@ ateng:
           - "/api/admin/login"
           - "/api/admin/public/**"
           - "/api/app/login"
+        anonymous-only-paths:
+          - "/api/auth/anonymous-screen"
+          - "/api/open/**"
       tenant:
         enabled: true
         allow-header: false # 默认严格禁止未登录请求透传外部 X-Tenant-Id
@@ -431,7 +435,7 @@ public class GatewayAuthController {
 **③ 核心机制与微服务边界防御说明**：
 
 - **零信任内网闭环与多账号隔离**：`SaTokenGatewayFilter`（Order `-100`）先基于 `login-type-mappings`（采用 `AntPathMatcher.getPatternComparator` 最具体模式优先仲裁，未命中回退 `default-login-type`）确定目标账号体系并解析 `StpLogic`（优先复用 `SaManager` 已注册实例，未注册时使用 `ReentrantLock` 无 Pinning 懒加载注册 `<tokenName>-<loginType>`），跨账号凭据严格 401 零回退；校验通过后出站重注纯净 `X-User-Id` 并调用 `SaSameUtil.getToken()` 同步签发 `Same-Token`、`SAME_TOKEN` 与 `SA-SAME-TOKEN`（兼容 `ateng-boot-satoken` 原生 `@CheckSameToken`）；下游微服务强制开启 `sa-token.same-token.check=true`，未携带有效同源凭据的内网直连流量立即 Fail-Closed 401 阻断。
-- **`LoginUser` 协议兼容与复合主键解包**：全兼容读取 Account Session 与 TokenSession 中的 `login_user` JSON 载荷（经 `ateng-boot-core` `JsonUtil` 解析）、`switch_target_user_id` 模拟态、`"tenantId"` 直接键值与 JWT `extra`；当缺少 `login_user` 且 `composite-login-id-enabled=true` 时受控按首个 `_` 解包 `{tenantId}_{userId}`，避免复合串原样透传下游；命中白名单路径亦同步解析目标 `loginType` 并按需提取已登录身份。
+- **`LoginUser` 协议兼容与复合主键解包**：全兼容读取 Account Session 与 TokenSession 中的 `login_user` JSON 载荷（经 `ateng-boot-core` `JsonUtil` 解析）、`switch_target_user_id` 模拟态、`"tenantId"` 直接键值与 JWT `extra`；当缺少 `login_user` 且 `composite-login-id-enabled=true` 时受控按首个 `_` 解包 `{tenantId}_{userId}`，避免复合串原样透传下游；命中普通白名单路径（`exclude-paths`）亦同步解析目标 `loginType` 并按需提取已登录身份；命中纯匿名通道（`anonymous-only-paths`）则优先短路并强制跳过主会话提取（即使客户端顺带携带有效 Cookie/Token 亦不注入 `X-User-Id`/会话 `X-Tenant-Id`），同时保留上游签名过滤器写入的伙伴租户并正常签发 `Same-Token`。
 - **SaReactorSyncHolder 响应桥接**：WebFlux 控制器内同步调用 `StpUtil` / `StpLogic` 时，必须使用 `SaReactorSyncHolder.setContext(exchange, ...)` 包裹并在单步回调结束时自动清理，防止跨请求 ThreadLocal 脏读。
 - **多租户防越权与超管受控切换不变量**：`GatewayTenantFilter`（Order `-90`）默认强制以已认证令牌会话绑定的 `tenantId` 覆盖一切外部入站租户头；仅当显式开启 `allow-super-admin-switch=true` 时，`GatewayHeaderSanitizeFilter` 先行暂存并物理剥离入站 `X-Tenant-Id`，鉴权确认平台租户白名单（`platform-tenant-ids`）与超管角色/权限后，由 `GatewayTenantFilter` 校验安全字符集格式与可选响应式 `GatewayTenantSwitchValidator` SPI 放行切换（普通用户与匿名流量仍 100% 锁死，若下游微服务亦挂载了 `ateng-boot-satoken` 拦截器，须同步开启 `sa-token.tenant.allow-super-admin-switch=true` 防止二次覆写）。
 
@@ -1226,6 +1230,7 @@ ateng:
             - "/api/app/**"
         exclude-paths:
           - "/api/auth/login"
+        anonymous-only-paths:
           - "/api/open/**"
       security-headers:
         enabled: true

@@ -1,11 +1,15 @@
 package io.github.atengk.cloud.sample.gateway;
 
+import cn.dev33.satoken.reactor.context.SaReactorSyncHolder;
+import cn.dev33.satoken.same.SaSameUtil;
+import cn.dev33.satoken.stp.StpUtil;
 import io.github.atengk.boot.core.util.DigestUtil;
 import io.github.atengk.boot.core.util.HmacUtil;
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
 import io.github.atengk.cloud.gateway.ratelimit.HeaderKeyResolver;
 import io.github.atengk.cloud.gateway.ratelimit.IpKeyResolver;
 import io.github.atengk.cloud.gateway.spi.GatewaySignContextPropagator;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -21,15 +25,19 @@ import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.web.reactive.server.EntityExchangeResult;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import reactor.core.publisher.Mono;
 
 import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 /**
  * 通用请求头限流 {@link HeaderKeyResolver} 与 {@code GatewaySignGuardFilter} 严格模式、
@@ -52,6 +60,15 @@ class SampleGatewayHeaderRateLimitAndSignHardeningIntegrationTest {
         @Autowired
         @Qualifier("headerKeyResolver")
         private HeaderKeyResolver headerKeyResolver;
+
+        @AfterEach
+        void cleanupSession() {
+            try {
+                StpUtil.logout("open-leak-admin-99");
+            } catch (Exception ignored) {
+            }
+            SaReactorSyncHolder.clearContext();
+        }
 
         @Test
         @DisplayName("默认主 KeyResolver 保持 IpKeyResolver，headerKeyResolver 支持按 X-App-Key 分桶与 IP 回退")
@@ -110,6 +127,7 @@ class SampleGatewayHeaderRateLimitAndSignHardeningIntegrationTest {
                     "ateng.cloud.gateway.sign.apps.open-active.allowed-paths[0]=/api/open/merchant/inspect-context",
                     "ateng.cloud.gateway.sign.apps.open-disabled.enabled=false",
                     "ateng.cloud.gateway.sign.apps.open-disabled.secret-key=disabled-open-secret-002",
+                    "ateng.cloud.gateway.security.anonymous-only-paths[0]=/api/open/**",
                     "spring.cloud.nacos.discovery.enabled=false",
                     "spring.cloud.nacos.config.enabled=false"
             }
@@ -133,6 +151,15 @@ class SampleGatewayHeaderRateLimitAndSignHardeningIntegrationTest {
         @Autowired
         @Qualifier("headerKeyResolver")
         private HeaderKeyResolver headerKeyResolver;
+
+        @AfterEach
+        void cleanupSession() {
+            try {
+                StpUtil.logout("open-leak-admin-99");
+            } catch (Exception ignored) {
+            }
+            SaReactorSyncHolder.clearContext();
+        }
 
         @Test
         @DisplayName("HeaderKeyResolver 组合模式产出 Header + ':' + Path 且缺头回退 IP")
@@ -283,6 +310,58 @@ class SampleGatewayHeaderRateLimitAndSignHardeningIntegrationTest {
                     .jsonPath("$.data['x-sign-app-id']").isEqualTo("open-active")
                     .jsonPath("$.data['x-tenant-id']").isEqualTo("tenant-open-88")
                     .jsonPath("$.data['x-partner-tier']").isEqualTo("GOLD");
+        }
+
+        @Test
+        @DisplayName("开放平台与 anonymous-only-paths 协同：顺带携带管理员 Cookie/Token 访问签名接口时绝不覆盖伙伴租户与泄漏操作员 X-User-Id")
+        @SuppressWarnings("unchecked")
+        void testSignedOpenApiWithAdminCookieDoesNotLeakSessionIdentity() {
+            EntityExchangeResult<Map> loginResult = webTestClient.get()
+                    .uri("/api/auth/login?userId=open-leak-admin-99&tenantId=session-tenant-leak")
+                    .exchange()
+                    .expectStatus().isOk()
+                    .expectBody(Map.class)
+                    .returnResult();
+            Map<String, Object> loginData = (Map<String, Object>) loginResult.getResponseBody().get("data");
+            assertNotNull(loginData);
+            String tokenName = (String) loginData.get("tokenName");
+            String tokenValue = (String) loginData.get("tokenValue");
+
+            String ts = String.valueOf(System.currentTimeMillis());
+            String nonce = "e2e-anon-open-" + System.nanoTime();
+            String body = "{\"action\":\"sync\"}";
+            String canonical = "POST\n/api/open/merchant/inspect-context\n" + ts + "\n"
+                    + nonce + "\n\n" + DigestUtil.sha256Hex(body);
+            String sig = HmacUtil.hmacSha256Base64(canonical, "active-open-secret-001");
+
+            EntityExchangeResult<Map> result = webTestClient.post()
+                    .uri("/api/open/merchant/inspect-context")
+                    .header("X-Forwarded-For", "203.0.113.88")
+                    .header("X-Open-App", "open-active")
+                    .header("X-Open-Ts", ts)
+                    .header("X-Open-Nonce", nonce)
+                    .header("X-Open-Sig", sig)
+                    .header(tokenName, tokenValue)
+                    .cookie(tokenName, tokenValue)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(body)
+                    .exchange()
+                    .expectStatus().isOk()
+                    .expectBody(Map.class)
+                    .returnResult();
+
+            Map<String, Object> respBody = result.getResponseBody();
+            assertNotNull(respBody);
+            assertEquals(200, ((Number) respBody.get("code")).intValue());
+            Map<String, String> data = (Map<String, String>) respBody.get("data");
+            assertNotNull(data);
+            assertEquals("open-active", data.get("x-sign-app-id"));
+            assertEquals("tenant-open-88", data.get("x-tenant-id"));
+            assertEquals("GOLD", data.get("x-partner-tier"));
+            assertFalse(data.containsKey("x-user-id"));
+            String sameToken = data.get("same-token");
+            assertNotNull(sameToken);
+            assertDoesNotThrow(() -> SaSameUtil.checkToken(sameToken));
         }
     }
 }

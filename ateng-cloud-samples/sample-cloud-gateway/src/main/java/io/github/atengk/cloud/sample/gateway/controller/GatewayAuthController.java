@@ -82,13 +82,28 @@ public class GatewayAuthController {
      */
     @GetMapping("/inspect-context")
     public Mono<Result<GatewaySecurityContextVO>> inspectContext(ServerHttpRequest request) {
+        return Mono.just(Result.success(buildSecurityContext(request)));
+    }
+
+    /**
+     * 纯匿名受控只读投屏端点示例（配合 anonymous-only-paths 阻断顺带携带的主会话身份注入，仅保留网关签发 Same-Token）
+     *
+     * @param request 响应式 HTTP 入站请求
+     * @return 聚合下游接收到的受信标头视图模型
+     */
+    @GetMapping("/anonymous-screen")
+    public Mono<Result<GatewaySecurityContextVO>> anonymousScreen(ServerHttpRequest request) {
+        return Mono.just(Result.success(buildSecurityContext(request)));
+    }
+
+    private GatewaySecurityContextVO buildSecurityContext(ServerHttpRequest request) {
         Map<String, String> headerMap = new HashMap<>();
         request.getHeaders().forEach((name, values) -> {
             if (values != null && !values.isEmpty()) {
                 headerMap.put(name.toLowerCase(), values.get(0));
             }
         });
-        GatewaySecurityContextVO contextVO = new GatewaySecurityContextVO(
+        return new GatewaySecurityContextVO(
                 headerMap.get(GatewayConstants.X_TRACE_ID.toLowerCase()),
                 headerMap.get(GatewayConstants.X_USER_ID.toLowerCase()),
                 headerMap.get(GatewayConstants.X_TENANT_ID.toLowerCase()),
@@ -97,7 +112,6 @@ public class GatewayAuthController {
                 headerMap.get("x-client-ip"),
                 headerMap
         );
-        return Mono.just(Result.success(contextVO));
     }
 
     /**

@@ -61,6 +61,10 @@ spring:
           uri: forward:/sample/cloud/gateway/auth/inspect-context
           predicates:
             - Path=/api/auth/inspect-context
+        - id: auth-anonymous-screen
+          uri: forward:/sample/cloud/gateway/auth/anonymous-screen
+          predicates:
+            - Path=/api/auth/anonymous-screen
         - id: auth-logout
           uri: forward:/sample/cloud/gateway/auth/logout
           predicates:
@@ -209,6 +213,9 @@ ateng:
           - "/api/route/**"
           - "/dynamic/**"
           - "/actuator/**"
+        anonymous-only-paths:
+          - "/api/auth/anonymous-screen"
+          - "/sample/cloud/gateway/auth/anonymous-screen"
         ip-blacklist:
           - "192.168.100.1"
           - "10.99.0.0/16"

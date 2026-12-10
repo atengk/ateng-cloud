@@ -74,8 +74,17 @@ public class AtengGatewaySecurityProperties {
 
     /**
      * Sa-Token 鉴权忽略放行的 AntPath 路径列表 (如 /auth/**, /actuator/**)
+     * <p>命中时跳过强制登录拦截，但若请求仍携带有效会话凭据，依然会按登录态透传用户与租户身份。</p>
      */
     private List<String> excludePaths = new ArrayList<>();
+
+    /**
+     * 纯匿名通道 AntPath 路径列表 (如 /open/**, /public/screen/**)
+     * <p>适用于由下游按独立签名/AppKey/只读票据独立鉴权且严禁混入操作员主会话身份的入口：
+     * 命中时免登录放行、强制跳过主会话身份与租户提取（忽略顺带携带的 Cookie/Token），仅按开关签发内部同源 Same-Token；
+     * 匹配优先级高于 {@code excludePaths}。</p>
+     */
+    private List<String> anonymousOnlyPaths = new ArrayList<>();
 
     /**
      * 默认 Sa-Token 账号体系标识 (未命中 loginTypeMappings 路由映射时使用，默认 login)
@@ -197,6 +206,14 @@ public class AtengGatewaySecurityProperties {
 
     public void setExcludePaths(List<String> excludePaths) {
         this.excludePaths = excludePaths;
+    }
+
+    public List<String> getAnonymousOnlyPaths() {
+        return anonymousOnlyPaths;
+    }
+
+    public void setAnonymousOnlyPaths(List<String> anonymousOnlyPaths) {
+        this.anonymousOnlyPaths = anonymousOnlyPaths != null ? anonymousOnlyPaths : new ArrayList<>();
     }
 
     public String getDefaultLoginType() {

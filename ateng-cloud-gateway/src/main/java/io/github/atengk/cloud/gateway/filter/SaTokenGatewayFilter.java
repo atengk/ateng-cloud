@@ -43,7 +43,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * <p>置于网关鉴权关键防线（{@link GatewayConstants#ORDER_SA_TOKEN}）：
  * <ul>
  *     <li>自动合并系统默认白名单与配置属性中的排除路径（{@code exclude-paths}），对白名单请求执行免密直通；</li>
- *     <li>对白名单与鉴权通过的流量，出站向下游统一注入网关动态签发的 {@code Same-Token} 内部同源受信凭据；</li>
+ *     <li>支持纯匿名通道（{@code anonymous-only-paths}）：优先免登录放行并强制跳过主会话身份与租户提取（忽略顺带携带的 Cookie/Token），仅按开关签发内部 {@code Same-Token}；</li>
+ *     <li>对匿名通道、白名单与鉴权通过的流量，出站向下游统一注入网关动态签发的 {@code Same-Token} 内部同源受信凭据；</li>
  *     <li>对受保护接口未登录或 Token 非法/已过期请求，Fail-Fast 熔断并返回 HTTP 401 统一契约；</li>
  *     <li>鉴权通过后动态从登录态中解出 {@code userId} 与 {@code tenantId}，权威注入下游微服务请求头。</li>
  * </ul>
@@ -92,10 +93,22 @@ public class SaTokenGatewayFilter implements GlobalFilter, Ordered {
             path = "/";
         }
 
+        // 1. 纯匿名通道：优先级高于 exclude-paths 与 loginType 映射，免登录且严禁提取任何主会话身份，仅签发内部 Same-Token
+        if (isAnonymousOnly(path)) {
+            log.debug("网关纯匿名通道放行（跳过主会话身份提取）: URI=[{}]", path);
+            clearSessionAuthAttributes(exchange);
+            if (securityProperties == null || securityProperties.isSameTokenEnabled()) {
+                ServerHttpRequest.Builder reqBuilder = exchange.getRequest().mutate();
+                injectSameTokenHeaders(reqBuilder);
+                return chain.filter(exchange.mutate().request(reqBuilder.build()).build());
+            }
+            return chain.filter(exchange);
+        }
+
         String loginType = resolveLoginType(path);
         StpAccessor stp = resolveStpAccessor(loginType);
 
-        // 1. 检查是否命中系统默认或配置白名单
+        // 2. 检查是否命中系统默认或配置白名单
         if (isWhitelisted(path)) {
             log.debug("网关白名单放行: URI=[{}], loginType=[{}]", path, loginType);
             SaReactorSyncHolder.setContext(exchange);
@@ -108,7 +121,7 @@ public class SaTokenGatewayFilter implements GlobalFilter, Ordered {
             }
         }
 
-        // 2. 集中鉴权与同源签名注入
+        // 3. 集中鉴权与同源签名注入
         SaReactorSyncHolder.setContext(exchange);
         try {
             if (!stp.isLogin()) {
@@ -399,26 +412,42 @@ public class SaTokenGatewayFilter implements GlobalFilter, Ordered {
     };
 
     /**
+     * 判断当前路径是否命中纯匿名通道（强制隔离主会话身份与租户）
+     */
+    private boolean isAnonymousOnly(String path) {
+        return securityProperties != null && matchesAnyPattern(securityProperties.getAnonymousOnlyPaths(), path);
+    }
+
+    /**
      * 判断当前路径是否命中系统默认白名单或业务自定义白名单
      */
     private boolean isWhitelisted(String path) {
-        // 匹配系统预设白名单
-        for (String pattern : DEFAULT_SYSTEM_WHITELIST) {
-            if (antPathMatcher.match(pattern, path)) {
+        return matchesAnyPattern(DEFAULT_SYSTEM_WHITELIST, path)
+                || (securityProperties != null && matchesAnyPattern(securityProperties.getExcludePaths(), path));
+    }
+
+    private boolean matchesAnyPattern(Collection<String> patterns, String path) {
+        if (patterns == null || patterns.isEmpty()) {
+            return false;
+        }
+        for (String pattern : patterns) {
+            if (StringUtils.hasText(pattern) && antPathMatcher.match(pattern.trim(), path)) {
                 return true;
             }
         }
-
-        // 匹配业务自定义排除路径
-        if (securityProperties != null && securityProperties.getExcludePaths() != null) {
-            for (String pattern : securityProperties.getExcludePaths()) {
-                if (StringUtils.hasText(pattern) && antPathMatcher.match(pattern.trim(), path)) {
-                    return true;
-                }
-            }
-        }
-
         return false;
+    }
+
+    /**
+     * 清理可能引发会话身份识别或超管租户切换误判的属性（保留签名过滤器等非主会话属性如 ATTR_TENANT_ID）
+     */
+    private static void clearSessionAuthAttributes(ServerWebExchange exchange) {
+        Map<String, Object> attrs = exchange.getAttributes();
+        attrs.remove(GatewayConstants.ATTR_AUTHENTICATED);
+        attrs.remove(GatewayConstants.ATTR_LOGIN_TYPE);
+        attrs.remove(GatewayConstants.ATTR_USER_ID);
+        attrs.remove(GatewayConstants.ATTR_SUPER_ADMIN);
+        attrs.remove(GatewayConstants.ATTR_REQUESTED_TENANT_ID);
     }
 
     /**

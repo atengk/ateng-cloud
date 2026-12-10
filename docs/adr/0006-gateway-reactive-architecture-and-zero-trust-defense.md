@@ -22,7 +22,7 @@
 
 2. **外部标头强制清洗与零信任同源防御 (Header Sanitization & Same-Token Guard)**：
    - 装配高优先级 `GatewayHeaderSanitizeFilter`：请求入站时无条件物理剥离外部传入的所有内部受信与分布式上下文标头（默认覆盖 `X-User-Id`、`X-Tenant-Id`、`X-Ignore-Tenant`、`Same-Token`、`SA-SAME-TOKEN`、`TX_XID`、`X-Traffic-Lane`、`X-Traffic-Rule`）；
-   - 集中挂载 Sa-Token 反应式鉴权过滤器（`SaTokenGatewayFilter`），内置系统白名单并支持 `ateng.cloud.gateway.security.exclude-paths` 属性扩展，网关聚焦全局身份认证与租户信息提取，业务接口细粒度权限校验下放至下游微服务；
+   - 集中挂载 Sa-Token 反应式鉴权过滤器（`SaTokenGatewayFilter`），内置系统白名单并支持 `ateng.cloud.gateway.security.exclude-paths` 属性扩展，同时提供优先匹配的纯匿名通道 `ateng.cloud.gateway.security.anonymous-only-paths`（默认空列表，命中时免登录并强制跳过主会话与租户提取，阻断开放 API 或只读投屏端点混入浏览器附带的 Cookie/Token 身份，同时保留上游签名过滤器产出的伙伴租户并正常签发 `Same-Token`），网关聚焦全局身份认证与租户信息提取，业务接口细粒度权限校验下放至下游微服务；
    - **多账号体系路由与 `LoginUser` 协议兼容**：支持通过 `ateng.cloud.gateway.security.default-login-type` 与 `login-type-mappings`（`loginType -> List<AntPath>`，采用 `AntPathMatcher.getPatternComparator` 最具体模式优先仲裁）路由至对应 `StpLogic`（优先复用 `SaManager` 已注册实例，未注册时按 `ReentrantLock` 无 Pinning 懒加载注册 `<tokenName>-<loginType>`），跨账号凭据严格 401 零回退；身份提取全兼容 Account Session / TokenSession 中的 `login_user` JSON 载荷（经 `JsonUtil` 解析）、`switch_target_user_id` 会话级模拟态、JWT `extra`、`tenantId` 键，并在缺少 `login_user` 时按 `composite-login-id-enabled`（默认开启）受控解包 `{tenantId}_{userId}` 复合主键；命中白名单路径亦先解析目标 `loginType` 并按需同步已登录上下文；
    - 校验合法后由网关从受信登录态动态重注纯净 `X-User-Id` 与 `X-Tenant-Id`，并在 `ateng.cloud.gateway.security.same-token-enabled=true`（默认开启）时使用 `SaSameUtil.getToken()` 同步签发内部同源数字凭证 `Same-Token`、`SAME_TOKEN` 与 `SA-SAME-TOKEN`（兼容 `ateng-boot-satoken` 原生 `@CheckSameToken`）；未携带合法签名的直连内网流量被微服务直接 401 熔断。
 

@@ -20,7 +20,10 @@ import java.util.Map;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 /**
  * 网关集中安全鉴权、零信任同源防御与响应式全链路追踪端到端对抗性集成测试 (100% 离线自洽)
@@ -338,5 +341,78 @@ public class SampleGatewayAuthIntegrationTest {
                 .expectBody()
                 .jsonPath("$.edgeSecurity.defaultLoginType").isEqualTo("login")
                 .jsonPath("$.edgeSecurity.loginTypeMappingCount").isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("测试纯匿名通道 anonymous-only-paths：携带有效会话 Cookie/Header 与伪造头时仅签发 Same-Token，绝不注入会话身份；普通白名单兼容不变")
+    @SuppressWarnings("unchecked")
+    void testAnonymousOnlyPathsIsolateSessionIdentityWithSameToken() {
+        // 1. 无会话直接访问纯匿名通道 /api/auth/anonymous-screen -> 放行、无 userId/tenantId、正常签发合法 Same-Token
+        EntityExchangeResult<Map> anonNoTokenResult = webTestClient.get()
+                .uri("/api/auth/anonymous-screen")
+                .exchange()
+                .expectStatus().isOk()
+                .expectHeader().exists(GatewayConstants.X_TRACE_ID)
+                .expectBody(Map.class)
+                .returnResult();
+        Map<String, Object> anonNoTokenData = (Map<String, Object>) anonNoTokenResult.getResponseBody().get("data");
+        assertNotNull(anonNoTokenData);
+        assertNull(anonNoTokenData.get("userId"));
+        assertNull(anonNoTokenData.get("tenantId"));
+        assertDoesNotThrow(() -> SaSameUtil.checkToken((String) anonNoTokenData.get("sameToken")));
+
+        // 2. 登录获取有效会话令牌
+        EntityExchangeResult<Map> loginResult = webTestClient.get()
+                .uri("/api/auth/login?userId=20001&tenantId=tenant-test-999")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody(Map.class)
+                .returnResult();
+        Map<String, Object> loginData = (Map<String, Object>) loginResult.getResponseBody().get("data");
+        assertNotNull(loginData);
+        String tokenName = (String) loginData.get("tokenName");
+        String tokenValue = (String) loginData.get("tokenValue");
+
+        // 3. 携带有效主会话 Cookie + Header 及伪造内部受信头访问纯匿名通道 -> 下游收不到 X-User-Id/X-Tenant-Id/X-Ignore-Tenant，但收到网关重签的合法 Same-Token
+        EntityExchangeResult<Map> leakedSessionResult = webTestClient.get()
+                .uri("/api/auth/anonymous-screen")
+                .header(tokenName, tokenValue)
+                .cookie(tokenName, tokenValue)
+                .header(GatewayConstants.X_USER_ID, "forged-user-999")
+                .header(GatewayConstants.X_TENANT_ID, "forged-tenant-999")
+                .header(GatewayConstants.X_IGNORE_TENANT, "true")
+                .header(GatewayConstants.SAME_TOKEN, "forged-same-token")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody(Map.class)
+                .returnResult();
+        Map<String, Object> leakedData = (Map<String, Object>) leakedSessionResult.getResponseBody().get("data");
+        assertNotNull(leakedData);
+        assertNull(leakedData.get("userId"), "anonymous-only-paths 严禁向下游注入主会话或伪造的 X-User-Id");
+        assertNull(leakedData.get("tenantId"), "anonymous-only-paths 严禁向下游注入会话或伪造的 X-Tenant-Id");
+        Map<String, String> leakedHeaders = (Map<String, String>) leakedData.get("rawHeaders");
+        assertNotNull(leakedHeaders);
+        assertFalse(leakedHeaders.containsKey("x-user-id"));
+        assertFalse(leakedHeaders.containsKey("x-tenant-id"));
+        assertFalse(leakedHeaders.containsKey("x-ignore-tenant"));
+
+        String issuedSameToken = (String) leakedData.get("sameToken");
+        assertNotNull(issuedSameToken);
+        assertNotEquals("forged-same-token", issuedSameToken);
+        assertDoesNotThrow(() -> SaSameUtil.checkToken(issuedSameToken));
+        String issuedSaSameToken = leakedHeaders.get("sa-same-token");
+        assertNotNull(issuedSaSameToken);
+        assertDoesNotThrow(() -> SaSameUtil.checkToken(issuedSaSameToken));
+
+        // 4. 携带同一 Cookie 访问普通 exclude-paths 白名单 /api/auth/inspect-context -> 100% 兼容原有行为，同步注入主会话 userId 与 tenantId
+        webTestClient.get()
+                .uri("/api/auth/inspect-context")
+                .cookie(tokenName, tokenValue)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.code").isEqualTo(200)
+                .jsonPath("$.data.userId").isEqualTo("20001")
+                .jsonPath("$.data.tenantId").isEqualTo("tenant-test-999");
     }
 }

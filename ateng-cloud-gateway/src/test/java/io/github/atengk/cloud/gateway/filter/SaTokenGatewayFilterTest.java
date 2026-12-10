@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
+import org.springframework.http.HttpCookie;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
@@ -244,6 +245,96 @@ class SaTokenGatewayFilterTest {
         ));
         ServerWebExchange permExchange = executeFilterWithHeader(filter, "/admin/tenants", "satoken-admin", wildcardPermToken);
         assertEquals(Boolean.TRUE, permExchange.getAttribute(GatewayConstants.ATTR_SUPER_ADMIN));
+    }
+
+    @Test
+    @DisplayName("anonymous-only-paths 默认空集合，命中时跳过主会话注入且仅签发 Same-Token，且优先级高于 exclude-paths 与 loginTypeMappings")
+    void testAnonymousOnlyPathsBlocksSessionIdentityAndPreservesSameToken() {
+        setupRealReactorSaContext();
+        AtengGatewaySecurityProperties properties = new AtengGatewaySecurityProperties();
+        assertTrue(properties.getAnonymousOnlyPaths().isEmpty(), "默认 anonymous-only-paths 应为空列表保证向后兼容");
+
+        properties.setLoginTypeMappings(Map.of("admin", List.of("/admin/**")));
+        properties.setExcludePaths(List.of("/api/public/**", "/admin/screen/**"));
+        properties.setAnonymousOnlyPaths(List.of("/open/**", "/admin/screen/**"));
+        SaTokenGatewayFilter filter = new SaTokenGatewayFilter(properties);
+
+        String defaultToken = loginWithDefaultStpUtil("10086", "t-session-1");
+        String adminToken = loginWithCustomLogic("admin", "9001", Map.of("tenantId", "t-admin"));
+
+        try (MockedStatic<SaSameUtil> sameMock = Mockito.mockStatic(SaSameUtil.class)) {
+            sameMock.when(SaSameUtil::getToken).thenReturn("mock-same-token-anon");
+
+            // 1. 普通匿名请求命中 /open/screen -> 放行并注入 Same-Token，无任何用户/租户属性
+            ServerWebExchange plainAnon = executeFilter(filter, "/open/screen");
+            assertNotNull(plainAnon);
+            assertNull(plainAnon.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
+            assertNull(plainAnon.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertNull(plainAnon.getAttribute(GatewayConstants.ATTR_AUTHENTICATED));
+            assertEquals("mock-same-token-anon", plainAnon.getRequest().getHeaders().getFirst(GatewayConstants.SAME_TOKEN));
+            assertEquals("mock-same-token-anon", plainAnon.getRequest().getHeaders().getFirst(GatewayConstants.SA_SAME_TOKEN));
+
+            // 2. 携带有效主会话 Header + Cookie 访问 /open/report -> 禁止注入 X-User-Id/会话 X-Tenant-Id，但仍签发 Same-Token，且清理超管切换缓存属性
+            AtomicReference<ServerWebExchange> capturedCookieEx = new AtomicReference<>();
+            MockServerHttpRequest cookieAndHeaderReq = MockServerHttpRequest.get("/open/report")
+                    .header("satoken", defaultToken)
+                    .cookie(new HttpCookie("satoken", defaultToken))
+                    .build();
+            MockServerWebExchange exchangeWithAttrs = MockServerWebExchange.from(cookieAndHeaderReq);
+            exchangeWithAttrs.getAttributes().put(GatewayConstants.ATTR_REQUESTED_TENANT_ID, "target-switch");
+            filter.filter(exchangeWithAttrs, ex -> {
+                capturedCookieEx.set(ex);
+                return Mono.empty();
+            }).block();
+
+            ServerWebExchange downAnon = capturedCookieEx.get();
+            assertNotNull(downAnon);
+            assertNull(downAnon.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
+            assertNull(downAnon.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertNull(downAnon.getAttribute(GatewayConstants.ATTR_AUTHENTICATED));
+            assertNull(downAnon.getAttribute(GatewayConstants.ATTR_USER_ID));
+            assertNull(downAnon.getAttribute(GatewayConstants.ATTR_REQUESTED_TENANT_ID));
+            assertEquals("mock-same-token-anon", downAnon.getRequest().getHeaders().getFirst(GatewayConstants.SAME_TOKEN));
+            assertEquals("mock-same-token-anon", downAnon.getRequest().getHeaders().getFirst(GatewayConstants.SAME_TOKEN_UPPER));
+            assertEquals("mock-same-token-anon", downAnon.getRequest().getHeaders().getFirst(GatewayConstants.SA_SAME_TOKEN));
+
+            // 3. 当路径同时命中 anonymous-only-paths、exclude-paths 与 login-type-mappings (/admin/screen/**) 时，anonymous-only-paths 优先短路隔离 admin 会话
+            ServerWebExchange precedenceEx = executeFilterWithHeader(filter, "/admin/screen/tv", "satoken-admin", adminToken);
+            assertNull(precedenceEx.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
+            assertNull(precedenceEx.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertNull(precedenceEx.getAttribute(GatewayConstants.ATTR_AUTHENTICATED));
+            assertEquals("mock-same-token-anon", precedenceEx.getRequest().getHeaders().getFirst(GatewayConstants.SAME_TOKEN));
+
+            // 4. 命中仅在 exclude-paths 中的普通白名单 (/api/public/info) 仍 100% 兼容原有行为，同步已登录会话身份
+            ServerWebExchange whitelistAuthEx = executeFilterWithHeader(filter, "/api/public/info", "satoken", defaultToken);
+            assertEquals("10086", whitelistAuthEx.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
+            assertEquals("t-session-1", whitelistAuthEx.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertEquals(Boolean.TRUE, whitelistAuthEx.getAttribute(GatewayConstants.ATTR_AUTHENTICATED));
+
+            // 5. 若上游签名过滤器已注入伙伴租户 ATTR_TENANT_ID，命中 anonymous-only-paths 时予以保留且仅屏蔽主会话身份
+            AtomicReference<ServerWebExchange> capturedSignedEx = new AtomicReference<>();
+            MockServerWebExchange signedEx = MockServerWebExchange.from(
+                    MockServerHttpRequest.post("/open/partner/sync").header("satoken", defaultToken).build()
+            );
+            signedEx.getAttributes().put(GatewayConstants.ATTR_TENANT_ID, "tenant-open-88");
+            filter.filter(signedEx, ex -> {
+                capturedSignedEx.set(ex);
+                return Mono.empty();
+            }).block();
+            assertEquals("tenant-open-88", capturedSignedEx.get().getAttribute(GatewayConstants.ATTR_TENANT_ID));
+            assertNull(capturedSignedEx.get().getAttribute(GatewayConstants.ATTR_USER_ID));
+            assertNull(capturedSignedEx.get().getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
+            assertEquals("mock-same-token-anon", capturedSignedEx.get().getRequest().getHeaders().getFirst(GatewayConstants.SAME_TOKEN));
+        }
+
+        // 6. 关闭 same-token-enabled 时 anonymous-only-paths 不签发 Same-Token 也不提取会话身份
+        properties.setSameTokenEnabled(false);
+        try (MockedStatic<SaSameUtil> sameMock = Mockito.mockStatic(SaSameUtil.class)) {
+            ServerWebExchange noSameTokenAnon = executeFilterWithHeader(filter, "/open/screen", "satoken", defaultToken);
+            assertNull(noSameTokenAnon.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
+            assertNull(noSameTokenAnon.getRequest().getHeaders().getFirst(GatewayConstants.SAME_TOKEN));
+            sameMock.verifyNoInteractions();
+        }
     }
 
     @Test

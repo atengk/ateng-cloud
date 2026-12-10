@@ -33,6 +33,7 @@ mvn spring-boot:run -pl ateng-cloud-samples/sample-cloud-gateway -Dspring-boot.r
 | **集中登录与令牌签发** | `GatewayAuthController#login` | `GET /api/auth/login` | `curl "http://localhost:9000/api/auth/login?userId=10001&tenantId=tenant-888"` |
 | **受保护用户信息** | `GatewayAuthController#userInfo` | `GET /api/auth/user-info` | `curl -H "satoken: YOUR_TOKEN" "http://localhost:9000/api/auth/user-info"` |
 | **Same-Token 与上下文回显** | `GatewayAuthController#inspectContext` | `GET /api/auth/inspect-context` | `curl -H "satoken: YOUR_TOKEN" "http://localhost:9000/api/auth/inspect-context"` |
+| **纯匿名通道防会话穿透** | `GatewayAuthController#anonymousScreen` | `GET /api/auth/anonymous-screen` | `curl -H "Cookie: satoken=YOUR_TOKEN" -H "X-User-Id: forged" "http://localhost:9000/api/auth/anonymous-screen"` |
 | **登录会话注销** | `GatewayAuthController#logout` | `POST /api/auth/logout` | `curl -X POST -H "satoken: YOUR_TOKEN" "http://localhost:9000/api/auth/logout"` |
 | **管理端多账号登录与模拟** | `GatewayMultiAccountAuthController#adminLogin` | `GET /api/admin/login` | `curl "http://localhost:9000/api/admin/login?userId=1001&tenantId=000000&roles=super_admin"` |
 | **管理端受保护看板与切租户** | `GatewayMultiAccountAuthController#adminDashboard` | `GET /api/admin/dashboard` | `curl -H "satoken-admin: YOUR_ADMIN_TOKEN" -H "X-Tenant-Id: tenant-200" "http://localhost:9000/api/admin/dashboard"` |

@@ -175,3 +175,7 @@ _Avoid_: 单一全局静态密钥, 无版本覆盖更新, 停机全网换钥
 **Crypto Additional Authenticated Data (AAD)**:
 将当次请求的不可篡改上下文元信息（`appId|keyId|algorithm`）绑定写入 AEAD 对称分组加密（GCM）附加认证数据段，防止攻击者跨应用或跨密钥版本截取并替换合法密文信封进行重放的上下文密码绑定防线。
 _Avoid_: 上下文脱离密文, 仅靠业务字段判重, 手工拼接明文校验码
+
+**Anonymous-Only Channel**:
+面向开放平台 API（配合独立签名验签）或受控只读投屏等入口的网关纯匿名直通通道（`ateng.cloud.gateway.security.anonymous-only-paths`）：优先级高于普通白名单 `exclude-paths`，命中后强制跳过主会话登录态与租户身份提取以隔离顺带携带的客户端 Cookie/Token，仅保留上游签名伙伴上下文并按开关签发内部零信任 `Same-Token`。
+_Avoid_: 全局匿名放行, 覆盖exclude-paths, 跳过全部安全头清洗
