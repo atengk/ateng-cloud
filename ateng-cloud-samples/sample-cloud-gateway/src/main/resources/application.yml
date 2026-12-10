@@ -29,6 +29,10 @@ spring:
           uri: forward:/sample/cloud/gateway/security/open/merchant/query-order
           predicates:
             - Path=/api/open/merchant/query-order
+        - id: open-inspect-context
+          uri: forward:/sample/cloud/gateway/security/open/merchant/inspect-context
+          predicates:
+            - Path=/api/open/merchant/inspect-context
         - id: security-payload-guard
           uri: forward:/sample/cloud/gateway/security/payload-guard
           predicates:

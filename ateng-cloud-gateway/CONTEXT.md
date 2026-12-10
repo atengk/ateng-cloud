@@ -45,7 +45,7 @@ _Avoid_: 跨域去重, 响应头过滤, CORS覆盖
 _Avoid_: 真实IP解析, XFF解析, IP获取
 
 **Multi-Dimensional Rate Limiting**:
-网关基于 Redis 令牌桶算法，在入站流量处按真实 IP、用户 ID 或 API 路径等多维 Key 实施的分布式流量限流防刷机制，触发时统一响应 HTTP 429。
+网关基于 Redis 令牌桶算法，在入站流量处按真实 IP（`IpKeyResolver`）、用户 ID（`UserKeyResolver`）、API 路径（`ApiKeyResolver`）或可配置 HTTP 请求头（`HeaderKeyResolver`，支持 `X-App-Key` / `Header + ":" + Path` 与缺失回退 IP）等多维 Key 实施的分布式流量限流防刷机制，触发时统一响应 HTTP 429。
 _Avoid_: 接口限流, 访问频率限制, 网关防刷
 
 **Streaming Passthrough**:
@@ -73,7 +73,7 @@ _Avoid_: 容错重试, 弹性重试机制, 失败轮询
 _Avoid_: 安全响应头, 响应头加固, 等保响应头
 
 **API Sign & Replay Defense**:
-基于时间戳防偏、可选 `STANDARD` 六行规范待签串（或 `LEGACY` 兼容串）、`HMAC_SHA256`/`RSA`/`SM2` 多算法签验、可选出站响应回签以及分布式 Redis 原子写入或有界内存滑动窗口 Nonce 唯一性校验的开放接口双向防篡改防重放防御机制，防止公网开放接口请求与回包参数被篡改或恶意重放。
+基于时间戳防偏、可选 `STANDARD` 六行规范待签串（或 `LEGACY` 兼容串）、`HMAC_SHA256`/`RSA`/`SM2` 多算法签验、禁止缺失头静态回退开关（`allow-default-app-id-fallback`）、应用启停/IP白名单/路径授权的 HTTP 401/403 分级拒止、验签主体受信请求头下游透传（`GatewaySignContextPropagator` 配合 `GatewayHeaderSanitizeFilter` 先洗后注）、可选出站响应回签以及分布式 Redis 原子写入或有界内存滑动窗口 Nonce 唯一性校验的开放接口双向防篡改防重放防御机制，防止公网开放接口请求与回包参数被篡改或恶意重放。
 _Avoid_: 签名校验, 接口验签, 防重放拦截
 
 **Canary Gray LoadBalancing**:

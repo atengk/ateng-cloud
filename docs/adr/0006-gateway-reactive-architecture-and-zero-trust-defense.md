@@ -62,7 +62,7 @@
    - 杜绝直接轻信伪造的 `X-Forwarded-For` 导致的 IP 欺诈，并将解析出的权威 IP 注入 `ServerWebExchange.getAttributes()` 供限流与审计消费。
 
 10. **分布式多维令牌桶限流与标准 429 契约转译 (Multi-Dimensional Rate Limiting)**：
-    - 内置基于 Redis 的三大标准 KeyResolver（`IpKeyResolver` 防爬虫、`UserKeyResolver` 防单用户打爆、`ApiKeyResolver` 护热点接口）；
+    - 内置基于 Redis 的四大标准 KeyResolver（`IpKeyResolver` 防爬虫、`UserKeyResolver` 防单用户打爆、`ApiKeyResolver` 护热点接口、`HeaderKeyResolver` 按可配置 HTTP 请求头如 `X-App-Key` 或 `Header + ":" + Path` 限流并支持缺省头安全回退 IP）；
     - 拦截限流触发的 HTTP 429，统一输出规范 JSON：HTTP 429 + `Result.fail(429, "当前访问过于频繁，请稍后重试")`，杜绝返回裸纯文本。
 
 11. **路由级弹性超时防级联死锁与流式协议无感穿透 (Timeouts & Streaming Passthrough)**：
@@ -146,8 +146,9 @@
     - 访问日志脱敏在面对非法转义或畸形 Query 字符时，采用前置防御兜底（`query="[malformed-query]"`），坚决不抛出异常阻断业务调用链；
     - 全景诊断端点只读暴露内存无锁快照，微秒级响应，零外部网络 IO 阻塞。
 
-29. **开放接口统一规范签协议、多算法与分布式响应式防重放 (Standardized Multi-Algorithm Sign & Reactive Replay Defense)**：
+29. **开放接口统一规范签协议、多算法、分级拒止与动态上下文透传 (Standardized Multi-Algorithm Sign, 401/403 Hardening & Context Propagation)**：
     - `GatewaySignGuardFilter`（`ORDER_SIGN_GUARD = -101`）引入 `canonical-mode` 双模规范切换：默认 `LEGACY` 保持既有接入 100% 向后兼容，生产推荐使用 `STANDARD` 对齐 `ateng-boot-web` 的 6 行请求规范串（Method + URI + Timestamp + Nonce + 排序 Query + Body SHA-256）与 3 行出站响应规范串，并在 `STANDARD` 模式下默认对非二进制/流式写请求自动计算请求体摘要；
+    - 支持 `allow-default-app-id-fallback`（默认 `true` 兼容旧版，严格模式可置 `false` 禁止缺头回退静态配置）、自定义签名四头名称、基于 `GatewaySignApp` 的应用级 `enabled`/`ip-whitelist`/`allowed-paths`/`tenant-id` 管控（规范区分返回 JSON `401` 缺凭证/验签失败与 JSON `403` 应用禁用/未授权/IP 不在白名单），以及可选 `GatewaySignContextPropagator` 钩子配合 `GatewayHeaderSanitizeFilter` 先洗后注向后续链路透传受信应用标识与租户标头；
     - 通过 `GatewayApiSigner` SPI 支持 `HMAC_SHA256`、`RSA`（`SHA256withRSA`）与国密 `SM2`（复用 `ateng-boot-core` 原语，零 BouncyCastle 新增依赖），支持可选 `sign-response` / `sign-error-response` 出站加签与多应用密钥映射（`apps.<appId>.*`）；
     - 提供纯响应式 Nonce 防重放 SPI（`ReactiveGatewayNonceValidator`）与四级 Bean 装配优先级（自定义响应式实现 > 旧版同步 `GatewayNonceValidator` 经 `boundedElastic` 适配器 > `ReactiveStringRedisTemplate` 分布式原子 `SET NX EX` > 有界内存滑动窗口），默认开启 `nonce-fail-open=false` 严格 `Fail-Closed` 返回 HTTP 503，彻底消除多实例网关集群防重放盲区与 Netty EventLoop 阻塞风险；
     - 全景诊断报告 `SignGuardReport` 新增展示规范模式、算法套件、出站加签状态与实际生效 Nonce 防重放模式。

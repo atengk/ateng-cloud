@@ -3,6 +3,7 @@ package io.github.atengk.cloud.gateway.provider;
 import io.github.atengk.cloud.gateway.properties.AtengGatewaySignProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewaySignProperties.SignAppProperties;
 import io.github.atengk.cloud.gateway.sign.enums.GatewaySignAlgorithm;
+import io.github.atengk.cloud.gateway.sign.model.GatewaySignApp;
 import io.github.atengk.cloud.gateway.spi.GatewaySignKeyProvider;
 import io.github.atengk.cloud.gateway.spi.SignSecretProvider;
 import org.springframework.beans.factory.ObjectProvider;
@@ -92,10 +93,70 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
         return Mono.justOrEmpty(resolveAsymmetricKeySync(appId, algorithm, true));
     }
 
+    @Override
+    public Mono<GatewaySignApp> getApp(String appId, GatewaySignAlgorithm algorithm) {
+        String normalizedAppId = trimOrNull(appId);
+        if (normalizedAppId == null || algorithm == null) {
+            return Mono.empty();
+        }
+        SignAppProperties appProps = resolveAppProperties(normalizedAppId);
+        if (appProps != null) {
+            if (!appProps.isEnabled()) {
+                return Mono.just(GatewaySignApp.builder(normalizedAppId)
+                        .enabled(false)
+                        .tenantId(appProps.getTenantId())
+                        .ipWhitelist(appProps.getIpWhitelist())
+                        .allowedPaths(appProps.getAllowedPaths())
+                        .trustedHeaders(appProps.getTrustedHeaders())
+                        .build());
+            }
+            if (algorithm == GatewaySignAlgorithm.HMAC_SHA256) {
+                return getSecretKey(normalizedAppId)
+                        .map(secret -> buildEnabledApp(normalizedAppId, secret, secret, appProps))
+                        .switchIfEmpty(Mono.fromSupplier(() -> buildEnabledApp(normalizedAppId, null, null, appProps)));
+            }
+            String verifyKey = resolveAsymmetricKeySync(normalizedAppId, algorithm, false);
+            String signKey = resolveAsymmetricKeySync(normalizedAppId, algorithm, true);
+            return Mono.just(buildEnabledApp(normalizedAppId, verifyKey, signKey, appProps));
+        }
+
+        return getVerifyKey(normalizedAppId, algorithm)
+                .filter(StringUtils::hasText)
+                .flatMap(verifyKey -> getSignKey(normalizedAppId, algorithm)
+                        .filter(StringUtils::hasText)
+                        .map(signKey -> GatewaySignApp.builder(normalizedAppId)
+                                .verifyKey(verifyKey)
+                                .signKey(signKey)
+                                .build())
+                        .switchIfEmpty(Mono.fromSupplier(() -> GatewaySignApp.builder(normalizedAppId)
+                                .verifyKey(verifyKey)
+                                .build())));
+    }
+
+    private static GatewaySignApp buildEnabledApp(String appId,
+                                                  String verifyKey,
+                                                  String signKey,
+                                                  SignAppProperties appProps) {
+        return GatewaySignApp.builder(appId)
+                .enabled(true)
+                .verifyKey(verifyKey)
+                .signKey(signKey)
+                .tenantId(appProps.getTenantId())
+                .ipWhitelist(appProps.getIpWhitelist())
+                .allowedPaths(appProps.getAllowedPaths())
+                .trustedHeaders(appProps.getTrustedHeaders())
+                .build();
+    }
+
     private String resolveConfiguredSecret(String normalizedAppId) {
         SignAppProperties appProps = resolveAppProperties(normalizedAppId);
-        if (appProps != null && StringUtils.hasText(appProps.getSecretKey())) {
-            return appProps.getSecretKey().trim();
+        if (appProps != null) {
+            if (!appProps.isEnabled()) {
+                return null;
+            }
+            if (StringUtils.hasText(appProps.getSecretKey())) {
+                return appProps.getSecretKey().trim();
+            }
         }
         if (canFallbackTopLevel(appProps, normalizedAppId) && StringUtils.hasText(properties.getSecretKey())) {
             return properties.getSecretKey().trim();
@@ -110,6 +171,9 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
         }
         SignAppProperties appProps = resolveAppProperties(normalizedAppId);
         if (appProps != null) {
+            if (!appProps.isEnabled()) {
+                return null;
+            }
             String appKey = extractKey(
                     algorithm, isPrivate,
                     appProps.getRsaPublicKey(), appProps.getRsaPrivateKey(),

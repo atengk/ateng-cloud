@@ -45,9 +45,14 @@ public class AtengGatewaySignProperties {
     private boolean signErrorResponse = false;
 
     /**
-     * 单应用缺省应用标识（默认 null，不配置时缺 X-App-Id 头直接返回 401；配置后缺头将回退至该值）
+     * 单应用缺省应用标识（默认 null，不配置时缺 X-App-Id 头直接返回 401；配置后当 {@link #allowDefaultAppIdFallback} 为 true 时缺头回退至该值）
      */
     private String appId;
+
+    /**
+     * 缺失应用标识请求头时是否允许回退至静态默认 {@link #appId}（默认 true 保持向后兼容；严格模式设为 false 禁止缺头回退并返回 401）
+     */
+    private boolean allowDefaultAppIdFallback = true;
 
     /**
      * 是否启用开放接口请求体 (Request Body) SHA-256 摘要加签防篡改（LEGACY 模式下生效；STANDARD 模式默认自动计算写请求摘要）
@@ -149,6 +154,21 @@ public class AtengGatewaySignProperties {
      */
     private List<String> excludePaths = new ArrayList<>();
 
+    /**
+     * 验签通过后向下游透传受信任应用标识的请求头名称（默认 null 不额外写入，可配如 {@code X-Sign-App-Id}；配合先洗后注）
+     */
+    private String trustedAppIdHeader;
+
+    /**
+     * 验签通过后向下游透传应用归属租户标识的请求头名称（默认 {@code X-Tenant-Id}，仅当解析出非空租户标识时写入）
+     */
+    private String trustedTenantIdHeader = GatewayConstants.X_TENANT_ID;
+
+    /**
+     * 需在边缘先清洗剥离、验签通过后再受控注入的额外下游受信请求头名称清单
+     */
+    private List<String> trustedHeaders = new ArrayList<>();
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -195,6 +215,14 @@ public class AtengGatewaySignProperties {
 
     public void setAppId(String appId) {
         this.appId = appId;
+    }
+
+    public boolean isAllowDefaultAppIdFallback() {
+        return allowDefaultAppIdFallback;
+    }
+
+    public void setAllowDefaultAppIdFallback(boolean allowDefaultAppIdFallback) {
+        this.allowDefaultAppIdFallback = allowDefaultAppIdFallback;
     }
 
     public boolean isBodyEnabled() {
@@ -357,10 +385,59 @@ public class AtengGatewaySignProperties {
         this.excludePaths = excludePaths;
     }
 
+    public String getTrustedAppIdHeader() {
+        return trustedAppIdHeader;
+    }
+
+    public void setTrustedAppIdHeader(String trustedAppIdHeader) {
+        this.trustedAppIdHeader = trustedAppIdHeader;
+    }
+
+    public String getTrustedTenantIdHeader() {
+        return trustedTenantIdHeader;
+    }
+
+    public void setTrustedTenantIdHeader(String trustedTenantIdHeader) {
+        this.trustedTenantIdHeader = trustedTenantIdHeader;
+    }
+
+    public List<String> getTrustedHeaders() {
+        return trustedHeaders;
+    }
+
+    public void setTrustedHeaders(List<String> trustedHeaders) {
+        this.trustedHeaders = trustedHeaders != null ? trustedHeaders : new ArrayList<>();
+    }
+
     /**
      * 单开放应用多算法签名密钥条目配置
      */
     public static class SignAppProperties {
+
+        /**
+         * 当前开放应用是否启用（默认 true；设为 false 时在网关层直接返回 HTTP 403 禁止访问）
+         */
+        private boolean enabled = true;
+
+        /**
+         * 应用归属租户标识（验签通过后可同步透传至下游受信租户头与上下文）
+         */
+        private String tenantId;
+
+        /**
+         * 应用级允许调用的客户端 IP / CIDR 白名单（非空时校验来源真实 IP，未命中返回 HTTP 403）
+         */
+        private List<String> ipWhitelist = new ArrayList<>();
+
+        /**
+         * 应用级授权访问的接口路径白名单（AntPath；非空时未命中返回 HTTP 403）
+         */
+        private List<String> allowedPaths = new ArrayList<>();
+
+        /**
+         * 应用验签通过后附加透传至下游的静态受信请求头映射
+         */
+        private Map<String, String> trustedHeaders = new LinkedHashMap<>();
 
         /**
          * 应用专属对称签名密钥（HMAC-SHA256）
@@ -396,6 +473,46 @@ public class AtengGatewaySignProperties {
          * 应用专属 SM2 加签私钥
          */
         private String sm2PrivateKey;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getTenantId() {
+            return tenantId;
+        }
+
+        public void setTenantId(String tenantId) {
+            this.tenantId = tenantId;
+        }
+
+        public List<String> getIpWhitelist() {
+            return ipWhitelist;
+        }
+
+        public void setIpWhitelist(List<String> ipWhitelist) {
+            this.ipWhitelist = ipWhitelist != null ? ipWhitelist : new ArrayList<>();
+        }
+
+        public List<String> getAllowedPaths() {
+            return allowedPaths;
+        }
+
+        public void setAllowedPaths(List<String> allowedPaths) {
+            this.allowedPaths = allowedPaths != null ? allowedPaths : new ArrayList<>();
+        }
+
+        public Map<String, String> getTrustedHeaders() {
+            return trustedHeaders;
+        }
+
+        public void setTrustedHeaders(Map<String, String> trustedHeaders) {
+            this.trustedHeaders = trustedHeaders != null ? trustedHeaders : new LinkedHashMap<>();
+        }
 
         public String getSecretKey() {
             return secretKey;

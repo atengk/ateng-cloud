@@ -110,6 +110,16 @@ public final class GatewayConstants {
     public static final String X_APP_ID = "X-App-Id";
 
     /**
+     * 开放平台应用 Key 通用请求头（常用于请求头维度限流）
+     */
+    public static final String X_APP_KEY = "X-App-Key";
+
+    /**
+     * 签名验签通过后向下游透传的受信应用标识默认请求头
+     */
+    public static final String X_SIGN_APP_ID = "X-Sign-App-Id";
+
+    /**
      * API 混合加密对称会话密钥信封标头（Base64 密文）
      */
     public static final String X_ENCRYPT_KEY = "X-Encrypt-Key";
@@ -175,6 +185,11 @@ public final class GatewayConstants {
      * 挂载在 ServerWebExchange Attributes 中的流量染色标签键
      */
     public static final String ATTR_TRAFFIC_TAG = "ateng.gateway.trafficTag";
+
+    /**
+     * 挂载在 ServerWebExchange Attributes 中的签名验签通过应用标识键
+     */
+    public static final String ATTR_SIGN_APP_ID = "ateng.gateway.signAppId";
 
     /**
      * 挂载在 ServerWebExchange Attributes 中的请求入站开始时间戳 (毫秒)

@@ -1,6 +1,8 @@
 package io.github.atengk.cloud.gateway.spi;
 
 import io.github.atengk.cloud.gateway.sign.enums.GatewaySignAlgorithm;
+import io.github.atengk.cloud.gateway.sign.model.GatewaySignApp;
+import org.springframework.util.StringUtils;
 import reactor.core.publisher.Mono;
 
 /**
@@ -62,5 +64,33 @@ public interface GatewaySignKeyProvider {
         return (algorithm == GatewaySignAlgorithm.RSA || algorithm == GatewaySignAlgorithm.SM2)
                 ? getPrivateKey(appId)
                 : getSecretKey(appId);
+    }
+
+    /**
+     * 按应用标识与生效签名算法解析完整开放应用验签主体（含启停状态、密钥、租户与 IP/路径授权边界）
+     *
+     * <p>默认向后兼容仅实现密钥查询的扩展点：通过 {@link #getVerifyKey(String, GatewaySignAlgorithm)} 与
+     * {@link #getSignKey(String, GatewaySignAlgorithm)} 自动组装启用态 {@link GatewaySignApp}。</p>
+     *
+     * @param appId     应用/商户唯一标识
+     * @param algorithm 当前生效的签名算法
+     * @return 开放应用主体 Mono（应用不存在时返回空 Mono）
+     */
+    default Mono<GatewaySignApp> getApp(String appId, GatewaySignAlgorithm algorithm) {
+        if (!StringUtils.hasText(appId) || algorithm == null) {
+            return Mono.empty();
+        }
+        String normalizedAppId = appId.trim();
+        return getVerifyKey(normalizedAppId, algorithm)
+                .filter(StringUtils::hasText)
+                .flatMap(verifyKey -> getSignKey(normalizedAppId, algorithm)
+                        .filter(StringUtils::hasText)
+                        .map(signKey -> GatewaySignApp.builder(normalizedAppId)
+                                .verifyKey(verifyKey.trim())
+                                .signKey(signKey.trim())
+                                .build())
+                        .switchIfEmpty(Mono.fromSupplier(() -> GatewaySignApp.builder(normalizedAppId)
+                                .verifyKey(verifyKey.trim())
+                                .build())));
     }
 }

@@ -10,6 +10,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import reactor.core.publisher.Mono;
@@ -86,6 +87,17 @@ public class GatewaySecurityGuardController {
                 System.currentTimeMillis(),
                 true
         )));
+    }
+
+    /**
+     * 开放平台验签下游受信上下文回显接口（验证先洗后注透传的应用标识、归属租户与动态扩展标头）
+     *
+     * @param request 响应式 HTTP 请求
+     * @return 下游实际接收到的请求头字典
+     */
+    @RequestMapping(value = "/open/merchant/inspect-context", method = {RequestMethod.GET, RequestMethod.POST})
+    public Mono<Result<Map<String, String>>> inspectOpenMerchantContext(ServerHttpRequest request) {
+        return inspectEdgeHeaders(request);
     }
 
     /**

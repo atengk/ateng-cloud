@@ -2,6 +2,7 @@ package io.github.atengk.cloud.gateway.filter;
 
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
 import io.github.atengk.cloud.gateway.properties.AtengGatewaySecurityProperties;
+import io.github.atengk.cloud.gateway.properties.AtengGatewaySignProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayTenantProperties;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -105,6 +106,51 @@ class GatewayHeaderSanitizeFilterTest {
             assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
             assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
             assertEquals("target-tenant-888", ex.getAttribute(GatewayConstants.ATTR_REQUESTED_TENANT_ID));
+            return Mono.empty();
+        };
+
+        filter.filter(exchange, chain).block();
+    }
+
+    @Test
+    @DisplayName("开启开放签名透传时先洗后注：剥离外部伪造的受信应用与扩展头，同时保留入站签名凭据头")
+    void testSanitizeSignTrustedHeadersWithoutStrippingInboundCredentials() {
+        AtengGatewaySecurityProperties securityProperties = new AtengGatewaySecurityProperties();
+        AtengGatewayTenantProperties tenantProperties = new AtengGatewayTenantProperties();
+        AtengGatewaySignProperties signProperties = new AtengGatewaySignProperties();
+        signProperties.setEnabled(true);
+        signProperties.setHeaderAppId("X-Open-App");
+        signProperties.setHeaderTimestamp("X-Open-Ts");
+        signProperties.setHeaderNonce("X-Open-Nonce");
+        signProperties.setHeaderSignature("X-Open-Sig");
+        signProperties.setTrustedAppIdHeader(GatewayConstants.X_SIGN_APP_ID);
+        signProperties.setTrustedTenantIdHeader("X-Open-Tenant");
+        signProperties.setTrustedHeaders(java.util.List.of("X-Partner-Tier", "X-Open-App"));
+
+        GatewayHeaderSanitizeFilter filter = new GatewayHeaderSanitizeFilter(
+                securityProperties, tenantProperties, signProperties);
+
+        MockServerHttpRequest request = MockServerHttpRequest.get("/api/open/orders")
+                .header("X-Open-App", "real-app-01")
+                .header("X-Open-Ts", "1700000000000")
+                .header("X-Open-Nonce", "nonce-1")
+                .header("X-Open-Sig", "sig-1")
+                .header(GatewayConstants.X_SIGN_APP_ID, "forged-app")
+                .header("X-Open-Tenant", "forged-open-tenant")
+                .header("X-Partner-Tier", "FORGED_VIP")
+                .header(GatewayConstants.X_TENANT_ID, "forged-tenant")
+                .build();
+        MockServerWebExchange exchange = MockServerWebExchange.from(request);
+
+        GatewayFilterChain chain = ex -> {
+            assertEquals("real-app-01", ex.getRequest().getHeaders().getFirst("X-Open-App"));
+            assertEquals("1700000000000", ex.getRequest().getHeaders().getFirst("X-Open-Ts"));
+            assertEquals("nonce-1", ex.getRequest().getHeaders().getFirst("X-Open-Nonce"));
+            assertEquals("sig-1", ex.getRequest().getHeaders().getFirst("X-Open-Sig"));
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_SIGN_APP_ID));
+            assertNull(ex.getRequest().getHeaders().getFirst("X-Open-Tenant"));
+            assertNull(ex.getRequest().getHeaders().getFirst("X-Partner-Tier"));
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
             return Mono.empty();
         };
 

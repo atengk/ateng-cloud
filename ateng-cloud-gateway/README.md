@@ -23,11 +23,11 @@
 | `GatewaySecurityHeadersFilter` | 响应式 `WebFilter` | `ORDER_SECURITY_HEADERS` (`HIGHEST_PRECEDENCE` = `-2147483648`) | 注入 OWASP 等保三级安全响应头、去重重复 CORS 头，并在跨域生效时自动增量追加签名/加密头至 `Access-Control-Expose-Headers` | `security-headers.enabled=true`（默认开启） |
 | `GatewayPathValidationFilter` | `GlobalFilter` | `ORDER_PATH_VALIDATION` (`HIGHEST_PRECEDENCE + 1` = `-2147483647`) | 折叠多重斜杠并校验 URI，拦截 `..`、`%2e%2e` 与空字节目录穿越攻击直接 400 阻断 | `security.path-validation-enabled=true`（默认开启） |
 | `GatewayTraceFilter` | `GlobalFilter` | `ORDER_TRACE` (`HIGHEST_PRECEDENCE + 2` = `-2147483646`) | 提取/生成 32 位无横杠 `X-Trace-Id`（兼容 W3C `traceparent`），绑定 Reactor `ContextView` 并在 `beforeCommit` 阶段无条件单值归一响应头（消除与下游服务双写叠加） | `security.trace-enabled=true`（默认开启） |
-| `GatewayHeaderSanitizeFilter` | `GlobalFilter` | `ORDER_HEADER_SANITIZE` (`HIGHEST_PRECEDENCE + 3` = `-2147483645`) | 物理剥离公网伪造的 `X-User-Id`、`X-Tenant-Id`、`Same-Token`、`TX_XID`、`X-Traffic-*` 等内部受信标头 | `security.header-sanitize-enabled=true`（默认开启） |
+| `GatewayHeaderSanitizeFilter` | `GlobalFilter` | `ORDER_HEADER_SANITIZE` (`HIGHEST_PRECEDENCE + 3` = `-2147483645`) | 物理剥离公网伪造的 `X-User-Id`、`X-Tenant-Id`、`Same-Token`、`TX_XID`、`X-Traffic-*` 及开放签名受信透传头等内部敏感标头（保留入站签名凭据头） | `security.header-sanitize-enabled=true`（默认开启） |
 | `GatewayClientIpFilter` | `GlobalFilter` | `ORDER_CLIENT_IP` (`HIGHEST_PRECEDENCE + 4` = `-2147483644`) | 依据 `trusted-proxy-count` 从右向左安全倒推真实客户端 IP，写入 `ATTR_CLIENT_IP` 与 `X-Real-IP` | `security.client-ip-enabled=true`（默认开启） |
 | `GatewayIpFilter` | `GlobalFilter` | `ORDER_IP_FILTER` (`HIGHEST_PRECEDENCE + 5` = `-2147483643`) | 依托 `IpFilterProvider` 执行 IPv4/IPv6 与 CIDR 掩码黑白名单匹配，未授权直接 403 熔断 | `security.ip-filter-enabled=true`（默认开启） |
 | `OpenApiGuardFilter` | 响应式 `WebFilter` | `ORDER_OPENAPI_GUARD` (`HIGHEST_PRECEDENCE + 6` = `-2147483642`) | 守卫 `/docs`、`/v3/api-docs/**` 与 Swagger 资源，提供 `DISABLED`/`BASIC`/`SA_TOKEN`/`PUBLIC` 四模管控 | `openapi.enabled=true`（默认开启） |
-| `GatewaySignGuardFilter` | `GlobalFilter` | `ORDER_SIGN_GUARD` (`-101`) | 校验开放平台 `X-App-Id`/`X-Timestamp`/`X-Nonce`/`X-Signature`（支持 `LEGACY`/`STANDARD`、多算法 `HMAC_SHA256`/`RSA`/`SM2`、响应式 Nonce 防重放及可选出站响应回签） | `sign.enabled=true`（默认关闭） |
+| `GatewaySignGuardFilter` | `GlobalFilter` | `ORDER_SIGN_GUARD` (`-101`) | 校验开放平台四签名头（支持自定义头名、禁静态回退、`LEGACY`/`STANDARD`、多算法 `HMAC_SHA256`/`RSA`/`SM2`、401/403 分级拒止、受信上下文下游透传及可选出站响应回签） | `sign.enabled=true`（默认关闭） |
 | `SaTokenGatewayFilter` | `GlobalFilter` | `ORDER_SA_TOKEN` (`-100`) | 反应式集中登录校验（支持多账号 `login-type-mappings` 路由、`<tokenName>-<loginType>` 懒加载、`login_user` JSON 与 `{tenantId}_{userId}` 解包、超管身份解析）与白名单同步；按 `same-token-enabled` 动态签发 `Same-Token`/`SAME_TOKEN`/`SA-SAME-TOKEN` 与 `X-User-Id` | `security.sa-token-enabled=true`（默认开启） |
 | `GatewayCryptoFilter` | `GlobalFilter` | `ORDER_CRYPTO` (`-95`) | 边缘 `RSA_AES_GCM`/`SM2_SM4_GCM` 混合加解密、多版本密钥轮转、AAD 绑定、SPA `REQUEST_SESSION_KEY` 无体握手，与 `-101` 构成 `Encrypt-then-Sign` | `crypto.enabled=true`（默认关闭） |
 | `GatewayTenantFilter` | `GlobalFilter` | `ORDER_TENANT` (`-90`) | 鉴权优先锁定会话 `tenantId`；支持平台超管在 `allow-super-admin-switch=true` 下经格式与 `GatewayTenantSwitchValidator` 校验后受控切租户；匿名流量受 `tenant.allow-header` 控制 | `tenant.enabled=true`（默认开启） |
@@ -54,7 +54,8 @@
 | `IpFilterProvider` | `getWhitelist()` | `List<String>` | 获取当前生效的 IP 白名单规则列表（支持 CIDR） | `PropertiesIpFilterProvider`（非空时白名单模式） |
 | `IpFilterProvider` | `isAllowed(clientIp)` | `boolean` | 按“黑名单优先拒绝对放行 + 白名单收敛”判定 IP 权限 | 默认接口方法内置高效匹配逻辑 |
 | `GatewayApiSigner` | `supports(algorithm)` / `sign(...)` / `verify(...)` | `boolean` / `String` | 多算法签名/验签策略 SPI，统一抽象 `HMAC_SHA256`、`RSA` 与国密 `SM2` | 内置 `HmacSha256GatewaySigner`、`RsaGatewaySigner`、`Sm2GatewaySigner` |
-| `GatewaySignKeyProvider` | `getVerifyKey(appId, algorithm)` / `getSignKey(...)` | `Mono<String>` | 非阻塞按应用与算法提取入站验签公钥/密钥及出站回签私钥 | `PropertiesGatewaySignKeyProvider`（支持 `apps.<appId>.*` 与旧版 SPI 适配） |
+| `GatewaySignKeyProvider` | `getApp(appId, alg)` / `getVerifyKey(...)` / `getSignKey(...)` | `Mono<GatewaySignApp>` / `Mono<String>` | 非阻塞按应用与算法解析开放应用主体（含启停/IP白名单/路径/租户）及签验密钥 | `PropertiesGatewaySignKeyProvider`（支持 `apps.<appId>.*` 与旧版 SPI 适配） |
+| `GatewaySignContextPropagator` | `resolveTrustedHeaders(exchange, app)` | `Mono<Map<String, String>>` | 验签通过后动态解析需透传给下游微服务的受信请求头扩展钩子（先洗后注） | 可选 Bean，未注册时按配置透传应用与租户头 |
 | `ReactiveGatewayNonceValidator` | `validateAndStore(appId, nonce, ttl)` | `Mono<Boolean>` | 响应式防重放校验 SPI，按 `appId` 维度原子防重放 | Redis `SET NX EX` > 旧版适配 > 有界内存窗口 |
 | `SignSecretProvider` | `getSecret(appId)` | `String` | 旧版同步签名密钥提供者兼容扩展点（已自动卸载至弹性线程池桥接） | `InMemorySignSecretProvider`（支持运行时 `registerSecret`） |
 | `GatewayNonceValidator` | `validateAndStore(nonce, ttl)` | `boolean` | 旧版同步 Nonce 校验器兼容扩展点（已自动适配 `boundedElastic`） | `InMemoryGatewayNonceValidator(int maxCapacity)` |
@@ -64,7 +65,8 @@
 | `GatewayTenantSwitchValidator` | `validate(exchange, targetTenantId, sessionTenantId, userId)` | `Mono<Boolean>` | 平台超级管理员通过 `X-Tenant-Id` 切换目标租户时的响应式扩展校验 SPI | 可选 Bean，未注册时仅执行非空与安全字符集格式防卫 |
 | `IpKeyResolver` | `resolve(exchange)` | `Mono<String>` | 按真实客户端 IP 解析分布式限流键（`@Primary`） | 兜底 `"127.0.0.1"` |
 | `UserKeyResolver` | `resolve(exchange)` | `Mono<String>` | 按登录态 `X-User-Id` / 会话 ID 解析限流键 | 未登录平滑降级为 `"anonymous:" + clientIp` |
-| `ApiKeyResolver` | `resolve(exchange)` | `Mono<String>` | 按 `"请求路径:客户端IP"` 复合维度解析限流键 | 防止单用户高频刷爆热点 API |
+| `ApiKeyResolver` | `resolve(exchange)` | `Mono<String>` | 按 `"请求路径_客户端IP"` 复合维度解析限流键 | 防止单用户高频刷爆热点 API |
+| `HeaderKeyResolver` | `resolve(exchange)` | `Mono<String>` | 按可配置 HTTP 请求头（默认 `X-App-Key`）或 `Header + ":" + Path` 解析限流键 | 缺省头安全回退客户端真实 IP |
 | `ClientIpResolver` | `resolveClientIp(request, trustedProxyCount)` | `String` | 从右向左按可信代理跳数安全倒推客户端真实 IP | 兜底物理对端 IP 或 `"127.0.0.1"` |
 | `IpMatcher` | `match(pattern, ip)` / `matchesAny(ip, patterns)` | `boolean` | 高性能单 IP 与 IPv4/IPv6 CIDR 网段掩码匹配 | 非法 IP 格式静默返回 `false` |
 | `GatewayQuerySanitizer` | `sanitize(rawQuery, customMaskKeys)` | `String` | Query 参数敏感键掩码脱敏与 256 字符防撑爆截断 | 畸形编码降级输出 `"[malformed-query]"`，空值返回 `"-"` |
@@ -133,7 +135,8 @@
 | `ateng.cloud.gateway.sign.algorithm` | `GatewaySignAlgorithm` | `HMAC_SHA256` | 数字签名与验签算法套件：`HMAC_SHA256`、`RSA` 或国密 `SM2` |
 | `ateng.cloud.gateway.sign.sign-response` | `boolean` | `false` | 是否对出站正常响应计算 SHA-256 摘要并回写 `X-Signature`/`X-Timestamp`/`X-Nonce` |
 | `ateng.cloud.gateway.sign.sign-error-response` | `boolean` | `false` | 开启出站加签时，是否同时对 HTTP 状态码 `>= 400` 的错误响应执行加签 |
-| `ateng.cloud.gateway.sign.app-id` | `String` | `null` | 缺省应用标识（默认 `null`，未传 `X-App-Id` 直接返回 401；配置后缺头回退该值） |
+| `ateng.cloud.gateway.sign.app-id` | `String` | `null` | 缺省应用标识（默认 `null`，未传 `X-App-Id` 直接返回 401；配置后当 `allow-default-app-id-fallback=true` 时缺头回退该值） |
+| `ateng.cloud.gateway.sign.allow-default-app-id-fallback` | `boolean` | `true` | 缺失应用标识头时是否允许回退至默认 `app-id`（严格模式设为 `false` 强制返回 401） |
 | `ateng.cloud.gateway.sign.body-enabled` | `boolean` | `false` | `LEGACY` 模式下是否对 POST/PUT/PATCH 请求体计算 SHA-256 摘要（`STANDARD` 模式默认自动计算写请求体摘要） |
 | `ateng.cloud.gateway.sign.max-body-size` | `DataSize` | `2MB` | 允许缓存并计算 SHA-256 摘要加签的最大请求/响应体容量 |
 | `ateng.cloud.gateway.sign.timestamp-threshold` | `Duration` | `5m` | 请求 `X-Timestamp` 允许的最大前后时钟偏差窗口 |
@@ -142,10 +145,13 @@
 | `ateng.cloud.gateway.sign.nonce-fail-open` | `boolean` | `false` | Redis 存储异常时是否降级放行至有界内存防重放；默认 `false` 严格 `Fail-Closed` 阻断返回 HTTP 503 |
 | `ateng.cloud.gateway.sign.secret-key` / `public-key` / `private-key` | `String` | `null` | 通用签名对称密钥 / 验签公钥 / 出站加签私钥（兼容算法专属键缺失兜底） |
 | `ateng.cloud.gateway.sign.rsa-public-key` / `rsa-private-key` / `sm2-public-key` / `sm2-private-key` | `String` | `null` | RSA 与国密 SM2 算法专属入站验签公钥与出站加签私钥 |
-| `ateng.cloud.gateway.sign.apps.<appId>.*` | `Map<String, SignAppProperties>` | `{}` | 多应用独立密钥映射（每项可配 `secret-key`、`public-key`、`private-key`、`rsa-*`、`sm2-*`） |
+| `ateng.cloud.gateway.sign.apps.<appId>.*` | `Map<String, SignAppProperties>` | `{}` | 多应用独立映射（支持密钥配置、`enabled`、`tenant-id`、`ip-whitelist`、`allowed-paths` 与 `trusted-headers`） |
 | `ateng.cloud.gateway.sign.header-app-id` / `header-timestamp` / `header-nonce` / `header-signature` | `String` | `X-App-Id` / `X-Timestamp` / `X-Nonce` / `X-Signature` | 签名协议四个 HTTP 标头自定义名称 |
 | `ateng.cloud.gateway.sign.include-paths` | `List<String>` | `[]` | 需强制执行签名校验的路径匹配规则（支持 AntPath；为空则匹配除排除项外的全部请求） |
 | `ateng.cloud.gateway.sign.exclude-paths` | `List<String>` | `[]` | 签名校验排除放行路径列表（支持 AntPath） |
+| `ateng.cloud.gateway.sign.trusted-app-id-header` | `String` | `null` | 验签通过后向下游透传受信任应用标识的请求头名称（可选，如 `X-Sign-App-Id`） |
+| `ateng.cloud.gateway.sign.trusted-tenant-id-header` | `String` | `X-Tenant-Id` | 验签通过后向下游透传应用归属租户标识的请求头名称（仅在解析出非空租户时写入） |
+| `ateng.cloud.gateway.sign.trusted-headers` | `List<String>` | `[]` | 需在边缘先剥离清洗、验签通过后再由上下文钩子受控注入的额外下游受信标头名列表 |
 | `ateng.cloud.gateway.crypto.enabled` | `boolean` | `false` | 是否启用边缘 API 混合加解密全局过滤器（`ORDER_CRYPTO = -95`，默认关闭零侵入） |
 | `ateng.cloud.gateway.crypto.algorithm` | `GatewayCryptoAlgorithm` | `RSA_AES_GCM` | 默认混合加解密算法套件：`RSA_AES_GCM` 或国密 `SM2_SM4_GCM`（可被请求头 `X-Encrypt-Alg` 覆盖） |
 | `ateng.cloud.gateway.crypto.response-key-mode` | `GatewayCryptoResponseKeyMode` | `CLIENT_PUBLIC_KEY` | 出站响应加密密钥模式：`CLIENT_PUBLIC_KEY`（静态客户端公钥）或 `REQUEST_SESSION_KEY`（SPA 复用请求会话密钥且不回传 `X-Encrypt-Key`） |
@@ -163,6 +169,10 @@
 | `ateng.cloud.gateway.crypto.keys.<keyId>.*` | `Map<String, CryptoKeyVersionProperties>` | `{}` | 多版本密钥轮转字典（单版本内 `enabled` 默认 `true`，支持按版本覆盖 `server-private-key`/`client-public-key`/`rsa-*`/`sm2-*`） |
 | `ateng.cloud.gateway.crypto.header-app-id` / `header-encrypt-key` / `header-encrypt-iv` / `header-key-id` / `header-encrypt-alg` | `String` | `X-App-Id` / `X-Encrypt-Key` / `X-Encrypt-Iv` / `X-Key-Id` / `X-Encrypt-Alg` | 边缘加解密五个 HTTP 信封标头自定义名称 |
 | `ateng.cloud.gateway.rate-limiter.enabled` | `boolean` | `true` | 是否启用分布式多维限流 `KeyResolver` 与 429 响应统一转译过滤器 |
+| `ateng.cloud.gateway.rate-limiter.header-name` | `String` | `X-App-Key` | `headerKeyResolver` 优先读取的 HTTP 请求头名称 |
+| `ateng.cloud.gateway.rate-limiter.header-fallback-names` | `List<String>` | `[]` | 主请求头缺失时的备选候选请求头列表 |
+| `ateng.cloud.gateway.rate-limiter.header-include-path` | `boolean` | `false` | 请求头限流键是否追加请求路径（`false`: 仅 `Header`；`true`: `Header + ":" + Path`） |
+| `ateng.cloud.gateway.rate-limiter.header-fallback-to-ip` | `boolean` | `true` | 缺失有效请求头时是否安全降级至客户端真实 IP 限流键 |
 | `ateng.cloud.gateway.openapi.enabled` | `boolean` | `true` | 是否启用 OpenAPI / Swagger 文档入口重写与多模安全守卫 |
 | `ateng.cloud.gateway.openapi.path` | `String` | `/docs` | 聚合接口文档统一友好入口路径（访问时重定向至 `target-path`） |
 | `ateng.cloud.gateway.openapi.target-path` | `String` | `/swagger-ui.html` | 文档入口重定向的目标 UI 地址 |
@@ -585,6 +595,7 @@ assertTrue(RsaUtil.verifySha256Base64(respCanonical, respSig, serverPublicKey));
 **③ 核心机制与微服务边界防御说明**：
 
 - **双模规范待签串与多算法 SPI**：`LEGACY` 保持既往 `appId=...&nonce=...&timestamp=...` 查询参数拼接兼容；`STANDARD` 与 `ateng-boot-web` 对齐（HTTP Method + URI + Timestamp + Nonce + Sorted Query + Body SHA-256），且非二进制/流式写请求默认自动计算 Body 摘要；`GatewayApiSigner` 原生覆盖 `HMAC_SHA256`、`RSA`（`SHA256withRSA`）与国密 `SM2`，`GatewaySignKeyProvider` 支持多应用 `apps.<appId>.*` 独立配置与响应式扩展。
+- **严防回退、401/403 分级拒止与先洗后注透传**：支持 `allow-default-app-id-fallback=false` 强制阻断漏传应用标识头（401）及四头自定义；对应用禁用（`enabled=false`）、IP 不在白名单（`ip-whitelist`）或接口未授权（`allowed-paths`）规范输出 JSON `403`，与缺凭证/验签失败的 `401` 精确区分；验签通过后可结合 `GatewayHeaderSanitizeFilter` 先洗后注透传应用标识、归属租户及自定义 `GatewaySignContextPropagator` 受信头。
 - **四级响应式 Nonce 防重放链**：按“用户自定义 `ReactiveGatewayNonceValidator` > 用户自定义旧版同步 `GatewayNonceValidator`（经 `boundedElastic` 适配器） > `ReactiveStringRedisTemplate`（`SET <prefix><appId>:<nonce> EX 2*ttl NX`） > 有界内存窗口（默认 `100,000` 上限满载拒绝）”递降生效；Redis 异常在默认 `nonce-fail-open=false` 下直接 Fail-Closed 抛出 HTTP 503。
 - **2MB 载荷防爆与大文件直传**：入站或出站超出 `2MB` 限制均立即释放 `DataBuffer` 并返回 HTTP 413；大文件严禁流经网关中转，统一由前端申请 `ateng-boot-storage` 预签名 URL 直传对象存储。
 
@@ -943,7 +954,10 @@ ateng:
   cloud:
     gateway:
       rate-limiter:
-        enabled: true # 开启 IpKeyResolver / UserKeyResolver / ApiKeyResolver 与 429 响应统一转译
+        enabled: true # 开启 IpKeyResolver / UserKeyResolver / ApiKeyResolver / HeaderKeyResolver 与 429 响应统一转译
+        header-name: X-App-Key # headerKeyResolver 默认提取的开放应用请求头
+        header-include-path: false # 设为 true 时按 Header + ":" + Path 细分接口桶
+        header-fallback-to-ip: true # 缺失请求头时安全回退至客户端真实 IP
 ```
 
 **② 真实 Sample 场景 Java 代码（摘自 `sample-cloud-gateway` `GatewayResilienceController`）**：
@@ -958,7 +972,7 @@ public Mono<Void> seckillSpike(ServerHttpResponse response) {
 
 **③ 核心机制与微服务边界防御说明**：
 
-- **多维限流键解析**：结合 Spring Cloud Gateway 内置 `RequestRateLimiter`，可直接指定 `key-resolver: "#{@ipKeyResolver}"`、`#{@userKeyResolver}` 或 `#{@apiKeyResolver}`。
+- **多维限流键解析**：结合 Spring Cloud Gateway 内置 `RequestRateLimiter`，可直接指定 `key-resolver: "#{@ipKeyResolver}"`、`#{@userKeyResolver}`、`#{@apiKeyResolver}` 或按请求头限流的 `#{@headerKeyResolver}`（默认读取 `X-App-Key`，缺失时安全回退真实 IP，不破坏主默认 `@Primary ipKeyResolver`）。
 - **429 `DataBuffer` 确定性释放防泄漏**：当限流器或下游返回 HTTP 429 时，`GatewayRateLimitResponseFilter`（Order `-20`）通过 `ServerHttpResponseDecorator` 拦截 `writeWith`、`writeAndFlushWith` 与 `setComplete()`：先以 `Flux.from(...)` + `doOnNext(DataBufferUtils::release)` + `doOnDiscard(DataBuffer.class, DataBufferUtils::release)` 安全释放上游可能遗留的池化 Netty `DataBuffer`（`refCnt() -> 0`），再输出标准 JSON `{"code":429,"msg":"当前访问过于频繁，请稍后重试","traceId":"..."}` 并附加 `Retry-After: 1` 标头。
 
 ---
@@ -1245,6 +1259,7 @@ ateng:
         sign-response: true
         sign-error-response: false
         app-id:
+        allow-default-app-id-fallback: true
         body-enabled: true
         max-body-size: 2MB
         timestamp-threshold: 5m
@@ -1258,6 +1273,12 @@ ateng:
         sm2-private-key: ${GATEWAY_SIGN_SM2_PRIVATE_KEY:YOUR_SM2_SIGN_PRIVATE_KEY}
         apps:
           partner-01:
+            enabled: true
+            tenant-id: tenant-partner-01
+            ip-whitelist:
+              - "203.0.113.0/24"
+            allowed-paths:
+              - "/api/open/**"
             rsa-public-key: ${PARTNER_01_RSA_PUBLIC_KEY:YOUR_PARTNER_RSA_PUBLIC_KEY}
         header-app-id: X-App-Id
         header-timestamp: X-Timestamp
@@ -1267,6 +1288,9 @@ ateng:
           - "/api/open/**"
           - "/api/crypto/**"
         exclude-paths: []
+        trusted-app-id-header: X-Sign-App-Id
+        trusted-tenant-id-header: X-Tenant-Id
+        trusted-headers: []
       crypto:
         enabled: true
         algorithm: SM2_SM4_GCM
@@ -1303,6 +1327,10 @@ ateng:
         header-encrypt-alg: X-Encrypt-Alg
       rate-limiter:
         enabled: true
+        header-name: X-App-Key
+        header-fallback-names: []
+        header-include-path: false
+        header-fallback-to-ip: true
       openapi:
         enabled: true
         path: /docs

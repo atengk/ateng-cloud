@@ -26,6 +26,7 @@ import io.github.atengk.cloud.gateway.provider.LegacyGatewayNonceValidatorAdapte
 import io.github.atengk.cloud.gateway.provider.PropertiesGatewaySignKeyProvider;
 import io.github.atengk.cloud.gateway.provider.PropertiesIpFilterProvider;
 import io.github.atengk.cloud.gateway.ratelimit.ApiKeyResolver;
+import io.github.atengk.cloud.gateway.ratelimit.HeaderKeyResolver;
 import io.github.atengk.cloud.gateway.ratelimit.IpKeyResolver;
 import io.github.atengk.cloud.gateway.ratelimit.UserKeyResolver;
 import io.github.atengk.cloud.gateway.resolver.DefaultTrafficTagResolver;
@@ -36,6 +37,7 @@ import io.github.atengk.cloud.gateway.sign.signer.RsaGatewaySigner;
 import io.github.atengk.cloud.gateway.sign.signer.Sm2GatewaySigner;
 import io.github.atengk.cloud.gateway.spi.GatewayApiSigner;
 import io.github.atengk.cloud.gateway.spi.GatewayNonceValidator;
+import io.github.atengk.cloud.gateway.spi.GatewaySignContextPropagator;
 import io.github.atengk.cloud.gateway.spi.GatewaySignKeyProvider;
 import io.github.atengk.cloud.gateway.spi.GatewayTenantSwitchValidator;
 import io.github.atengk.cloud.gateway.spi.IpFilterProvider;
@@ -310,11 +312,12 @@ public class AtengGatewayAutoConfiguration {
     /**
      * 注册开放接口 API 签名防篡改与 Nonce 防重放全局过滤器
      *
-     * @param properties              网关配置属性
-     * @param signKeyProvider         响应式多算法签名密钥提供者
-     * @param reactiveNonceValidator  响应式 Nonce 防重放校验器
-     * @param signersProvider         多算法签名器列表提供者
-     * @param objectMapper            Jackson 对象映射器
+     * @param properties                 网关配置属性
+     * @param signKeyProvider            响应式多算法签名密钥提供者
+     * @param reactiveNonceValidator     响应式 Nonce 防重放校验器
+     * @param signersProvider            多算法签名器列表提供者
+     * @param contextPropagatorProvider  验签通过后受信上下文下游透传钩子提供者
+     * @param objectMapper               Jackson 对象映射器
      * @return GatewaySignGuardFilter
      */
     @Bean
@@ -325,12 +328,14 @@ public class AtengGatewayAutoConfiguration {
             GatewaySignKeyProvider signKeyProvider,
             ReactiveGatewayNonceValidator reactiveNonceValidator,
             ObjectProvider<GatewayApiSigner> signersProvider,
+            ObjectProvider<GatewaySignContextPropagator> contextPropagatorProvider,
             ObjectMapper objectMapper) {
         return new GatewaySignGuardFilter(
                 properties.getSign(),
                 signKeyProvider,
                 reactiveNonceValidator,
                 signersProvider.orderedStream().toList(),
+                contextPropagatorProvider.getIfAvailable(),
                 objectMapper
         );
     }
@@ -369,7 +374,7 @@ public class AtengGatewayAutoConfiguration {
         @ConditionalOnMissingBean
         @ConditionalOnProperty(prefix = "ateng.cloud.gateway.security", name = "header-sanitize-enabled", havingValue = "true", matchIfMissing = true)
         public GatewayHeaderSanitizeFilter gatewayHeaderSanitizeFilter(AtengGatewayProperties properties) {
-            return new GatewayHeaderSanitizeFilter(properties.getSecurity(), properties.getTenant());
+            return new GatewayHeaderSanitizeFilter(properties.getSecurity(), properties.getTenant(), properties.getSign());
         }
 
         /**
@@ -512,6 +517,15 @@ public class AtengGatewayAutoConfiguration {
         @ConditionalOnMissingBean(name = "apiKeyResolver")
         public ApiKeyResolver apiKeyResolver() {
             return new ApiKeyResolver();
+        }
+
+        /**
+         * 注册按 HTTP 请求头（默认 X-App-Key，支持回退真实 IP 与路径组合）维度限流键解析器
+         */
+        @Bean(name = "headerKeyResolver")
+        @ConditionalOnMissingBean(name = "headerKeyResolver")
+        public HeaderKeyResolver headerKeyResolver(AtengGatewayProperties properties) {
+            return new HeaderKeyResolver(properties != null ? properties.getRateLimiter() : null);
         }
 
         /**
