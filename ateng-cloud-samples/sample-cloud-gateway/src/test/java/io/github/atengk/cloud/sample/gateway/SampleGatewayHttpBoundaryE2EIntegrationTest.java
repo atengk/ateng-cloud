@@ -3,6 +3,7 @@ package io.github.atengk.cloud.sample.gateway;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
+import io.github.atengk.cloud.gateway.filter.GatewayRateLimitResponseFilter;
 import io.github.atengk.cloud.gateway.route.NacosRouteDefinitionRepository;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -27,16 +28,25 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.core.env.ConfigurableEnvironment;
+import org.springframework.http.HttpHeaders;
+import org.springframework.test.web.reactive.server.EntityExchangeResult;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.netty.DisposableServer;
 import reactor.netty.http.server.HttpServer;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -187,10 +197,29 @@ public class SampleGatewayHttpBoundaryE2EIntegrationTest {
                                 .addHeader(GatewayConstants.X_TRACE_ID, "downstream-override-2")
                                 .header("Content-Type", "application/json")
                                 .sendString(Mono.just("{\"code\":200,\"data\":{\"instanceId\":\"" + instanceId + "\"}}")))
+                        .get("/rate-limit-gzip", (req, res) -> {
+                            byte[] gzipped = gzipUtf8("{\"code\":42901,\"msg\":\"下游应用配额超限\",\"data\":null}");
+                            return res.status(429)
+                                    .header("Content-Type", "application/json")
+                                    .header("Content-Encoding", "gzip")
+                                    .header("Vary", "accept-encoding")
+                                    .sendByteArray(Mono.just(gzipped));
+                        })
                 )
                 .bindNow();
         MOCK_SERVERS.put(instanceId, server);
         return server;
+    }
+
+    private static byte[] gzipUtf8(String text) {
+        try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
+             GZIPOutputStream gzipOut = new GZIPOutputStream(baos)) {
+            gzipOut.write(text.getBytes(StandardCharsets.UTF_8));
+            gzipOut.finish();
+            return baos.toByteArray();
+        } catch (IOException ex) {
+            throw new UncheckedIOException(ex);
+        }
     }
 
     private static ServiceInstance createInstance(String serviceId, String id, int port, String zone, String tag, double weight,
@@ -454,6 +483,40 @@ public class SampleGatewayHttpBoundaryE2EIntegrationTest {
                     assertThat(result.getResponseHeaders().getValuesAsList(GatewayConstants.X_TRACE_ID))
                             .containsExactly(inboundTraceId);
                 });
+    }
+
+    @Test
+    @DisplayName("端到端断言：真实 Netty 下游返回 gzip 压缩的业务 429 时网关原样透传且无解压损坏")
+    void testHttpBoundaryDownstreamGzip429PassesThroughIntact() throws Exception {
+        assertThat(applicationContext.getBeanProvider(GatewayRateLimitResponseFilter.class).getIfAvailable())
+                .isNotNull();
+
+        EntityExchangeResult<byte[]> exchangeResult = webTestClient.get()
+                .uri("/api/lb/trace-echo/rate-limit-gzip")
+                .header(HttpHeaders.ACCEPT_ENCODING, "gzip")
+                .exchange()
+                .expectStatus().isEqualTo(429)
+                .expectBody()
+                .returnResult();
+
+        List<String> traceHeaders = exchangeResult.getResponseHeaders().getValuesAsList(GatewayConstants.X_TRACE_ID);
+        assertThat(traceHeaders).hasSize(1);
+        assertThat(traceHeaders.get(0)).isNotBlank().doesNotContain(",");
+
+        byte[] rawBody = exchangeResult.getResponseBody();
+        assertThat(rawBody).isNotNull();
+        String contentEncoding = exchangeResult.getResponseHeaders().getFirst(HttpHeaders.CONTENT_ENCODING);
+        String decodedJson;
+        if ("gzip".equalsIgnoreCase(contentEncoding)) {
+            try (GZIPInputStream gzipIn = new GZIPInputStream(new ByteArrayInputStream(rawBody))) {
+                decodedJson = new String(gzipIn.readAllBytes(), StandardCharsets.UTF_8);
+            }
+        } else {
+            decodedJson = new String(rawBody, StandardCharsets.UTF_8);
+        }
+        JsonNode json = objectMapper.readTree(decodedJson);
+        assertThat(json.path("code").asInt()).isEqualTo(42901);
+        assertThat(json.path("msg").asText()).isEqualTo("下游应用配额超限");
     }
 
     @TestConfiguration

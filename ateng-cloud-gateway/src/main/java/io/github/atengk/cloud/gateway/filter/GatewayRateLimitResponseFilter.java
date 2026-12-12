@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
+import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
 import org.springframework.core.Ordered;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferFactory;
@@ -29,9 +30,9 @@ import java.nio.charset.StandardCharsets;
  *
  * <p>微服务专属架构铁律落地：
  * <ul>
- *     <li><b>契约一致性</b>：拦截底层 RateLimiter 触发的 HTTP 429 状态，转译输出标准 Result JSON 契约；</li>
+ *     <li><b>契约一致性与下游边界</b>：仅对网关自身限流触发的 HTTP 429 执行标准 Result JSON 转译；已路由至下游微服务返回的业务 429 保持原样透传；</li>
  *     <li><b>双重语义对齐</b>：保持物理状态码 HTTP 429 与 Result code 429 对齐；</li>
- *     <li><b>合规标头附加</b>：自动附加 {@code Retry-After} 限流状态响应头并透传 {@code X-Trace-Id}。</li>
+ *     <li><b>合规标头与卫生防御</b>：自动附加 {@code Retry-After} 与 {@code X-Trace-Id}，写出未压缩 JSON 前清除残留 {@code Content-Encoding}/{@code Transfer-Encoding} 并设置精确 {@code Content-Length}。</li>
  * </ul>
  * </p>
  *
@@ -60,7 +61,7 @@ public class GatewayRateLimitResponseFilter implements GlobalFilter, Ordered {
 
             @Override
             public Mono<Void> setComplete() {
-                if (isTooManyRequests(getStatusCode())) {
+                if (shouldFormatRateLimitResponse(getStatusCode(), exchange)) {
                     return writeRateLimitPayload(this, exchange);
                 }
                 return super.setComplete();
@@ -68,7 +69,7 @@ public class GatewayRateLimitResponseFilter implements GlobalFilter, Ordered {
 
             @Override
             public Mono<Void> writeWith(Publisher<? extends DataBuffer> body) {
-                if (isTooManyRequests(getStatusCode())) {
+                if (shouldFormatRateLimitResponse(getStatusCode(), exchange)) {
                     Flux<? extends DataBuffer> buffers = body != null ? Flux.from(body) : Flux.empty();
                     return releaseAndWriteRateLimit(this, exchange, buffers);
                 }
@@ -77,7 +78,7 @@ public class GatewayRateLimitResponseFilter implements GlobalFilter, Ordered {
 
             @Override
             public Mono<Void> writeAndFlushWith(Publisher<? extends Publisher<? extends DataBuffer>> body) {
-                if (isTooManyRequests(getStatusCode())) {
+                if (shouldFormatRateLimitResponse(getStatusCode(), exchange)) {
                     Flux<? extends DataBuffer> buffers = body != null
                             ? Flux.from(body).flatMap(Flux::from)
                             : Flux.empty();
@@ -100,6 +101,16 @@ public class GatewayRateLimitResponseFilter implements GlobalFilter, Ordered {
                 .then(Mono.defer(() -> writeRateLimitPayload(response, exchange)));
     }
 
+    private boolean shouldFormatRateLimitResponse(HttpStatusCode statusCode, ServerWebExchange exchange) {
+        return isTooManyRequests(statusCode) && !isDownstreamRouted(exchange);
+    }
+
+    private boolean isDownstreamRouted(ServerWebExchange exchange) {
+        return ServerWebExchangeUtils.isAlreadyRouted(exchange)
+                || exchange.getAttribute(ServerWebExchangeUtils.CLIENT_RESPONSE_ATTR) != null
+                || exchange.getAttribute(ServerWebExchangeUtils.CLIENT_RESPONSE_CONN_ATTR) != null;
+    }
+
     private boolean isTooManyRequests(HttpStatusCode statusCode) {
         return statusCode != null && statusCode.value() == HttpStatus.TOO_MANY_REQUESTS.value();
     }
@@ -114,6 +125,9 @@ public class GatewayRateLimitResponseFilter implements GlobalFilter, Ordered {
         }
 
         HttpHeaders headers = response.getHeaders();
+        // 清理可能残留的压缩或分块响应头，避免写出未压缩 JSON 字节后引发客户端解压/分块解析失败
+        headers.remove(HttpHeaders.CONTENT_ENCODING);
+        headers.remove(HttpHeaders.TRANSFER_ENCODING);
         headers.setContentType(MediaType.APPLICATION_JSON);
         if (traceId != null && !traceId.isBlank()) {
             headers.set(GatewayConstants.X_TRACE_ID, traceId);
@@ -134,6 +148,7 @@ public class GatewayRateLimitResponseFilter implements GlobalFilter, Ordered {
                     .getBytes(StandardCharsets.UTF_8);
         }
 
+        headers.setContentLength(bytes.length);
         DataBufferFactory bufferFactory = response.bufferFactory();
         DataBuffer buffer = bufferFactory.wrap(bytes);
         return response.getDelegate().writeWith(Mono.just(buffer));

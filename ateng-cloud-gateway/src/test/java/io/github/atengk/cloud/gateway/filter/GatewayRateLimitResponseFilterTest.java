@@ -8,19 +8,26 @@ import io.netty.buffer.PooledByteBufAllocator;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
+import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
 import org.springframework.core.io.buffer.NettyDataBuffer;
 import org.springframework.core.io.buffer.NettyDataBufferFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.http.server.reactive.MockServerHttpResponse;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import reactor.core.publisher.Mono;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 /**
  * 限流 429 统一转译过滤器单元测试
@@ -122,5 +129,80 @@ class GatewayRateLimitResponseFilterTest {
                 pooledBuffer.getNativeBuffer().release(pooledBuffer.getNativeBuffer().refCnt());
             }
         }
+    }
+
+    @Test
+    @DisplayName("已路由至下游并携 gzip 压缩体返回的业务 429 应原样透传而不被网关改写")
+    void testDownstreamRoutedGzip429PassesThroughUnmodified() throws Exception {
+        MockServerHttpRequest request = MockServerHttpRequest.get("/open/v1/ping").build();
+        MockServerWebExchange exchange = MockServerWebExchange.from(request);
+
+        String downstreamJson = "{\"code\":42901,\"msg\":\"下游业务限流\"}";
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (GZIPOutputStream gzipOut = new GZIPOutputStream(baos)) {
+            gzipOut.write(downstreamJson.getBytes(StandardCharsets.UTF_8));
+        }
+        byte[] compressedBytes = baos.toByteArray();
+
+        GatewayFilterChain chain = ex -> {
+            ServerWebExchangeUtils.setAlreadyRouted(ex);
+            ex.getResponse().setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
+            ex.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
+            ex.getResponse().getHeaders().set(HttpHeaders.CONTENT_ENCODING, "gzip");
+            ex.getResponse().getHeaders().set(HttpHeaders.VARY, "accept-encoding");
+            return ex.getResponse().writeWith(Mono.just(ex.getResponse().bufferFactory().wrap(compressedBytes)));
+        };
+
+        filter.filter(exchange, chain).block();
+
+        MockServerHttpResponse response = exchange.getResponse();
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, response.getStatusCode());
+        assertEquals("gzip", response.getHeaders().getFirst(HttpHeaders.CONTENT_ENCODING));
+        byte[] actualBody = response.getBody()
+                .map(buf -> {
+                    byte[] bytes = new byte[buf.readableByteCount()];
+                    buf.read(bytes);
+                    return bytes;
+                })
+                .blockFirst();
+        assertNotNull(actualBody);
+        String decompressed;
+        try (GZIPInputStream gzipIn = new GZIPInputStream(new ByteArrayInputStream(actualBody))) {
+            decompressed = new String(gzipIn.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        JsonNode jsonNode = objectMapper.readTree(decompressed);
+        assertEquals(42901, jsonNode.get("code").asInt());
+        assertEquals("下游业务限流", jsonNode.get("msg").asText());
+    }
+
+    @Test
+    @DisplayName("网关自身 429 改写路径写出未压缩 JSON 前必须清除残留 Content-Encoding 与 Transfer-Encoding 并回填长度")
+    void testGateway429RewriteClearsStaleContentEncodingAndTransferEncoding() throws Exception {
+        MockServerHttpRequest request = MockServerHttpRequest.get("/api/gateway-limited")
+                .header(GatewayConstants.X_TRACE_ID, "trace-429-clean")
+                .build();
+        MockServerWebExchange exchange = MockServerWebExchange.from(request);
+        exchange.getAttributes().put(GatewayConstants.ATTR_TRACE_ID, "trace-429-clean");
+
+        GatewayFilterChain chain = ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
+            ex.getResponse().getHeaders().set(HttpHeaders.CONTENT_ENCODING, "gzip");
+            ex.getResponse().getHeaders().set(HttpHeaders.TRANSFER_ENCODING, "chunked");
+            ex.getResponse().getHeaders().setContentLength(999L);
+            return ex.getResponse().setComplete();
+        };
+
+        filter.filter(exchange, chain).block();
+
+        MockServerHttpResponse response = exchange.getResponse();
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, response.getStatusCode());
+        assertNull(response.getHeaders().getFirst(HttpHeaders.CONTENT_ENCODING));
+        assertNull(response.getHeaders().getFirst(HttpHeaders.TRANSFER_ENCODING));
+        String body = response.getBodyAsString().block();
+        assertNotNull(body);
+        assertEquals(body.getBytes(StandardCharsets.UTF_8).length, response.getHeaders().getContentLength());
+        JsonNode jsonNode = objectMapper.readTree(body);
+        assertEquals(429, jsonNode.get("code").asInt());
+        assertEquals("trace-429-clean", jsonNode.get("traceId").asText());
     }
 }

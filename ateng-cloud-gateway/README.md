@@ -33,7 +33,7 @@
 | `GatewayCryptoFilter` | `GlobalFilter` | `ORDER_CRYPTO` (`-95`) | 边缘 `RSA_AES_GCM`/`SM2_SM4_GCM` 混合加解密、多版本密钥轮转、AAD 绑定、SPA `REQUEST_SESSION_KEY` 无体握手，放行流式传输与 `GET` + `Upgrade: websocket` 握手，与 `-101` 构成 `Encrypt-then-Sign` | `crypto.enabled=true`（默认关闭） |
 | `GatewayTenantFilter` | `GlobalFilter` | `ORDER_TENANT` (`-90`) | 鉴权优先锁定会话 `tenantId`；支持平台超管在 `allow-super-admin-switch=true` 下经格式与 `GatewayTenantSwitchValidator` 校验后受控切租户；匿名流量受 `tenant.allow-header` 控制 | `tenant.enabled=true`（默认开启） |
 | `GatewayTrafficTagFilter` | `GlobalFilter` | `ORDER_TRAFFIC_TAG` (`-80`) | 依托 `TrafficTagResolver` 决议全链路灰度标签 `X-Traffic-Tag`；未解析出标签时剥离外部伪造值 | `traffic.enabled=true`（默认开启） |
-| `GatewayRateLimitResponseFilter` | `GlobalFilter` | `ORDER_RATE_LIMIT_RESPONSE` (`-20`) | 拦截 HTTP 429，在 `writeWith`/`writeAndFlushWith` 中确定性释放原始 `DataBuffer` 后改写 `Result` JSON 与 `Retry-After` | `rate-limiter.enabled=true`（默认开启） |
+| `GatewayRateLimitResponseFilter` | `GlobalFilter` | `ORDER_RATE_LIMIT_RESPONSE` (`-20`) | 仅拦截网关自身限流 HTTP 429，释放原 `DataBuffer`、清除残留 `Content-Encoding`/`Transfer-Encoding` 后输出标准 `Result` JSON 与精确 `Content-Length`；已路由下游 429 原样透传 | `rate-limiter.enabled=true`（默认开启） |
 | `GatewayAccessLogFilter` | `GlobalFilter` | `ORDER_ACCESS_LOG` (`LOWEST_PRECEDENCE` = `2147483647`) | 基于 Reactor `doFinally` 无阻塞输出单行 `[ACCESS]` 日志与慢请求 WARN，支持 Query 脱敏与 256 字符截断 | `access-log.enabled=true`（默认关闭） |
 | `AtengRetryGatewayFilterFactory` | 路由过滤器工厂 | `AtengRetry=<retries>` | 写请求（POST/PUT/PATCH/DELETE）及 HTTP 5xx/读超时严格零重试；仅 GET/HEAD 建连异常弹性重试 1 次 | `@ConditionalOnMissingBean` |
 | `GatewayRouteRefreshListener` | 路由热更监听器 | Spring 事件监听 | 监听主配置 `spring.cloud.gateway.routes` 变更，`ReentrantLock` 守护快照并广播 `RefreshRoutesEvent` | `dynamic-route.enabled=true`（默认开启） |
@@ -986,7 +986,7 @@ public Mono<Void> seckillSpike(ServerHttpResponse response) {
 **③ 核心机制与微服务边界防御说明**：
 
 - **多维限流键解析**：结合 Spring Cloud Gateway 内置 `RequestRateLimiter`，可直接指定 `key-resolver: "#{@ipKeyResolver}"`、`#{@userKeyResolver}`、`#{@apiKeyResolver}` 或按请求头限流的 `#{@headerKeyResolver}`（默认读取 `X-App-Key`，缺失时安全回退真实 IP，不破坏主默认 `@Primary ipKeyResolver`）。
-- **429 `DataBuffer` 确定性释放防泄漏**：当限流器或下游返回 HTTP 429 时，`GatewayRateLimitResponseFilter`（Order `-20`）通过 `ServerHttpResponseDecorator` 拦截 `writeWith`、`writeAndFlushWith` 与 `setComplete()`：先以 `Flux.from(...)` + `doOnNext(DataBufferUtils::release)` + `doOnDiscard(DataBuffer.class, DataBufferUtils::release)` 安全释放上游可能遗留的池化 Netty `DataBuffer`（`refCnt() -> 0`），再输出标准 JSON `{"code":429,"msg":"当前访问过于频繁，请稍后重试","traceId":"..."}` 并附加 `Retry-After: 1` 标头。
+- **429 `DataBuffer` 确定性释放防泄漏**：当网关自身限流触发 HTTP 429（`setComplete()` 或前置路由拒绝）时，`GatewayRateLimitResponseFilter`（Order `-20`）通过 `ServerHttpResponseDecorator` 先释放可能遗留的池化 Netty `DataBuffer`（`refCnt() -> 0`），显式移除残留 `Content-Encoding`/`Transfer-Encoding` 并回填精确 `Content-Length`，再输出标准 JSON `{"code":429,"msg":"当前访问过于频繁，请稍后重试","traceId":"..."}` 与 `Retry-After: 1` 标头；若为已路由至下游微服务返回的业务 429，则原样透传保留其状态码、压缩响应头与业务载荷。
 
 ---
 
