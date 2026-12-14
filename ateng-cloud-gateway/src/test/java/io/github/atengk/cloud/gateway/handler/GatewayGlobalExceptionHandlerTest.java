@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
+import io.github.atengk.cloud.gateway.filter.GatewayTraceFilter;
 import reactor.netty.http.client.PrematureCloseException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -273,5 +274,40 @@ class GatewayGlobalExceptionHandlerTest {
         assertEquals(500, json.get("code").asInt());
         assertEquals("系统服务繁忙，请稍后重试", json.get("msg").asText());
         assertFalse(body.contains("Secret database connection password"));
+    }
+
+    @Test
+    @DisplayName("早退异常路径回退解析入站 X-Trace-Id 时剔除超长/非法值并保持合法值透传")
+    void testInvalidInboundTraceIdReplacedOnFallbackResolution() throws Exception {
+        for (String invalidTraceId : new String[]{"a".repeat(65), "bad\r\ntrace/id"}) {
+            MockServerWebExchange exchange = MockServerWebExchange.from(
+                    MockServerHttpRequest.get("/api/early-error")
+                            .header(GatewayConstants.X_TRACE_ID, invalidTraceId)
+                            .build());
+
+            handler.handle(exchange, new ResponseStatusException(HttpStatus.BAD_REQUEST, "bad request")).block();
+
+            String respTraceId = exchange.getResponse().getHeaders().getFirst(GatewayConstants.X_TRACE_ID);
+            assertNotNull(respTraceId);
+            assertNotEquals(invalidTraceId, respTraceId);
+            assertEquals(32, respTraceId.length());
+            assertTrue(respTraceId.matches("^[0-9a-f]{32}$"));
+            assertTrue(GatewayTraceFilter.isValidTraceId(respTraceId));
+
+            JsonNode json = objectMapper.readTree(exchange.getResponse().getBodyAsString().block());
+            assertEquals(respTraceId, json.get("traceId").asText());
+        }
+
+        String validTraceId = "valid-trace.01:abc_9";
+        MockServerWebExchange validExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/early-error")
+                        .header(GatewayConstants.X_TRACE_ID, validTraceId)
+                        .build());
+
+        handler.handle(validExchange, new ResponseStatusException(HttpStatus.BAD_REQUEST, "bad request")).block();
+
+        assertEquals(validTraceId, validExchange.getResponse().getHeaders().getFirst(GatewayConstants.X_TRACE_ID));
+        JsonNode validJson = objectMapper.readTree(validExchange.getResponse().getBodyAsString().block());
+        assertEquals(validTraceId, validJson.get("traceId").asText());
     }
 }

@@ -10,6 +10,7 @@ import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
+import io.github.atengk.cloud.gateway.filter.GatewayTraceFilter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.web.reactive.error.ErrorWebExceptionHandler;
@@ -113,9 +114,9 @@ public class GatewayGlobalExceptionHandler implements ErrorWebExceptionHandler, 
         if (traceId != null && !traceId.isBlank()) {
             return traceId;
         }
-        // 2. 其次探测入站标头
+        // 2. 其次探测入站标头（复用 GatewayTraceFilter 安全字符集与长度校验，防止早退异常路径透传非法链路号）
         traceId = exchange.getRequest().getHeaders().getFirst(GatewayConstants.X_TRACE_ID);
-        if (traceId != null && !traceId.isBlank()) {
+        if (GatewayTraceFilter.isValidTraceId(traceId)) {
             return traceId;
         }
         // 3. 兜底自动生成

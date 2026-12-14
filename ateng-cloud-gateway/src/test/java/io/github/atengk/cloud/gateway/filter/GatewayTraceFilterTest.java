@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -192,5 +193,131 @@ class GatewayTraceFilterTest {
     private static void assertSingleResponseTraceId(MockServerWebExchange exchange, String expectedTraceId) {
         assertEquals(List.of(expectedTraceId), exchange.getResponse().getHeaders().get(GatewayConstants.X_TRACE_ID));
         assertEquals(List.of(expectedTraceId), exchange.getResponse().getHeaders().getValuesAsList(GatewayConstants.X_TRACE_ID));
+    }
+
+    @Test
+    @DisplayName("入站 X-Trace-Id 含安全字符集 [a-zA-Z0-9-_.:] 且长度恰好 64 字符时原样透传")
+    void testAllowValidCharactersAndMaxLength64() {
+        List<String> validTraceIds = List.of(
+                "AbZ09-_.:trace",
+                "a".repeat(60) + "-_.:"
+        );
+
+        for (String validTraceId : validTraceIds) {
+            MockServerWebExchange exchange = MockServerWebExchange.from(
+                    MockServerHttpRequest.get("/api/test")
+                            .header(GatewayConstants.X_TRACE_ID, validTraceId)
+                            .build());
+
+            AtomicReference<String> ctxAttr = new AtomicReference<>();
+            AtomicReference<String> ctxHeader = new AtomicReference<>();
+            traceFilter.filter(exchange, ex -> Mono.deferContextual(ctx -> {
+                assertEquals(validTraceId, ex.getAttribute(GatewayConstants.ATTR_TRACE_ID));
+                assertEquals(List.of(validTraceId), ex.getRequest().getHeaders().get(GatewayConstants.X_TRACE_ID));
+                ctxAttr.set(ctx.get(GatewayConstants.ATTR_TRACE_ID));
+                ctxHeader.set(ctx.get(GatewayConstants.X_TRACE_ID));
+                return Mono.empty();
+            })).block();
+            exchange.getResponse().setComplete().block();
+
+            assertEquals(validTraceId, ctxAttr.get());
+            assertEquals(validTraceId, ctxHeader.get());
+            assertSingleResponseTraceId(exchange, validTraceId);
+        }
+    }
+
+    @Test
+    @DisplayName("入站 X-Trace-Id 超长（>64）或含空白/换行/非法字符时强制丢弃并重生成 32 位合法 UUID")
+    void testRejectInvalidAndOverlongInboundTraceIdAndRegenerateUuid() {
+        List<String> invalidTraceIds = List.of(
+                "a".repeat(65),
+                "   ",
+                " trace-1 ",
+                "trace 1",
+                "trace\t1",
+                "trace-1\r\nX-Evil: 1",
+                "trace-1\n",
+                "trace/1;drop",
+                "trace<script>",
+                "链路-中文"
+        );
+
+        for (String invalidTraceId : invalidTraceIds) {
+            MockServerWebExchange exchange = MockServerWebExchange.from(
+                    MockServerHttpRequest.get("/api/test")
+                            .header(GatewayConstants.X_TRACE_ID, invalidTraceId)
+                            .build());
+
+            AtomicReference<String> downstreamTraceId = new AtomicReference<>();
+            AtomicReference<String> ctxAttr = new AtomicReference<>();
+            AtomicReference<String> ctxHeader = new AtomicReference<>();
+            traceFilter.filter(exchange, ex -> Mono.deferContextual(ctx -> {
+                String attr = ex.getAttribute(GatewayConstants.ATTR_TRACE_ID);
+                downstreamTraceId.set(attr);
+                assertEquals(List.of(attr), ex.getRequest().getHeaders().get(GatewayConstants.X_TRACE_ID));
+                ctxAttr.set(ctx.get(GatewayConstants.ATTR_TRACE_ID));
+                ctxHeader.set(ctx.get(GatewayConstants.X_TRACE_ID));
+                return Mono.empty();
+            })).block();
+            exchange.getResponse().setComplete().block();
+
+            String regenerated = downstreamTraceId.get();
+            assertNotNull(regenerated);
+            assertNotEquals(invalidTraceId, regenerated);
+            assertEquals(32, regenerated.length());
+            assertTrue(regenerated.matches("^[0-9a-f]{32}$"));
+            assertTrue(GatewayTraceFilter.isValidTraceId(regenerated));
+            assertEquals(regenerated, ctxAttr.get());
+            assertEquals(regenerated, ctxHeader.get());
+            assertSingleResponseTraceId(exchange, regenerated);
+        }
+    }
+
+    @Test
+    @DisplayName("入站 W3C traceparent 含超长/非法字符或换行时丢弃并重生成 32 位合法 UUID")
+    void testRejectInvalidW3cTraceparentAndRegenerateUuid() {
+        List<String> invalidTraceparents = List.of(
+                "00-" + "a".repeat(65) + "-00f067aa0ba902b7-01",
+                "00-invalid trace id-00f067aa0ba902b7-01",
+                "00-trace<bad>-00f067aa0ba902b7-01",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nX-Inject: 1"
+        );
+
+        for (String invalidTraceparent : invalidTraceparents) {
+            MockServerWebExchange exchange = MockServerWebExchange.from(
+                    MockServerHttpRequest.get("/api/test")
+                            .header("traceparent", invalidTraceparent)
+                            .build());
+
+            AtomicReference<String> generatedHolder = new AtomicReference<>();
+            traceFilter.filter(exchange, ex -> {
+                String attr = ex.getAttribute(GatewayConstants.ATTR_TRACE_ID);
+                generatedHolder.set(attr);
+                assertEquals(List.of(attr), ex.getRequest().getHeaders().get(GatewayConstants.X_TRACE_ID));
+                return Mono.empty();
+            }).block();
+            exchange.getResponse().setComplete().block();
+
+            String regenerated = generatedHolder.get();
+            assertNotNull(regenerated);
+            assertEquals(32, regenerated.length());
+            assertTrue(regenerated.matches("^[0-9a-f]{32}$"));
+            assertTrue(GatewayTraceFilter.isValidTraceId(regenerated));
+            assertSingleResponseTraceId(exchange, regenerated);
+        }
+    }
+
+    @Test
+    @DisplayName("isValidTraceId 静态方法精确覆盖空值、64/65 长度边界与字符集校验")
+    void testIsValidTraceIdBoundary() {
+        assertFalse(GatewayTraceFilter.isValidTraceId(null));
+        assertFalse(GatewayTraceFilter.isValidTraceId(""));
+        assertFalse(GatewayTraceFilter.isValidTraceId(" "));
+        assertTrue(GatewayTraceFilter.isValidTraceId("a".repeat(64)));
+        assertFalse(GatewayTraceFilter.isValidTraceId("a".repeat(65)));
+        assertTrue(GatewayTraceFilter.isValidTraceId("trace_01-AZ.9:host"));
+        assertFalse(GatewayTraceFilter.isValidTraceId("trace_01 "));
+        assertFalse(GatewayTraceFilter.isValidTraceId("trace\n01"));
+        assertFalse(GatewayTraceFilter.isValidTraceId("trace/01"));
     }
 }
