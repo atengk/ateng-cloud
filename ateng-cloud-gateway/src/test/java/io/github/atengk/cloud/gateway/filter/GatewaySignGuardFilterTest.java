@@ -18,10 +18,15 @@ import io.github.atengk.cloud.gateway.spi.GatewaySignKeyProvider;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
+import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.core.io.buffer.DefaultDataBufferFactory;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
+import org.springframework.util.unit.DataSize;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import javax.crypto.Mac;
@@ -35,6 +40,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -889,5 +895,90 @@ public class GatewaySignGuardFilterTest {
         assertEquals(body, downstreamBody.get());
         assertEquals("dyn-app-01", okEx.getAttribute(GatewayConstants.ATTR_SIGN_APP_ID));
         assertEquals("tenant-dyn-88", okEx.getAttribute(GatewayConstants.ATTR_TENANT_ID));
+    }
+
+    @Test
+    @DisplayName("LEGACY 开启 bodyEnabled 时二进制/归档/PDF 请求体跳过 413 截断与缓存直通下游，常规超限 JSON 仍返 413")
+    void testLegacyBodyEnabledBypassesBinaryAndArchiveUploadWhileBlockingOversizeJson() throws Exception {
+        AtengGatewaySignProperties props = new AtengGatewaySignProperties();
+        props.setEnabled(true);
+        props.setBodyEnabled(true);
+        props.setMaxBodySize(DataSize.ofBytes(64));
+
+        InMemorySignSecretProvider provider = new InMemorySignSecretProvider();
+        provider.registerSecret("app-test-01", "my-secret-key-12345");
+        GatewaySignGuardFilter filter = new GatewaySignGuardFilter(props, provider, objectMapper);
+
+        byte[] binaryPayload = new byte[160];
+        for (int i = 0; i < binaryPayload.length; i++) {
+            binaryPayload[i] = (byte) ((i * 17 + 0x80) & 0xFF);
+        }
+
+        List<MediaType> binaryUploadTypes = List.of(
+                MediaType.APPLICATION_OCTET_STREAM,
+                MediaType.parseMediaType("application/zip"),
+                MediaType.APPLICATION_PDF
+        );
+
+        long now = System.currentTimeMillis();
+        int idx = 0;
+        for (MediaType mediaType : binaryUploadTypes) {
+            idx++;
+            String nonce = "legacy-bin-" + idx;
+            String canonical = "appId=app-test-01&nonce=" + nonce + "&timestamp=" + now;
+            String signature = calculateHmac(canonical, "my-secret-key-12345");
+
+            MockServerWebExchange binEx = MockServerWebExchange.from(
+                    MockServerHttpRequest.post("/api/open/upload")
+                            .contentType(mediaType)
+                            .header(HttpHeaders.CONTENT_LENGTH, String.valueOf(binaryPayload.length))
+                            .header(GatewayConstants.X_APP_ID, "app-test-01")
+                            .header(GatewayConstants.X_TIMESTAMP, String.valueOf(now))
+                            .header(GatewayConstants.X_NONCE, nonce)
+                            .header(GatewayConstants.X_SIGNATURE, signature)
+                            .body(Flux.just(DefaultDataBufferFactory.sharedInstance.wrap(binaryPayload)))
+            );
+
+            AtomicReference<byte[]> received = new AtomicReference<>();
+            filter.filter(binEx, ex -> DataBufferUtils.join(ex.getRequest().getBody())
+                    .map(buf -> {
+                        try {
+                            byte[] bytes = new byte[buf.readableByteCount()];
+                            buf.read(bytes);
+                            return bytes;
+                        } finally {
+                            DataBufferUtils.release(buf);
+                        }
+                    })
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(bytes -> {
+                        received.set(bytes);
+                        return Mono.empty();
+                    })).block();
+
+            assertNull(binEx.getAttribute(ServerWebExchangeUtils.CACHED_REQUEST_BODY_ATTR));
+            assertArrayEquals(binaryPayload, received.get());
+        }
+
+        // 常规 application/json 超过 maxBodySize (64B) 仍应拦截并返回 413 Payload Too Large
+        String largeJson = "{\"payload\":\"" + "x".repeat(80) + "\"}";
+        MockServerWebExchange jsonOversizeEx = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/open/data")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .header(HttpHeaders.CONTENT_LENGTH, String.valueOf(largeJson.length()))
+                        .header(GatewayConstants.X_APP_ID, "app-test-01")
+                        .header(GatewayConstants.X_TIMESTAMP, String.valueOf(now))
+                        .header(GatewayConstants.X_NONCE, "legacy-json-over")
+                        .header(GatewayConstants.X_SIGNATURE, "unused")
+                        .body(largeJson)
+        );
+        AtomicBoolean jsonExecuted = new AtomicBoolean(false);
+        filter.filter(jsonOversizeEx, ex -> {
+            jsonExecuted.set(true);
+            return Mono.empty();
+        }).block();
+
+        assertFalse(jsonExecuted.get());
+        assertEquals(HttpStatus.PAYLOAD_TOO_LARGE, jsonOversizeEx.getResponse().getStatusCode());
     }
 }

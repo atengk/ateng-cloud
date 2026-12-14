@@ -15,6 +15,7 @@ import io.github.atengk.cloud.gateway.properties.AtengGatewayCryptoProperties;
 import io.github.atengk.cloud.gateway.spi.GatewayApiCipher;
 import io.github.atengk.cloud.gateway.spi.GatewayCryptoKeyProvider;
 import io.github.atengk.cloud.gateway.support.GatewayWsTicketSupport;
+import io.github.atengk.cloud.gateway.util.GatewayMediaTypeUtils;
 import io.github.atengk.cloud.gateway.util.GatewayResponseUtils;
 import org.reactivestreams.Publisher;
 import org.slf4j.Logger;
@@ -137,7 +138,7 @@ public class GatewayCryptoFilter implements GlobalFilter, Ordered {
         }
 
         HttpHeaders reqHeaders = exchange.getRequest().getHeaders();
-        if (needDecrypt && isBinaryOrStreamingContentType(reqHeaders.getContentType())) {
+        if (needDecrypt && GatewayMediaTypeUtils.isBinaryOrStreamingContentType(reqHeaders.getContentType())) {
             needDecrypt = false;
         }
         if (!needDecrypt && !needEncrypt) {
@@ -588,12 +589,10 @@ public class GatewayCryptoFilter implements GlobalFilter, Ordered {
         if (headers == null) {
             return false;
         }
-        if (isBinaryOrStreamingContentType(headers.getContentType())) {
+        if (GatewayMediaTypeUtils.isBinaryOrStreamingContentType(headers.getContentType())) {
             return true;
         }
-        String disposition = headers.getFirst(HttpHeaders.CONTENT_DISPOSITION);
-        return StringUtils.hasText(disposition)
-                && disposition.toLowerCase(Locale.ROOT).contains("attachment");
+        return GatewayMediaTypeUtils.isAttachmentDisposition(headers);
     }
 
     private static boolean isExplicitStreamingAccept(HttpHeaders headers) {
@@ -678,22 +677,6 @@ public class GatewayCryptoFilter implements GlobalFilter, Ordered {
             return false;
         }
         return true;
-    }
-
-    private static boolean isBinaryOrStreamingContentType(MediaType contentType) {
-        if (contentType == null) {
-            return false;
-        }
-        if (MediaType.MULTIPART_FORM_DATA.isCompatibleWith(contentType)
-                || MediaType.APPLICATION_OCTET_STREAM.isCompatibleWith(contentType)
-                || MediaType.TEXT_EVENT_STREAM.isCompatibleWith(contentType)) {
-            return true;
-        }
-        String type = contentType.getType().toLowerCase(Locale.ROOT);
-        String subtype = contentType.getSubtype().toLowerCase(Locale.ROOT);
-        return "multipart".equals(type)
-                || subtype.contains("octet-stream")
-                || subtype.contains("event-stream");
     }
 
     private long resolveMaxBodySize() {

@@ -21,6 +21,9 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.PooledByteBufAllocator;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
+import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.core.io.buffer.DefaultDataBufferFactory;
 import org.springframework.core.io.buffer.NettyDataBuffer;
 import org.springframework.core.io.buffer.NettyDataBufferFactory;
 import org.springframework.http.HttpHeaders;
@@ -33,9 +36,12 @@ import reactor.core.publisher.Mono;
 
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -426,6 +432,161 @@ class GatewaySignStandardAndMultiAlgTest {
         assertNull(provider.getVerifyKey(" ", GatewaySignAlgorithm.RSA).block());
         assertNull(provider.getSignKey(null, GatewaySignAlgorithm.SM2).block());
         assertEquals("top-level-secret", provider.getSecretKey("valid-app").block());
+    }
+
+    @Test
+    @DisplayName("STANDARD 模式下无 Content-Disposition 办公文档/归档/PDF 响应零缓冲透传，二进制入站免体缓冲且 JSON 正常验签回签")
+    void shouldBypassOfficeArchivePdfInStandardSignModeAndPreserveJsonBodySign() throws Exception {
+        AtengGatewaySignProperties props = new AtengGatewaySignProperties();
+        props.setEnabled(true);
+        props.setCanonicalMode(GatewaySignCanonicalMode.STANDARD);
+        props.setAlgorithm(GatewaySignAlgorithm.HMAC_SHA256);
+        props.setSignResponse(true);
+        props.setMaxBodySize(org.springframework.util.unit.DataSize.ofBytes(64));
+        props.setSecretKey("office-stream-secret");
+
+        GatewaySignGuardFilter filter = createFilter(props);
+
+        byte[] binaryPayload = new byte[160];
+        binaryPayload[0] = 0x25; // %
+        binaryPayload[1] = 0x50; // P
+        binaryPayload[2] = 0x44; // D
+        binaryPayload[3] = 0x46; // F
+        for (int i = 4; i < binaryPayload.length; i++) {
+            binaryPayload[i] = (byte) ((i + 0x90) & 0xFF);
+        }
+        byte[] chunk1 = Arrays.copyOfRange(binaryPayload, 0, 80);
+        byte[] chunk2 = Arrays.copyOfRange(binaryPayload, 80, binaryPayload.length);
+
+        List<MediaType> exportTypes = List.of(
+                MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+                MediaType.parseMediaType("application/vnd.ms-excel"),
+                MediaType.parseMediaType("application/zip"),
+                MediaType.parseMediaType("application/x-zip-compressed"),
+                MediaType.APPLICATION_PDF,
+                MediaType.parseMediaType("APPLICATION/PDF")
+        );
+
+        int seq = 0;
+        for (MediaType exportType : exportTypes) {
+            seq++;
+            String ts = String.valueOf(System.currentTimeMillis());
+            MockServerWebExchange exportEx = createSignedGetExchange(
+                    "/api/open/export", "app-export", ts, "exp-nonce-" + seq, "office-stream-secret");
+            filter.filter(exportEx, ex -> {
+                ex.getResponse().setStatusCode(HttpStatus.OK);
+                ex.getResponse().getHeaders().setContentType(exportType);
+                // 不设置 Content-Disposition，验证仅靠 MIME 识别即零缓冲放行超过 maxBodySize (64B) 的流
+                return ex.getResponse().writeWith(Flux.just(
+                        ex.getResponse().bufferFactory().wrap(chunk1),
+                        ex.getResponse().bufferFactory().wrap(chunk2)
+                ));
+            }).block();
+
+            assertEquals(HttpStatus.OK, exportEx.getResponse().getStatusCode());
+            assertNull(exportEx.getResponse().getHeaders().getFirst(GatewayConstants.X_SIGNATURE));
+            assertNull(exportEx.getResponse().getHeaders().getFirst(GatewayConstants.X_TIMESTAMP));
+            assertNull(exportEx.getResponse().getHeaders().getFirst(GatewayConstants.X_NONCE));
+            assertArrayEquals(binaryPayload, readAllResponseBytes(exportEx));
+        }
+
+        // 入站 POST 上传超过 64B 的二进制/办公/归档请求体：使用空体摘要签名放行且不写入 CACHED_REQUEST_BODY_ATTR
+        List<MediaType> uploadTypes = List.of(
+                MediaType.APPLICATION_OCTET_STREAM,
+                MediaType.parseMediaType("application/zip"),
+                MediaType.APPLICATION_PDF,
+                MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        );
+        for (MediaType uploadType : uploadTypes) {
+            seq++;
+            String ts = String.valueOf(System.currentTimeMillis());
+            String nonce = "up-nonce-" + seq;
+            String canonical = GatewaySignCanonicalUtil.buildStandardRequestCanonicalString(
+                    "POST", "/api/open/upload", ts, nonce, null, null);
+            String sig = hmacBase64(canonical, "office-stream-secret");
+
+            MockServerWebExchange uploadEx = MockServerWebExchange.from(
+                    MockServerHttpRequest.post("/api/open/upload")
+                            .contentType(uploadType)
+                            .header(HttpHeaders.CONTENT_LENGTH, String.valueOf(binaryPayload.length))
+                            .header(GatewayConstants.X_APP_ID, "app-export")
+                            .header(GatewayConstants.X_TIMESTAMP, ts)
+                            .header(GatewayConstants.X_NONCE, nonce)
+                            .header(GatewayConstants.X_SIGNATURE, sig)
+                            .body(Flux.just(
+                                    DefaultDataBufferFactory.sharedInstance.wrap(chunk1),
+                                    DefaultDataBufferFactory.sharedInstance.wrap(chunk2)
+                            )));
+            AtomicReference<byte[]> receivedUpload = new AtomicReference<>();
+            filter.filter(uploadEx, ex -> DataBufferUtils.join(ex.getRequest().getBody())
+                    .map(buf -> {
+                        try {
+                            byte[] bytes = new byte[buf.readableByteCount()];
+                            buf.read(bytes);
+                            return bytes;
+                        } finally {
+                            DataBufferUtils.release(buf);
+                        }
+                    })
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(bytes -> {
+                        receivedUpload.set(bytes);
+                        ex.getResponse().setStatusCode(HttpStatus.OK);
+                        ex.getResponse().getHeaders().setContentType(MediaType.APPLICATION_OCTET_STREAM);
+                        return ex.getResponse().writeWith(Mono.just(
+                                ex.getResponse().bufferFactory().wrap(new byte[]{0x7F, 0x00})));
+                    })).block();
+
+            assertEquals(HttpStatus.OK, uploadEx.getResponse().getStatusCode());
+            assertNull(uploadEx.getAttribute(ServerWebExchangeUtils.CACHED_REQUEST_BODY_ATTR));
+            assertArrayEquals(binaryPayload, receivedUpload.get());
+        }
+
+        // 常规 application/json 请求与响应继续严格执行请求体摘要验签与出站响应回签
+        String jsonTs = String.valueOf(System.currentTimeMillis());
+        String jsonNonce = "json-std-ok";
+        String jsonReqBody = "{\"id\":9}";
+        String jsonCanonical = GatewaySignCanonicalUtil.buildStandardRequestCanonicalString(
+                "POST", "/api/open/json", jsonTs, jsonNonce, null, DigestUtil.sha256Hex(jsonReqBody));
+        String jsonSig = hmacBase64(jsonCanonical, "office-stream-secret");
+
+        MockServerWebExchange jsonEx = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/open/json")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .header(GatewayConstants.X_APP_ID, "app-export")
+                        .header(GatewayConstants.X_TIMESTAMP, jsonTs)
+                        .header(GatewayConstants.X_NONCE, jsonNonce)
+                        .header(GatewayConstants.X_SIGNATURE, jsonSig)
+                        .body(jsonReqBody));
+        String jsonResp = "{\"ok\":true}";
+        filter.filter(jsonEx, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.OK);
+            ex.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
+            return ex.getResponse().writeWith(Mono.just(
+                    ex.getResponse().bufferFactory().wrap(jsonResp.getBytes(StandardCharsets.UTF_8))));
+        }).block();
+
+        assertEquals(HttpStatus.OK, jsonEx.getResponse().getStatusCode());
+        String respSig = jsonEx.getResponse().getHeaders().getFirst(GatewayConstants.X_SIGNATURE);
+        assertNotNull(respSig);
+        String outCanonical = GatewaySignCanonicalUtil.buildResponseCanonicalString(
+                jsonTs, jsonNonce, DigestUtil.sha256Hex(jsonResp));
+        assertTrue(HmacUtil.verifyBase64(hmacBase64(outCanonical, "office-stream-secret"), respSig));
+    }
+
+    private static byte[] readAllResponseBytes(MockServerWebExchange exchange) {
+        return DataBufferUtils.join(exchange.getResponse().getBody())
+                .map(buf -> {
+                    try {
+                        byte[] bytes = new byte[buf.readableByteCount()];
+                        buf.read(bytes);
+                        return bytes;
+                    } finally {
+                        DataBufferUtils.release(buf);
+                    }
+                })
+                .defaultIfEmpty(new byte[0])
+                .block();
     }
 
     private MockServerWebExchange createSignedGetExchange(String uri,

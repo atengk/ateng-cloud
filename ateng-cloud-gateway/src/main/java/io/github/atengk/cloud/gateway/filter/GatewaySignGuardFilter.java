@@ -24,6 +24,7 @@ import io.github.atengk.cloud.gateway.spi.GatewaySignContextPropagator;
 import io.github.atengk.cloud.gateway.spi.GatewaySignKeyProvider;
 import io.github.atengk.cloud.gateway.spi.ReactiveGatewayNonceValidator;
 import io.github.atengk.cloud.gateway.spi.SignSecretProvider;
+import io.github.atengk.cloud.gateway.util.GatewayMediaTypeUtils;
 import io.github.atengk.cloud.gateway.util.GatewayResponseUtils;
 import io.github.atengk.cloud.gateway.util.IpMatcher;
 import org.reactivestreams.Publisher;
@@ -40,7 +41,6 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
-import org.springframework.http.MediaType;
 import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.http.server.reactive.ServerHttpResponseDecorator;
@@ -59,7 +59,6 @@ import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -618,12 +617,10 @@ public class GatewaySignGuardFilter implements GlobalFilter, Ordered {
         if (headers == null) {
             return false;
         }
-        if (isBinaryOrStreamingContentType(headers.getContentType())) {
+        if (GatewayMediaTypeUtils.isBinaryOrStreamingContentType(headers.getContentType())) {
             return true;
         }
-        String disposition = headers.getFirst(HttpHeaders.CONTENT_DISPOSITION);
-        return StringUtils.hasText(disposition)
-                && disposition.toLowerCase(Locale.ROOT).contains("attachment");
+        return GatewayMediaTypeUtils.isAttachmentDisposition(headers);
     }
 
     private static void clearSignHeaders(HttpHeaders headers, SignRequestContext ctx) {
@@ -673,26 +670,13 @@ public class GatewaySignGuardFilter implements GlobalFilter, Ordered {
         if (!isBodyMethod) {
             return false;
         }
-        if (canonicalMode == GatewaySignCanonicalMode.STANDARD) {
-            return !isBinaryOrStreamingContentType(exchange.getRequest().getHeaders().getContentType());
-        }
-        return properties.isBodyEnabled();
-    }
-
-    private static boolean isBinaryOrStreamingContentType(MediaType contentType) {
-        if (contentType == null) {
+        if (GatewayMediaTypeUtils.isBinaryOrStreamingContentType(exchange.getRequest().getHeaders().getContentType())) {
             return false;
         }
-        if (MediaType.MULTIPART_FORM_DATA.isCompatibleWith(contentType)
-                || MediaType.APPLICATION_OCTET_STREAM.isCompatibleWith(contentType)
-                || MediaType.TEXT_EVENT_STREAM.isCompatibleWith(contentType)) {
+        if (canonicalMode == GatewaySignCanonicalMode.STANDARD) {
             return true;
         }
-        String type = contentType.getType().toLowerCase(Locale.ROOT);
-        String subtype = contentType.getSubtype().toLowerCase(Locale.ROOT);
-        return "multipart".equals(type)
-                || subtype.contains("octet-stream")
-                || subtype.contains("event-stream");
+        return properties.isBodyEnabled();
     }
 
     /**

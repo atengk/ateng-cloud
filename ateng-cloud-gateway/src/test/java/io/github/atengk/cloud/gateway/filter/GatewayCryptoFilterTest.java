@@ -19,6 +19,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.core.io.buffer.DefaultDataBufferFactory;
 import org.springframework.core.io.buffer.NettyDataBuffer;
 import org.springframework.core.io.buffer.NettyDataBufferFactory;
 import org.springframework.http.HttpHeaders;
@@ -38,6 +39,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -614,5 +616,173 @@ class GatewayCryptoFilterTest {
 
         assertFalse(forgedEmptyDownstreamCalled.get());
         assertEquals(HttpStatus.BAD_REQUEST, forgedEmptyPostExchange.getResponse().getStatusCode());
+    }
+
+    @Test
+    @DisplayName("办公文档、归档与 PDF 在无 Content-Disposition 响应头时零缓冲透传，且二进制入站跳过解密、常规 JSON 仍正常加解密")
+    void shouldBypassOfficeDocumentArchivePdfWithoutContentDispositionAndPreserveJsonCrypto() throws Exception {
+        KeyPair serverKp = RsaUtil.generateKeyPair();
+        KeyPair clientKp = RsaUtil.generateKeyPair();
+        AtengGatewayCryptoProperties props = baseProperties(serverKp, clientKp);
+        props.setRequired(true);
+        props.setMaxBodySize(DataSize.ofBytes(128));
+        GatewayCryptoFilter filter = createFilter(props);
+
+        List<MediaType> streamingOfficeAndArchiveTypes = List.of(
+                MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+                MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+                MediaType.parseMediaType("application/vnd.ms-excel"),
+                MediaType.parseMediaType("application/zip"),
+                MediaType.parseMediaType("application/x-zip-compressed"),
+                MediaType.APPLICATION_PDF,
+                MediaType.parseMediaType("APPLICATION/PDF"),
+                MediaType.parseMediaType("APPLICATION/VND.OPENXMLFORMATS-OFFICEDOCUMENT.SPREADSHEETML.SHEET; charset=UTF-8")
+        );
+
+        byte[] binaryPayload = createBinaryPayload(new byte[]{0x50, 0x4B, 0x03, 0x04, (byte) 0xD0, (byte) 0xCF}, 256);
+        byte[] firstChunk = java.util.Arrays.copyOfRange(binaryPayload, 0, 128);
+        byte[] secondChunk = java.util.Arrays.copyOfRange(binaryPayload, 128, binaryPayload.length);
+
+        for (MediaType mediaType : streamingOfficeAndArchiveTypes) {
+            MockServerWebExchange exportEx = MockServerWebExchange.from(
+                    MockServerHttpRequest.get("/api/crypto/report/export").build());
+            filter.filter(exportEx, ex -> {
+                ex.getResponse().setStatusCode(HttpStatus.OK);
+                ex.getResponse().getHeaders().setContentType(mediaType);
+                // 刻意不设置 Content-Disposition 响应头，验证仅凭 MIME 类型即跳过缓冲与加密
+                return ex.getResponse().writeWith(Flux.just(
+                        ex.getResponse().bufferFactory().wrap(firstChunk),
+                        ex.getResponse().bufferFactory().wrap(secondChunk)
+                ));
+            }).block();
+
+            assertEquals(HttpStatus.OK, exportEx.getResponse().getStatusCode());
+            assertEquals(mediaType, exportEx.getResponse().getHeaders().getContentType());
+            assertFalse(exportEx.getResponse().getHeaders().containsKey(GatewayConstants.X_ENCRYPT_KEY));
+            assertFalse(exportEx.getResponse().getHeaders().containsKey(GatewayConstants.X_ENCRYPT_IV));
+            assertFalse(exportEx.getResponse().getHeaders().containsKey(GatewayConstants.X_KEY_ID));
+            assertFalse(exportEx.getResponse().getHeaders().containsKey(GatewayConstants.X_ENCRYPT_ALG));
+            assertArrayEquals(binaryPayload, readAllResponseBytes(exportEx));
+        }
+
+        // writeAndFlushWith 分片流式写出场景同样零缓冲无损透传
+        MockServerWebExchange flushEx = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/crypto/report/export-stream").build());
+        MediaType xlsxType = MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        filter.filter(flushEx, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.OK);
+            ex.getResponse().getHeaders().setContentType(xlsxType);
+            return ex.getResponse().writeAndFlushWith(Flux.just(
+                    Flux.just(ex.getResponse().bufferFactory().wrap(firstChunk)),
+                    Flux.just(ex.getResponse().bufferFactory().wrap(secondChunk))
+            ));
+        }).block();
+        assertEquals(HttpStatus.OK, flushEx.getResponse().getStatusCode());
+        assertFalse(flushEx.getResponse().getHeaders().containsKey(GatewayConstants.X_ENCRYPT_KEY));
+        assertArrayEquals(binaryPayload, readAllResponseBytes(flushEx));
+
+        // 入站 POST 上传二进制与办公/归档媒体类型（超 128B 且无加密信封头）跳过解密直通下游
+        List<MediaType> inboundUploadTypes = List.of(
+                MediaType.APPLICATION_OCTET_STREAM,
+                MediaType.parseMediaType("application/zip"),
+                MediaType.APPLICATION_PDF,
+                xlsxType
+        );
+        for (MediaType uploadType : inboundUploadTypes) {
+            MockServerWebExchange uploadEx = MockServerWebExchange.from(
+                    MockServerHttpRequest.post("/api/crypto/upload")
+                            .contentType(uploadType)
+                            .body(Flux.just(
+                                    DefaultDataBufferFactory.sharedInstance.wrap(firstChunk),
+                                    DefaultDataBufferFactory.sharedInstance.wrap(secondChunk)
+                            )));
+            AtomicReference<byte[]> downstreamReceived = new AtomicReference<>();
+            filter.filter(uploadEx, ex -> DataBufferUtils.join(ex.getRequest().getBody())
+                    .map(buf -> {
+                        try {
+                            byte[] bytes = new byte[buf.readableByteCount()];
+                            buf.read(bytes);
+                            return bytes;
+                        } finally {
+                            DataBufferUtils.release(buf);
+                        }
+                    })
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(bytes -> {
+                        downstreamReceived.set(bytes);
+                        ex.getResponse().setStatusCode(HttpStatus.OK);
+                        ex.getResponse().getHeaders().setContentType(MediaType.APPLICATION_OCTET_STREAM);
+                        return ex.getResponse().writeWith(Mono.just(
+                                ex.getResponse().bufferFactory().wrap(new byte[]{0x01, 0x02})));
+                    })).block();
+
+            assertEquals(HttpStatus.OK, uploadEx.getResponse().getStatusCode());
+            assertArrayEquals(binaryPayload, downstreamReceived.get());
+        }
+
+        // 同一过滤器配置下常规 application/json 请求与响应仍正常加解密
+        String plainReq = "{\"report\":\"daily\"}";
+        GatewayCipherResult reqEnc = rsaCipher.encrypt(
+                plainReq.getBytes(StandardCharsets.UTF_8),
+                RsaUtil.encodePublicKeyBase64(serverKp.getPublic()),
+                null);
+        String envelopeReq = objectMapper.writeValueAsString(
+                new GatewayEncryptedPayload(Base64.getEncoder().encodeToString(reqEnc.cipherBytes())));
+
+        MockServerWebExchange jsonEx = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/crypto/report/query")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .header(GatewayConstants.X_ENCRYPT_KEY, reqEnc.encryptedKey())
+                        .header(GatewayConstants.X_ENCRYPT_IV, reqEnc.iv())
+                        .body(envelopeReq));
+        AtomicReference<String> jsonDownstream = new AtomicReference<>();
+        filter.filter(jsonEx, ex -> DataBufferUtils.join(ex.getRequest().getBody())
+                .flatMap(buf -> {
+                    byte[] b = new byte[buf.readableByteCount()];
+                    buf.read(b);
+                    DataBufferUtils.release(buf);
+                    jsonDownstream.set(new String(b, StandardCharsets.UTF_8));
+                    ex.getResponse().setStatusCode(HttpStatus.OK);
+                    ex.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                    return ex.getResponse().writeWith(Mono.just(
+                            ex.getResponse().bufferFactory().wrap("{\"ok\":true}".getBytes(StandardCharsets.UTF_8))));
+                })).block();
+
+        assertEquals(plainReq, jsonDownstream.get());
+        assertTrue(jsonEx.getResponse().getHeaders().containsKey(GatewayConstants.X_ENCRYPT_KEY));
+        GatewayEncryptedPayload outPayload = objectMapper.readValue(
+                jsonEx.getResponse().getBodyAsString().block(), GatewayEncryptedPayload.class);
+        byte[] decryptedResp = rsaCipher.decrypt(
+                new GatewayCipherInput(
+                        Base64.getDecoder().decode(outPayload.getCipherText()),
+                        jsonEx.getResponse().getHeaders().getFirst(GatewayConstants.X_ENCRYPT_KEY),
+                        jsonEx.getResponse().getHeaders().getFirst(GatewayConstants.X_ENCRYPT_IV),
+                        null),
+                RsaUtil.encodePrivateKeyBase64(clientKp.getPrivate()));
+        assertEquals("{\"ok\":true}", new String(decryptedResp, StandardCharsets.UTF_8));
+    }
+
+    private static byte[] createBinaryPayload(byte[] magicHeader, int totalLength) {
+        byte[] payload = new byte[totalLength];
+        System.arraycopy(magicHeader, 0, payload, 0, Math.min(magicHeader.length, totalLength));
+        for (int i = magicHeader.length; i < totalLength; i++) {
+            payload[i] = (byte) ((i * 31 + 0x80) & 0xFF);
+        }
+        return payload;
+    }
+
+    private static byte[] readAllResponseBytes(MockServerWebExchange exchange) {
+        return DataBufferUtils.join(exchange.getResponse().getBody())
+                .map(buf -> {
+                    try {
+                        byte[] bytes = new byte[buf.readableByteCount()];
+                        buf.read(bytes);
+                        return bytes;
+                    } finally {
+                        DataBufferUtils.release(buf);
+                    }
+                })
+                .defaultIfEmpty(new byte[0])
+                .block();
     }
 }
