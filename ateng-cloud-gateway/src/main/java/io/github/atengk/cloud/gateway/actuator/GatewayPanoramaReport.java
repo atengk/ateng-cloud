@@ -1,6 +1,7 @@
 package io.github.atengk.cloud.gateway.actuator;
 
 import java.io.Serializable;
+import java.util.List;
 
 /**
  * 响应式 API 网关全景健康与运维诊断结构化报告对象
@@ -104,8 +105,20 @@ public record GatewayPanoramaReport(
             int loginTypeMappingCount,
             boolean wsTicketEnabled,
             boolean stripSubprotocolBearer,
-            long wsMaxFramePayloadBytes
+            long wsMaxFramePayloadBytes,
+            int excludePathsCount,
+            int anonymousOnlyPathsCount,
+            int overlappingExcludeAndAnonymousCount,
+            boolean dynamicCorsEnabled,
+            int dynamicCorsProviderCount,
+            List<String> protocolBoundaryWarnings
     ) implements Serializable {
+
+        public EdgeSecurityReport {
+            protocolBoundaryWarnings = (protocolBoundaryWarnings == null || protocolBoundaryWarnings.isEmpty())
+                    ? List.of()
+                    : List.copyOf(protocolBoundaryWarnings);
+        }
 
         public EdgeSecurityReport(
                 boolean enabled,
@@ -120,7 +133,8 @@ public record GatewayPanoramaReport(
         ) {
             this(enabled, saTokenEnabled, pathValidationEnabled, headerSanitizeEnabled,
                     clientIpEnabled, ipFilterEnabled, ipBlacklistCount, ipWhitelistCount,
-                    sanitizeHeadersCount, "login", 0, false, false, 512L * 1024L);
+                    sanitizeHeadersCount, "login", 0, false, false, 512L * 1024L,
+                    0, 0, 0, false, 0, List.of());
         }
 
         public EdgeSecurityReport(
@@ -138,7 +152,31 @@ public record GatewayPanoramaReport(
         ) {
             this(enabled, saTokenEnabled, pathValidationEnabled, headerSanitizeEnabled,
                     clientIpEnabled, ipFilterEnabled, ipBlacklistCount, ipWhitelistCount,
-                    sanitizeHeadersCount, defaultLoginType, loginTypeMappingCount, false, false, 512L * 1024L);
+                    sanitizeHeadersCount, defaultLoginType, loginTypeMappingCount, false, false, 512L * 1024L,
+                    0, 0, 0, false, 0, List.of());
+        }
+
+        public EdgeSecurityReport(
+                boolean enabled,
+                boolean saTokenEnabled,
+                boolean pathValidationEnabled,
+                boolean headerSanitizeEnabled,
+                boolean clientIpEnabled,
+                boolean ipFilterEnabled,
+                int ipBlacklistCount,
+                int ipWhitelistCount,
+                int sanitizeHeadersCount,
+                String defaultLoginType,
+                int loginTypeMappingCount,
+                boolean wsTicketEnabled,
+                boolean stripSubprotocolBearer,
+                long wsMaxFramePayloadBytes
+        ) {
+            this(enabled, saTokenEnabled, pathValidationEnabled, headerSanitizeEnabled,
+                    clientIpEnabled, ipFilterEnabled, ipBlacklistCount, ipWhitelistCount,
+                    sanitizeHeadersCount, defaultLoginType, loginTypeMappingCount,
+                    wsTicketEnabled, stripSubprotocolBearer, wsMaxFramePayloadBytes,
+                    0, 0, 0, false, 0, List.of());
         }
     }
 

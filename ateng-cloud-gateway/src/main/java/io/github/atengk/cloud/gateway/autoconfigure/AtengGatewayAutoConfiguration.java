@@ -4,6 +4,7 @@ import com.alibaba.cloud.nacos.NacosConfigManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.cloud.gateway.filter.GatewayAccessLogFilter;
 import io.github.atengk.cloud.gateway.filter.GatewayClientIpFilter;
+import io.github.atengk.cloud.gateway.filter.GatewayDynamicCorsWebFilter;
 import io.github.atengk.cloud.gateway.filter.GatewayHeaderSanitizeFilter;
 import io.github.atengk.cloud.gateway.filter.GatewayIpFilter;
 import io.github.atengk.cloud.gateway.filter.GatewayPathValidationFilter;
@@ -42,6 +43,7 @@ import io.github.atengk.cloud.gateway.spi.GatewaySignContextPropagator;
 import io.github.atengk.cloud.gateway.spi.GatewaySignKeyProvider;
 import io.github.atengk.cloud.gateway.spi.GatewayTenantSwitchValidator;
 import io.github.atengk.cloud.gateway.spi.IpFilterProvider;
+import io.github.atengk.cloud.gateway.spi.ReactiveCorsOriginProvider;
 import io.github.atengk.cloud.gateway.spi.ReactiveGatewayNonceValidator;
 import io.github.atengk.cloud.gateway.spi.ReactiveGatewayWsTicketResolver;
 import io.github.atengk.cloud.gateway.spi.SignSecretProvider;
@@ -205,6 +207,28 @@ public class AtengGatewayAutoConfiguration {
                 properties.getSecurityHeaders(),
                 properties.getSign(),
                 properties.getCrypto()
+        );
+    }
+
+    /**
+     * 注册响应式动态路径级 CORS 来源校验全局 Web 过滤器
+     *
+     * @param properties              网关配置属性
+     * @param corsProvidersProvider   自定义响应式 CORS 来源解析器列表提供者
+     * @param objectMapper            Jackson 对象映射器
+     * @return GatewayDynamicCorsWebFilter
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    @ConditionalOnProperty(prefix = "ateng.cloud.gateway.cors", name = "enabled", havingValue = "true", matchIfMissing = true)
+    public GatewayDynamicCorsWebFilter gatewayDynamicCorsWebFilter(
+            AtengGatewayProperties properties,
+            ObjectProvider<ReactiveCorsOriginProvider> corsProvidersProvider,
+            ObjectMapper objectMapper) {
+        return new GatewayDynamicCorsWebFilter(
+                properties.getCors(),
+                corsProvidersProvider.orderedStream().toList(),
+                objectMapper
         );
     }
 

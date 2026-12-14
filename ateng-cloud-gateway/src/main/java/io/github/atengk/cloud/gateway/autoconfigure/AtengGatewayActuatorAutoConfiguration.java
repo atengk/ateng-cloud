@@ -4,6 +4,7 @@ import io.github.atengk.cloud.gateway.actuator.GatewayPanoramaEndpoint;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayProperties;
 import io.github.atengk.cloud.gateway.route.GatewayRouteRefreshListener;
 import io.github.atengk.cloud.gateway.route.NacosRouteDefinitionRepository;
+import io.github.atengk.cloud.gateway.spi.ReactiveCorsOriginProvider;
 import io.github.atengk.cloud.gateway.spi.ReactiveGatewayNonceValidator;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.actuate.endpoint.EndpointId;
@@ -54,6 +55,7 @@ public class AtengGatewayActuatorAutoConfiguration {
      * @param routeRefreshListenerProvider 主配置路由刷新监听器提供者
      * @param environment                  Spring 运行环境
      * @param nonceValidatorProvider       响应式 Nonce 防重放校验器提供者
+     * @param corsProvidersProvider        响应式动态 CORS 来源解析器提供者
      * @return GatewayPanoramaEndpoint 实例
      */
     @Bean
@@ -64,10 +66,11 @@ public class AtengGatewayActuatorAutoConfiguration {
             ObjectProvider<NacosRouteDefinitionRepository> nacosRepoProvider,
             ObjectProvider<GatewayRouteRefreshListener> routeRefreshListenerProvider,
             Environment environment,
-            ObjectProvider<ReactiveGatewayNonceValidator> nonceValidatorProvider) {
+            ObjectProvider<ReactiveGatewayNonceValidator> nonceValidatorProvider,
+            ObjectProvider<ReactiveCorsOriginProvider> corsProvidersProvider) {
         return new GatewayPanoramaEndpoint(
                 propertiesProvider, nacosRepoProvider, routeRefreshListenerProvider,
-                environment, nonceValidatorProvider);
+                environment, nonceValidatorProvider, corsProvidersProvider);
     }
 
     /**

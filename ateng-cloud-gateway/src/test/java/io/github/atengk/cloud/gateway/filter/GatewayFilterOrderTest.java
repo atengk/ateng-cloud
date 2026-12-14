@@ -3,6 +3,7 @@ package io.github.atengk.cloud.gateway.filter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayAccessLogProperties;
+import io.github.atengk.cloud.gateway.properties.AtengGatewayCorsProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayCryptoProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayOpenApiProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewaySecurityHeadersProperties;
@@ -26,7 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 网关内置 14 个全局过滤器与 WebFilter 执行顺序单调无碰撞校验单测
+ * 网关内置 15 个全局过滤器与 WebFilter 执行顺序单调无碰撞校验单测
  *
  * @author Ateng
  * @since 2026-11-12
@@ -35,7 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class GatewayFilterOrderTest {
 
     @Test
-    @DisplayName("14 个内置过滤器 Order 严格单调递增且零碰撞")
+    @DisplayName("15 个内置过滤器 Order 严格单调递增且零碰撞")
     void testAllBuiltInFilterOrdersStrictlyMonotonic() {
         ObjectMapper objectMapper = new ObjectMapper();
         AtengGatewaySecurityProperties securityProperties = new AtengGatewaySecurityProperties();
@@ -49,6 +50,7 @@ class GatewayFilterOrderTest {
                 new GatewayClientIpFilter(securityProperties),
                 new GatewayIpFilter(Mockito.mock(IpFilterProvider.class)),
                 new OpenApiGuardFilter(new AtengGatewayOpenApiProperties(), objectMapper),
+                new GatewayDynamicCorsWebFilter(new AtengGatewayCorsProperties(), List.of(), objectMapper),
                 new GatewaySignGuardFilter(new AtengGatewaySignProperties(), Mockito.mock(SignSecretProvider.class), objectMapper),
                 new SaTokenGatewayFilter(securityProperties),
                 new GatewayCryptoFilter(new AtengGatewayCryptoProperties(), Mockito.mock(GatewayCryptoKeyProvider.class), objectMapper),
@@ -58,7 +60,7 @@ class GatewayFilterOrderTest {
                 new GatewayAccessLogFilter(new AtengGatewayAccessLogProperties())
         );
 
-        assertEquals(14, filtersInExecutionOrder.size());
+        assertEquals(15, filtersInExecutionOrder.size());
 
         Set<Integer> distinctOrders = new HashSet<>();
         for (int i = 0; i < filtersInExecutionOrder.size(); i++) {

@@ -1,5 +1,7 @@
 package io.github.atengk.cloud.gateway.actuator;
 
+import io.github.atengk.cloud.gateway.properties.AtengGatewayCorsProperties;
+import io.github.atengk.cloud.gateway.properties.AtengGatewayCorsProperties.CorsRuleProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayCryptoProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayDynamicRouteProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayProperties;
@@ -8,8 +10,10 @@ import io.github.atengk.cloud.gateway.properties.AtengGatewaySignProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayTrafficProperties;
 import io.github.atengk.cloud.gateway.provider.InMemoryReactiveGatewayNonceValidator;
 import io.github.atengk.cloud.gateway.provider.LegacyGatewayNonceValidatorAdapter;
+import io.github.atengk.cloud.gateway.provider.PropertiesReactiveCorsOriginProvider;
 import io.github.atengk.cloud.gateway.route.GatewayRouteRefreshListener;
 import io.github.atengk.cloud.gateway.route.NacosRouteDefinitionRepository;
+import io.github.atengk.cloud.gateway.spi.ReactiveCorsOriginProvider;
 import io.github.atengk.cloud.gateway.spi.ReactiveGatewayNonceValidator;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
@@ -19,7 +23,9 @@ import org.springframework.core.env.Environment;
 import org.springframework.util.StringUtils;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -41,13 +47,14 @@ public class GatewayPanoramaEndpoint {
     private final ObjectProvider<GatewayRouteRefreshListener> routeRefreshListenerProvider;
     private final Environment environment;
     private final ObjectProvider<ReactiveGatewayNonceValidator> nonceValidatorProvider;
+    private final ObjectProvider<ReactiveCorsOriginProvider> corsProvidersProvider;
 
     public GatewayPanoramaEndpoint(
             ObjectProvider<AtengGatewayProperties> propertiesProvider,
             ObjectProvider<NacosRouteDefinitionRepository> nacosRepoProvider,
             ObjectProvider<GatewayRouteRefreshListener> routeRefreshListenerProvider,
             Environment environment) {
-        this(propertiesProvider, nacosRepoProvider, routeRefreshListenerProvider, environment, null);
+        this(propertiesProvider, nacosRepoProvider, routeRefreshListenerProvider, environment, null, null);
     }
 
     public GatewayPanoramaEndpoint(
@@ -56,11 +63,22 @@ public class GatewayPanoramaEndpoint {
             ObjectProvider<GatewayRouteRefreshListener> routeRefreshListenerProvider,
             Environment environment,
             ObjectProvider<ReactiveGatewayNonceValidator> nonceValidatorProvider) {
+        this(propertiesProvider, nacosRepoProvider, routeRefreshListenerProvider, environment, nonceValidatorProvider, null);
+    }
+
+    public GatewayPanoramaEndpoint(
+            ObjectProvider<AtengGatewayProperties> propertiesProvider,
+            ObjectProvider<NacosRouteDefinitionRepository> nacosRepoProvider,
+            ObjectProvider<GatewayRouteRefreshListener> routeRefreshListenerProvider,
+            Environment environment,
+            ObjectProvider<ReactiveGatewayNonceValidator> nonceValidatorProvider,
+            ObjectProvider<ReactiveCorsOriginProvider> corsProvidersProvider) {
         this.propertiesProvider = propertiesProvider;
         this.nacosRepoProvider = nacosRepoProvider;
         this.routeRefreshListenerProvider = routeRefreshListenerProvider;
         this.environment = environment;
         this.nonceValidatorProvider = nonceValidatorProvider;
+        this.corsProvidersProvider = corsProvidersProvider;
     }
 
     @ReadOperation
@@ -148,14 +166,21 @@ public class GatewayPanoramaEndpoint {
                 trafficProps.getZone()
         );
 
-        // 3. 零信任边缘安全诊断 (规则计数，零 IP/路径 泄密)
+        // 3. 零信任边缘安全、开放协议与动态 CORS 诊断 (规则计数与非敏感边界提示，零 IP/路径 泄密)
         AtengGatewaySecurityProperties secProps = props.getSecurity() != null
                 ? props.getSecurity() : new AtengGatewaySecurityProperties();
+        AtengGatewaySignProperties signProps = props.getSign() != null
+                ? props.getSign() : new AtengGatewaySignProperties();
+        AtengGatewayCryptoProperties cryptoProps = props.getCrypto() != null
+                ? props.getCrypto() : new AtengGatewayCryptoProperties();
+        AtengGatewayCorsProperties corsProps = props.getCors() != null
+                ? props.getCors() : new AtengGatewayCorsProperties();
+
         String defaultLoginType = StringUtils.hasText(secProps.getDefaultLoginType())
                 ? secProps.getDefaultLoginType().trim() : "login";
         int loginTypeMappingCount = 0;
         if (secProps.getLoginTypeMappings() != null) {
-            for (java.util.List<String> patterns : secProps.getLoginTypeMappings().values()) {
+            for (List<String> patterns : secProps.getLoginTypeMappings().values()) {
                 if (patterns != null) {
                     loginTypeMappingCount += patterns.size();
                 }
@@ -165,6 +190,46 @@ public class GatewayPanoramaEndpoint {
         long wsMaxFrameBytes = (props.getWebsocket() != null && props.getWebsocket().getMaxFramePayloadLength() != null)
                 ? props.getWebsocket().getMaxFramePayloadLength().toBytes()
                 : 512L * 1024L;
+
+        int excludePathsCount = countNonBlank(secProps.getExcludePaths());
+        int anonymousOnlyPathsCount = countNonBlank(secProps.getAnonymousOnlyPaths());
+        int overlappingCount = (excludePathsCount > 0 && anonymousOnlyPathsCount > 0)
+                ? countOverlappingPatterns(secProps.getExcludePaths(), secProps.getAnonymousOnlyPaths())
+                : 0;
+
+        int customCorsProvidersCount = 0;
+        boolean hasBeanPropertiesProvider = false;
+        if (corsProvidersProvider != null) {
+            for (ReactiveCorsOriginProvider provider : corsProvidersProvider) {
+                if (provider != null) {
+                    customCorsProvidersCount++;
+                    if (provider instanceof PropertiesReactiveCorsOriginProvider) {
+                        hasBeanPropertiesProvider = true;
+                    }
+                }
+            }
+        }
+        int validYamlCorsRulesCount = 0;
+        int emptyOriginCorsRulesCount = 0;
+        if (corsProps.getRules() != null && !corsProps.getRules().isEmpty()) {
+            for (CorsRuleProperties rule : corsProps.getRules()) {
+                if (rule == null || countNonBlank(rule.getPathPatterns()) == 0) {
+                    continue;
+                }
+                validYamlCorsRulesCount++;
+                if (!rule.isPublicReadOnly() && countNonBlank(rule.getAllowedOrigins()) == 0) {
+                    emptyOriginCorsRulesCount++;
+                }
+            }
+        }
+        int dynamicCorsProviderCount = customCorsProvidersCount
+                + (!hasBeanPropertiesProvider && validYamlCorsRulesCount > 0 ? 1 : 0);
+        boolean dynamicCorsEnabled = corsProps.isEnabled() && dynamicCorsProviderCount > 0;
+
+        List<String> protocolBoundaryWarnings = buildProtocolBoundaryWarnings(
+                overlappingCount, anonymousOnlyPathsCount, dynamicCorsEnabled,
+                signProps, cryptoProps, emptyOriginCorsRulesCount);
+
         GatewayPanoramaReport.EdgeSecurityReport secReport = new GatewayPanoramaReport.EdgeSecurityReport(
                 secProps.isEnabled(),
                 secProps.isSaTokenEnabled(),
@@ -179,12 +244,16 @@ public class GatewayPanoramaEndpoint {
                 loginTypeMappingCount,
                 wsTicketEnabled,
                 secProps.isStripSubprotocolBearer(),
-                wsMaxFrameBytes
+                wsMaxFrameBytes,
+                excludePathsCount,
+                anonymousOnlyPathsCount,
+                overlappingCount,
+                dynamicCorsEnabled,
+                dynamicCorsProviderCount,
+                protocolBoundaryWarnings
         );
 
         // 4. 开放接口 API 签名防篡改诊断
-        AtengGatewaySignProperties signProps = props.getSign() != null
-                ? props.getSign() : new AtengGatewaySignProperties();
         String timestampThresholdStr = formatDuration(signProps.getTimestampThreshold(), "5m");
         String canonicalModeStr = signProps.getCanonicalMode() != null
                 ? signProps.getCanonicalMode().name() : "LEGACY";
@@ -204,8 +273,6 @@ public class GatewayPanoramaEndpoint {
         );
 
         // 5. 边缘 API 混合加解密防窃听诊断（仅暴露版本计数，零密钥泄密）
-        AtengGatewayCryptoProperties cryptoProps = props.getCrypto() != null
-                ? props.getCrypto() : new AtengGatewayCryptoProperties();
         String cryptoAlgStr = cryptoProps.getAlgorithm() != null
                 ? cryptoProps.getAlgorithm().name() : "RSA_AES_GCM";
         String cryptoRespModeStr = cryptoProps.getResponseKeyMode() != null
@@ -268,5 +335,73 @@ public class GatewayPanoramaEndpoint {
             return duration.toMinutes() + "m";
         }
         return seconds + "s";
+    }
+
+    private static int countNonBlank(List<String> items) {
+        if (items == null || items.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        for (String item : items) {
+            if (StringUtils.hasText(item)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static int countOverlappingPatterns(List<String> excludes, List<String> anonymousOnly) {
+        Set<String> excludeSet = new HashSet<>();
+        for (String exclude : excludes) {
+            if (StringUtils.hasText(exclude)) {
+                excludeSet.add(exclude.trim());
+            }
+        }
+        if (excludeSet.isEmpty()) {
+            return 0;
+        }
+        Set<String> overlapped = new HashSet<>();
+        for (String anon : anonymousOnly) {
+            if (StringUtils.hasText(anon)) {
+                String trimmed = anon.trim();
+                if (excludeSet.contains(trimmed)) {
+                    overlapped.add(trimmed);
+                }
+            }
+        }
+        return overlapped.size();
+    }
+
+    private static List<String> buildProtocolBoundaryWarnings(int overlappingCount,
+                                                              int anonymousOnlyPathsCount,
+                                                              boolean dynamicCorsEnabled,
+                                                              AtengGatewaySignProperties signProps,
+                                                              AtengGatewayCryptoProperties cryptoProps,
+                                                              int emptyOriginCorsRulesCount) {
+        boolean globalSignWithoutExclude = signProps.isEnabled()
+                && countNonBlank(signProps.getIncludePaths()) == 0
+                && countNonBlank(signProps.getExcludePaths()) == 0;
+        boolean globalCryptoWithoutExclude = cryptoProps.isEnabled()
+                && countNonBlank(cryptoProps.getIncludePaths()) == 0
+                && countNonBlank(cryptoProps.getExcludePaths()) == 0;
+        boolean needsGlobalExcludeReminder = (globalSignWithoutExclude || globalCryptoWithoutExclude)
+                && (anonymousOnlyPathsCount > 0 || dynamicCorsEnabled);
+
+        if (overlappingCount == 0 && !needsGlobalExcludeReminder && emptyOriginCorsRulesCount == 0) {
+            return List.of();
+        }
+        List<String> warnings = new ArrayList<>(3);
+        if (overlappingCount > 0) {
+            warnings.add("存在 " + overlappingCount
+                    + " 条路径同时配置在 exclude-paths 与 anonymous-only-paths 中，建议开放协议入口仅保留 anonymous-only-paths 以免语义混淆");
+        }
+        if (needsGlobalExcludeReminder) {
+            warnings.add("已开启全局签名或报文加解密（include-paths 与 exclude-paths 均为空），建议将开放标准协议与只读发现端点纳入对应 exclude-paths 防止表单或发现报文被拦截转换");
+        }
+        if (emptyOriginCorsRulesCount > 0) {
+            warnings.add("存在 " + emptyOriginCorsRulesCount
+                    + " 条未开启 public-read-only 且未声明 allowed-origins 的动态 CORS 规则，运行时将按 Fail-Closed 拒绝跨站请求");
+        }
+        return List.copyOf(warnings);
     }
 }

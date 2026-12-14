@@ -1,7 +1,7 @@
 # ateng-cloud-gateway 响应式微服务 API 网关治理 Starter
 
 > 面向企业级高可用微服务架构的 Spring Cloud 纯响应式 API 网关基础设施 Starter，单向锁定消费 `ateng-boot-bom`，基于 Spring WebFlux 与 Netty 事件循环无锁驱动构建（100% 物理隔离 Servlet 阻塞栈）。
-> 开箱提供 14 层正交边缘安全与治理过滤器、Sa-Token 零信任集中鉴权与 `Same-Token` 内部同源凭证签发、统一 `STANDARD` 6 行多算法（`HMAC_SHA256`/`RSA`/`SM2`）双向签验与 Redis 分布式响应式防重放、`RSA_AES_GCM`/`SM2_SM4_GCM` 边缘混合加解密与 `Encrypt-then-Sign` 协同、Netty 2MB 载荷硬防爆与 `DataBuffer` 确定性释放、Nacos 双轨动态路由热更与快照兜底、写/5xx 禁重试防雪崩纪律、全链路灰度复合负载均衡链及 `/actuator/atengGateway` 五维无阻塞全景诊断能力。
+> 开箱提供 15 层正交边缘安全与治理过滤器、Sa-Token 零信任集中鉴权与 `Same-Token` 内部同源凭证签发、统一 `STANDARD` 6 行多算法（`HMAC_SHA256`/`RSA`/`SM2`）双向签验与 Redis 分布式响应式防重放、`RSA_AES_GCM`/`SM2_SM4_GCM` 边缘混合加解密与 `Encrypt-then-Sign` 协同、动态路径级响应式 CORS 来源校验 SPI、Netty 2MB 载荷硬防爆与 `DataBuffer` 确定性释放、Nacos 双轨动态路由热更与快照兜底、写/5xx 禁重试防雪崩纪律、全链路灰度复合负载均衡链及 `/actuator/atengGateway` 五维无阻塞全景诊断能力。
 
 ---
 
@@ -28,6 +28,7 @@
 | `GatewayClientIpFilter` | `GlobalFilter` | `ORDER_CLIENT_IP` (`HIGHEST_PRECEDENCE + 4` = `-2147483644`) | 依据 `trusted-proxy-count` 从右向左安全倒推真实客户端 IP，写入 `ATTR_CLIENT_IP` 与 `X-Real-IP` | `security.client-ip-enabled=true`（默认开启） |
 | `GatewayIpFilter` | `GlobalFilter` | `ORDER_IP_FILTER` (`HIGHEST_PRECEDENCE + 5` = `-2147483643`) | 依托 `IpFilterProvider` 执行 IPv4/IPv6 与 CIDR 掩码黑白名单匹配，未授权直接 403 熔断 | `security.ip-filter-enabled=true`（默认开启） |
 | `OpenApiGuardFilter` | 响应式 `WebFilter` | `ORDER_OPENAPI_GUARD` (`HIGHEST_PRECEDENCE + 6` = `-2147483642`) | 守卫 `/docs`、`/v3/api-docs/**` 与 Swagger 资源，提供 `DISABLED`/`BASIC`/`SA_TOKEN`/`PUBLIC` 四模管控 | `openapi.enabled=true`（默认开启） |
+| `GatewayDynamicCorsWebFilter` | 响应式 `WebFilter` | `ORDER_DYNAMIC_CORS` (`HIGHEST_PRECEDENCE + 7` = `-2147483641`) | 按路径与运行时注册 `Origin` 白名单执行动态 CORS 预检短路（`200 OK`）、Fail-Closed 拒止（`403`/`503`）与 `beforeCommit` 头锁定，全空时退让 `globalcors` | `cors.enabled=true` 且存在自定义 Provider 或 `cors.rules` 时激活 |
 | `GatewaySignGuardFilter` | `GlobalFilter` | `ORDER_SIGN_GUARD` (`-101`) | 校验开放平台四签名头（支持自定义头名、禁静态回退、`LEGACY`/`STANDARD`、多算法 `HMAC_SHA256`/`RSA`/`SM2`、401/403 分级拒止、受信上下文下游透传及可选出站响应回签） | `sign.enabled=true`（默认关闭） |
 | `SaTokenGatewayFilter` | `GlobalFilter` | `ORDER_SA_TOKEN` (`-100`) | 反应式集中登录校验（支持多账号 `login-type-mappings` 路由、`<tokenName>-<loginType>` 懒加载、`login_user` JSON 与 `{tenantId}_{userId}` 解包、超管身份解析）、纯匿名通道隔离（`anonymous-only-paths`）、WebSocket 握手一次性短票据核销与 `Sec-WebSocket-Protocol` Bearer 剥离及白名单同步；按 `same-token-enabled` 动态签发 `Same-Token`/`SAME_TOKEN`/`SA-SAME-TOKEN`、`X-User-Id` 与租户锁定标记 | `security.sa-token-enabled=true`（默认开启） |
 | `GatewayCryptoFilter` | `GlobalFilter` | `ORDER_CRYPTO` (`-95`) | 边缘 `RSA_AES_GCM`/`SM2_SM4_GCM` 混合加解密、多版本密钥轮转、AAD 绑定、SPA `REQUEST_SESSION_KEY` 无体握手，放行流式传输与 `GET` + `Upgrade: websocket` 握手，与 `-101` 构成 `Encrypt-then-Sign` | `crypto.enabled=true`（默认关闭） |
@@ -41,7 +42,7 @@
 | `GatewayRouteValidator` | 静态校验工具 | 路由校验前哨 | 校验双轨动态路由 ID 唯一性、URI 合法性、谓词/过滤器非空，非法配置抛出 `IllegalArgumentException` | 工具类直接调用 |
 | `GrayLoadBalancerClientConfiguration` | 负载均衡配置 | Client 子上下文 | 装配复合责任链：`DiscoveryClient` → `Caching(3s)` → `NonHttpDubboFilter`（存在 `ateng-cloud-nacos` 时） → `Gray` → `ZonePreference` → `NacosWarmupLoadBalancer` | `@LoadBalancerClients(defaultConfiguration)` |
 | `GrayServiceInstanceListSupplier` | 灰度实例选择器 | 负载供应器 | 按 `X-Traffic-Tag` 精确匹配 Nacos `metadata.tag`；灰度全下线在 `fallback-to-default=true` 时平滑回退基线 | 默认嵌套于复合责任链 |
-| `GatewayPanoramaEndpoint` | Actuator 端点 | `@Endpoint(id = "atengGateway")` | 无锁内存快照聚合输出双轨路由、灰度负载、边缘安全、开放加签、边缘加解密五维只读报告（默认 `/actuator/atengGateway`；仅当 `endpoint.hyphenated-path=true` 时注册 `PathMapper` 映射 `/actuator/ateng-gateway`） | 存在 Actuator `@Endpoint` 类且 `endpoint.enabled=true` 时激活 |
+| `GatewayPanoramaEndpoint` | Actuator 端点 | `@Endpoint(id = "atengGateway")` | 无锁内存快照聚合输出双轨路由、灰度负载、边缘安全（含开放协议排除/匿名重叠及动态 CORS 状态）、开放加签、边缘加解密五维只读报告（默认 `/actuator/atengGateway`；仅当 `endpoint.hyphenated-path=true` 时注册 `PathMapper` 映射 `/actuator/ateng-gateway`） | 存在 Actuator `@Endpoint` 类且 `endpoint.enabled=true` 时激活 |
 | `GatewayPanoramaReport` | 强类型报告 Record | 诊断数据模型 | 封装 `dynamicRoute`、`grayLoadBalancer`、`edgeSecurity`、`signGuard`、`cryptoGuard` 五维快照（敏感列表仅输出计数） | 强类型不可变 Record |
 | `GatewayConstants` | 常量基线类 | 全局常量 | 定义安全/签名/加密标头（`X-Trace-Id`、`Same-Token`、`X-Signature`、`X-Encrypt-*` 等）、Exchange 属性键与全部过滤器 `ORDER_*` 基线 | 静态常量引用 |
 
@@ -80,6 +81,9 @@
 | `GatewaySaTokenRedisDao` | `setObject(key, obj, timeout)` / `getObject(key)` | `void` / `Object` | 同步 `StringRedisTemplate` 支撑的零自定义前缀纯 JSON `SaTokenDao` 读写，实现网关与下游微服务会话/Same-Token 跨进程互通 | 遵循 `SaTokenDao.NEVER_EXPIRE`（`-1`）持久化语义 |
 | `ReactiveGatewaySaTokenRedisDao` | `setObject(key, obj, timeout)` / `getObject(key)` | `void` / `Object` | 仅存在 `ReactiveStringRedisTemplate` 时的响应式桥接 `SaTokenDao`，内置可控超时上限 | 受 `sa-token-redis-timeout` 限制 |
 | `ReactiveGatewayWsTicketResolver` | `resolveAndConsume(exchange, ticket, loginType)` | `Mono<GatewayWsTicketPrincipal>` | WebSocket 握手一次性短票据原子读取、销毁与多格式身份解包扩展点 | 按自定义 Bean &gt; 响应式 Redis Lua &gt; 同步 Redis 弹性 Lua &gt; `SaTokenDao` 64 分段锁自动降级 |
+| `ReactiveCorsOriginProvider` | `resolve(exchange)` | `Mono<GatewayCorsPolicy>` | 响应式动态路径级 CORS 来源解析扩展点 SPI（按 `@Order` 串联，首个非空策略生效） | `PropertiesReactiveCorsOriginProvider`（按 `cors.rules` 兜底）或全空退让 `globalcors` |
+| `GatewayCorsPolicy` | `allowOrigin(...)` / `allowOrigins(...)` / `publicReadOnly(...)` / `deny()` / `normalizeOrigin(...)` | `GatewayCorsPolicy` / `String` | 三态不可变动态 CORS 策略与 RFC 6454 Origin 规范化工具（硬拦截 `*` 与 `allowCredentials=true` 并存） | 静态语义工厂与 `Builder` 构建 |
+| `PropertiesReactiveCorsOriginProvider` | `resolve(exchange)` | `Mono<GatewayCorsPolicy>` | 基于 `ateng.cloud.gateway.cors.rules` 的低优先级兜底解析器，按最具体 AntPath 优先仲裁 | 无有效规则时静默返回 `Mono.empty()` |
 
 ---
 
@@ -198,6 +202,11 @@
 | `ateng.cloud.gateway.access-log.mask-keys` | `List<String>` | `[]` | 除内置 16 类敏感词与自动收集的 Sa-Token / 多账号体系令牌名、WS 票据参数名外额外追加的 Query 脱敏参数名列表 |
 | `ateng.cloud.gateway.endpoint.enabled` | `boolean` | `true` | 是否注册网关全景运维诊断 Actuator 端点 (`GatewayPanoramaEndpoint`) |
 | `ateng.cloud.gateway.endpoint.hyphenated-path` | `boolean` | `false` | 是否通过 Actuator 原生 `PathMapper` 将 `/actuator/atengGateway` 重映射为 `/actuator/ateng-gateway` |
+| `ateng.cloud.gateway.cors.enabled` | `boolean` | `true` | 是否启用动态路径级 CORS 来源校验 `WebFilter`（仅在存在自定义 Provider 或 `rules` 时激活） |
+| `ateng.cloud.gateway.cors.fail-closed-on-error` | `boolean` | `true` | 动态 CORS 解析器异常或超时时是否 Fail-Closed 阻断（`true` 返 `503`；`false` 告警退让，绝不放通 `*`） |
+| `ateng.cloud.gateway.cors.resolve-timeout` | `Duration` | `3s` | 单次响应式 CORS 策略解析的最大等待超时上限 |
+| `ateng.cloud.gateway.cors.default-max-age` | `Duration` | `1h` | 预检响应缓存默认时长（当策略未单独指定 `max-age` 时生效） |
+| `ateng.cloud.gateway.cors.rules` | `List<CorsRuleProperties>` | `[]` | 低优先级兜底声明式动态路径 CORS 规则列表（支持 `path-patterns`、`public-read-only`、`allowed-origins`、`allowed-methods`、`allowed-headers`、`exposed-headers`、`allow-credentials`、`max-age`） |
 
 ---
 
@@ -259,7 +268,8 @@ flowchart TD
     ClientIp --> IpGuard["GatewayIpFilter (-2147483643): IP / CIDR 黑白名单 (403)"]
     IpGuard --> OpenApi["OpenApiGuardFilter (-2147483642): /docs 四模接口文档守卫"]
 
-    OpenApi --> SignGuard{"GatewaySignGuardFilter (-101): sign.enabled=true?"}
+    OpenApi --> DynamicCors["GatewayDynamicCorsWebFilter (-2147483641): 动态路径 CORS 预检(200)/拒止(403/503)或退让"]
+    DynamicCors --> SignGuard{"GatewaySignGuardFilter (-101): sign.enabled=true?"}
     SignGuard -- "验签失败 / Nonce 重放 -> 401; Redis 异常 -> 503" --> Fail401A["Fail-Closed 返回 HTTP 401/503 Result"]
     SignGuard -- "密文验签通过或跳过" --> SaToken["SaTokenGatewayFilter (-100): 集中鉴权并签发 Same-Token"]
 
@@ -753,6 +763,73 @@ byte[] plainBytes = CryptoUtil.decryptGcm(Base64.getDecoder().decode(outPayload.
 
 ---
 
+### 3.5 响应式动态路径级 CORS 来源校验与开放协议通道治理
+
+**① 本节专属 YAML 配置 (`application.yml`)**：
+
+```yaml
+ateng:
+  cloud:
+    gateway:
+      security:
+        # 开放协议入口统一收口纯匿名通道，禁止混入操作员 Cookie/Token 主会话身份
+        anonymous-only-paths:
+          - "/.well-known/**"
+          - "/oauth2/**"
+      sign:
+        enabled: true
+        exclude-paths:
+          - "/oauth2/**"
+          - "/.well-known/**"
+      crypto:
+        enabled: true
+        exclude-paths:
+          - "/oauth2/**"
+          - "/.well-known/**"
+      cors:
+        enabled: true
+        fail-closed-on-error: true
+        resolve-timeout: 3s
+        default-max-age: 1h
+        # 低优先级声明式兜底规则：一行适配 OIDC /.well-known/* 公开只读无凭证放行
+        rules:
+          - path-patterns:
+              - "/.well-known/**"
+            public-read-only: true
+```
+
+**② 面向实战的业务 Java 示例（动态 OAuth2 客户端白名单 SPI，摘自 `SampleGatewayDynamicCorsAndProtocolIntegrationTest`）**：
+
+```java
+@Bean
+@Order(1)
+public ReactiveCorsOriginProvider oauth2DynamicCorsProvider() {
+    return exchange -> {
+        String path = exchange.getRequest().getPath().value();
+        if (path.startsWith("/oauth2/")) {
+            // 实际生产可在此注入响应式 Redis/客户端注册仓库执行 O(1) 异步来源点查
+            return Mono.just(GatewayCorsPolicy.builder()
+                    .allowedOrigin("https://oauth-partner.example.com")
+                    .allowedMethods(List.of("GET", "POST", "OPTIONS"))
+                    .allowedHeaders(List.of("Authorization", "Content-Type"))
+                    .exposedHeaders(List.of("X-Custom-OAuth"))
+                    .allowCredentials(true)
+                    .build());
+        }
+        // 不接管其余路径，平滑退让给低优先级 YAML rules 或现网 globalcors
+        return Mono.empty();
+    };
+}
+```
+
+**③ 核心机制与微服务边界防御说明**：
+
+- **WebFilter 高优先级拦截与三态决策**：`GatewayDynamicCorsWebFilter` 挂载于 `ORDER_DYNAMIC_CORS`（紧随 `GatewaySecurityHeadersFilter` 之后、`RoutePredicateHandlerMapping` 与全部 `GlobalFilter` 之前），对合法 `OPTIONS` 预检直接短路返回 `HTTP 200 OK`（`Content-Length: 0`），彻底免于撞击鉴权、验签或加解密链。Provider 返回 `Mono.empty()` 时退让后续 Provider 或 `globalcors`；返回 `GatewayCorsPolicy.deny()` 或空白名单时在边缘直接 Fail-Closed `HTTP 403`，绝不回落 `globalcors`；SPI 异常或超限在 `fail-closed-on-error=true` 时返回标准 JSON `HTTP 503`。
+- **RFC 6454 规范化与凭证/公开只读防线**：`GatewayCorsPolicy` 在构造层与 `beforeCommit` 双重拦截 `*` 与 `allowCredentials=true` 并存；公开只读策略（`public-read-only: true`）限定仅放行 `GET`/`HEAD` 且在 `beforeCommit` 强制剥离下游意外写入的 `Access-Control-Allow-Credentials`；拒绝 `Origin: null`、非 `http/https` 协议及 CRLF/空白畸形源，并对 `Vary` 与 `Access-Control-Expose-Headers` 执行大小写去重增量合并。
+- **开放协议排除与防会话污染**：OAuth 2.0 / OIDC 等标准协议路径建议仅配置在 `security.anonymous-only-paths`（避免与 `exclude-paths` 冗余重叠），确保即便第三方浏览器请求顺带携带后台操作员 Cookie，网关也只按开关签发 `Same-Token` 而绝不泄漏 `X-User-Id`/`X-Tenant-Id`；若网关开启全局 `sign`/`crypto`，须将 `/oauth2/**` 与 `/.well-known/**` 配入对应 `exclude-paths`，确保 `application/x-www-form-urlencoded` 表单参数、`Authorization: Basic` 与 RFC 6749 `400` 错误载荷原样透传；运行期可通过 `/actuator/atengGateway` 核查 `protocolBoundaryWarnings`（零路径明文泄密）。
+
+---
+
 ## 4. 现代动态路由热重载与全链路金丝雀灰度调度
 
 ### 4.1 Nacos 双轨动态路由热更、语义防卫与快照兜底
@@ -1186,7 +1263,7 @@ void testGatewayPanoramaEndpointReturns200AndStructuredReport() {
     "mainConfigRoute": { "snapshotHealthy": true, "lastRefreshSuccess": true }
   },
   "grayLoadBalancer": { "enabled": true, "fallbackToDefault": true, "cacheTtl": "3s" },
-  "edgeSecurity": { "enabled": true, "ipBlacklistCount": 2, "ipWhitelistCount": 0, "defaultLoginType": "login", "loginTypeMappingCount": 2, "wsTicketEnabled": false, "stripSubprotocolBearer": false, "wsMaxFramePayloadBytes": 524288 },
+  "edgeSecurity": { "enabled": true, "ipBlacklistCount": 2, "ipWhitelistCount": 0, "defaultLoginType": "login", "loginTypeMappingCount": 2, "wsTicketEnabled": false, "stripSubprotocolBearer": false, "wsMaxFramePayloadBytes": 524288, "excludePathsCount": 19, "anonymousOnlyPathsCount": 5, "overlappingExcludeAndAnonymousCount": 0, "dynamicCorsEnabled": false, "dynamicCorsProviderCount": 0, "protocolBoundaryWarnings": [] },
   "signGuard": { "enabled": true, "bodyEnabled": true, "timestampThreshold": "5m", "canonicalMode": "LEGACY", "algorithm": "HMAC_SHA256", "signResponse": false, "reactiveNonceMode": "IN_MEMORY" },
   "cryptoGuard": { "enabled": false, "algorithm": "RSA_AES_GCM", "responseKeyMode": "CLIENT_PUBLIC_KEY", "activeKeyId": "v1", "keyVersionCount": 0, "bindAad": false, "required": true }
 }
@@ -1432,6 +1509,15 @@ ateng:
       endpoint:
         enabled: true
         hyphenated-path: false
+      cors:
+        enabled: true
+        fail-closed-on-error: true
+        resolve-timeout: 3s
+        default-max-age: 1h
+        rules:
+          - path-patterns:
+              - "/.well-known/**"
+            public-read-only: true
 
 sa-token:
   token-name: satoken

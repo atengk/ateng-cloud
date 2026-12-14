@@ -271,6 +271,11 @@ public final class GatewayConstants {
     public static final int ORDER_OPENAPI_GUARD = Ordered.HIGHEST_PRECEDENCE + 6;
 
     /**
+     * 响应式动态路径级 CORS 来源校验 WebFilter 执行顺序（置于安全响应头与 OpenAPI 守卫之后、路由匹配与全部 GlobalFilter 之前）
+     */
+    public static final int ORDER_DYNAMIC_CORS = Ordered.HIGHEST_PRECEDENCE + 7;
+
+    /**
      * 请求签名校验与防重放防卫过滤器执行顺序 (置于集中鉴权之前)
      */
     public static final int ORDER_SIGN_GUARD = -101;

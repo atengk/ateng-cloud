@@ -107,6 +107,12 @@ public class AtengGatewayProperties {
     @NestedConfigurationProperty
     private AtengGatewayWebSocketProperties websocket = new AtengGatewayWebSocketProperties();
 
+    /**
+     * 响应式动态路径级 CORS 来源校验配置
+     */
+    @NestedConfigurationProperty
+    private AtengGatewayCorsProperties cors = new AtengGatewayCorsProperties();
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -233,5 +239,13 @@ public class AtengGatewayProperties {
 
     public void setWebsocket(AtengGatewayWebSocketProperties websocket) {
         this.websocket = websocket != null ? websocket : new AtengGatewayWebSocketProperties();
+    }
+
+    public AtengGatewayCorsProperties getCors() {
+        return cors;
+    }
+
+    public void setCors(AtengGatewayCorsProperties cors) {
+        this.cors = cors != null ? cors : new AtengGatewayCorsProperties();
     }
 }

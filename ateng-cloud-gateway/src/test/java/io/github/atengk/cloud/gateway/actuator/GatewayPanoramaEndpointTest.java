@@ -1,8 +1,11 @@
 package io.github.atengk.cloud.gateway.actuator;
 
+import io.github.atengk.cloud.gateway.model.GatewayCorsPolicy;
+import io.github.atengk.cloud.gateway.properties.AtengGatewayCorsProperties.CorsRuleProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayProperties;
 import io.github.atengk.cloud.gateway.route.GatewayRouteRefreshListener;
 import io.github.atengk.cloud.gateway.route.NacosRouteDefinitionRepository;
+import io.github.atengk.cloud.gateway.spi.ReactiveCorsOriginProvider;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
@@ -324,5 +327,88 @@ public class GatewayPanoramaEndpointTest {
         assertFalse(legacy11Arg.wsTicketEnabled());
         assertFalse(legacy11Arg.stripSubprotocolBearer());
         assertEquals(512L * 1024L, legacy11Arg.wsMaxFramePayloadBytes());
+
+        GatewayPanoramaReport.EdgeSecurityReport legacy14Arg = new GatewayPanoramaReport.EdgeSecurityReport(
+                true, true, true, true, true, true, 0, 0, 9, "login", 0, true, false, 1024L);
+        assertEquals(0, legacy14Arg.excludePathsCount());
+        assertEquals(0, legacy14Arg.anonymousOnlyPathsCount());
+        assertEquals(0, legacy14Arg.overlappingExcludeAndAnonymousCount());
+        assertFalse(legacy14Arg.dynamicCorsEnabled());
+        assertEquals(0, legacy14Arg.dynamicCorsProviderCount());
+        assertTrue(legacy14Arg.protocolBoundaryWarnings().isEmpty());
+    }
+
+    @Test
+    @DisplayName("开放协议通道与动态 CORS 全景诊断计数与零路径泄密安全告警验证")
+    void testProtocolBoundaryDiagnosticsAndZeroPathLeakageWarnings() {
+        AtengGatewayProperties props = new AtengGatewayProperties();
+        props.getSecurity().setExcludePaths(List.of("/actuator/**", "/oauth2/token"));
+        props.getSecurity().setAnonymousOnlyPaths(List.of("/oauth2/token", "/.well-known/**"));
+        // 开启全局 sign 且不配置 includePaths / excludePaths
+        props.getSign().setEnabled(true);
+
+        CorsRuleProperties emptyOriginRule = new CorsRuleProperties();
+        emptyOriginRule.setPathPatterns(List.of("/empty/**"));
+        CorsRuleProperties wellKnownRule = new CorsRuleProperties();
+        wellKnownRule.setPathPatterns(List.of("/.well-known/**"));
+        wellKnownRule.setPublicReadOnly(true);
+        props.getCors().setRules(List.of(emptyOriginRule, wellKnownRule));
+
+        ReactiveCorsOriginProvider customProvider = exchange -> reactor.core.publisher.Mono.just(
+                GatewayCorsPolicy.allowOrigin("https://spa.example.com"));
+        ObjectProvider<ReactiveCorsOriginProvider> corsProviders = new ObjectProvider<>() {
+            @Override
+            public ReactiveCorsOriginProvider getObject(Object... args) {
+                return customProvider;
+            }
+
+            @Override
+            public ReactiveCorsOriginProvider getIfAvailable() {
+                return customProvider;
+            }
+
+            @Override
+            public ReactiveCorsOriginProvider getIfUnique() {
+                return customProvider;
+            }
+
+            @Override
+            public ReactiveCorsOriginProvider getObject() {
+                return customProvider;
+            }
+
+            @Override
+            public java.util.stream.Stream<ReactiveCorsOriginProvider> orderedStream() {
+                return java.util.stream.Stream.of(customProvider);
+            }
+
+            @Override
+            public java.util.Iterator<ReactiveCorsOriginProvider> iterator() {
+                return List.of(customProvider).iterator();
+            }
+        };
+
+        GatewayPanoramaEndpoint endpoint = new GatewayPanoramaEndpoint(
+                providerOf(props),
+                providerOf(null),
+                providerOf(null),
+                new MockEnvironment(),
+                null,
+                corsProviders
+        );
+
+        GatewayPanoramaReport.EdgeSecurityReport sec = endpoint.report().edgeSecurity();
+        assertEquals(2, sec.excludePathsCount());
+        assertEquals(2, sec.anonymousOnlyPathsCount());
+        assertEquals(1, sec.overlappingExcludeAndAnonymousCount());
+        assertTrue(sec.dynamicCorsEnabled());
+        assertEquals(2, sec.dynamicCorsProviderCount());
+        assertEquals(3, sec.protocolBoundaryWarnings().size());
+
+        String joinedWarnings = String.join("\n", sec.protocolBoundaryWarnings());
+        assertFalse(joinedWarnings.contains("/oauth2/token"));
+        assertFalse(joinedWarnings.contains("/actuator/**"));
+        assertFalse(joinedWarnings.contains("/empty/**"));
+        assertFalse(joinedWarnings.contains("/.well-known/**"));
     }
 }

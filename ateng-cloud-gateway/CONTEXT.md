@@ -191,3 +191,7 @@ _Avoid_: 放开 HTTP 2MB 限制, 无界 WS 帧缓存
 **Anonymous-Only Channel**:
 面向开放平台 API（配合独立签名验签）或受控只读投屏等入口的网关纯匿名直通通道（`ateng.cloud.gateway.security.anonymous-only-paths`）：优先级高于普通白名单 `exclude-paths`，命中后强制跳过主会话登录态与租户身份提取以隔离顺带携带的客户端 Cookie/Token，仅保留上游签名伙伴上下文并按开关签发内部零信任 `Same-Token`。
 _Avoid_: 全局匿名放行, 覆盖exclude-paths, 跳过全部安全头清洗
+
+**Dynamic Path-Scoped CORS**:
+面向多第三方前端接入的网关边缘响应式动态跨域治理机制：按请求路径与运行时注册的允许来源白名单异步校验跨站 `Origin` 并锁定权威 CORS 响应头（严禁通配来源与凭证并存），未命中策略或未注册扩展时平滑退让至网关静态全局 CORS 配置。
+_Avoid_: 全局放开CORS, 同步CorsSource, 通配Origin凭证

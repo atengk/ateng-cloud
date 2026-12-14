@@ -157,6 +157,18 @@ spring:
           uri: forward:/sample/cloud/gateway/crypto/stream/events
           predicates:
             - Path=/api/crypto/stream/events
+        - id: protocol-oidc-discovery
+          uri: forward:/sample/cloud/gateway/protocol/well-known/openid-configuration
+          predicates:
+            - Path=/.well-known/openid-configuration
+        - id: protocol-oauth2-token
+          uri: forward:/sample/cloud/gateway/protocol/oauth2/token
+          predicates:
+            - Path=/oauth2/token
+        - id: protocol-oauth2-userinfo
+          uri: forward:/sample/cloud/gateway/protocol/oauth2/userinfo
+          predicates:
+            - Path=/oauth2/userinfo
 
 ateng:
   cloud:
@@ -216,6 +228,9 @@ ateng:
         anonymous-only-paths:
           - "/api/auth/anonymous-screen"
           - "/sample/cloud/gateway/auth/anonymous-screen"
+          - "/.well-known/**"
+          - "/oauth2/**"
+          - "/sample/cloud/gateway/protocol/**"
         ip-blacklist:
           - "192.168.100.1"
           - "10.99.0.0/16"

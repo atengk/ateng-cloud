@@ -50,6 +50,9 @@ mvn spring-boot:run -pl ateng-cloud-samples/sample-cloud-gateway -Dspring-boot.r
 | **边缘混合加解密结算接口** | `GatewayCryptoController#checkout` | `POST /api/crypto/checkout` | `curl -X POST -H "Content-Type: application/json" -H "X-App-Id: app-mall" -H "X-Encrypt-Key: YOUR_ENCRYPTED_KEY" -H "X-Encrypt-Iv: YOUR_GCM_IV" -H "X-Key-Id: v1" -H "X-Encrypt-Alg: RSA_AES_GCM" -d '{"cipherText":"YOUR_CIPHERTEXT"}' "http://localhost:9000/api/crypto/checkout"` |
 | **SPA 会话密钥 GET 握手加密** | `GatewayCryptoController#spaProfile` | `GET /api/crypto/spa/profile` | `curl -H "X-Encrypt-Key: YOUR_ENCRYPTED_SESSION_KEY" "http://localhost:9000/api/crypto/spa/profile"` |
 | **加密路由下 SSE 流式直通** | `GatewayCryptoController#streamEvents` | `GET /api/crypto/stream/events` | `curl -N -H "Accept: text/event-stream" "http://localhost:9000/api/crypto/stream/events"` |
+| **OIDC 公开只读发现端点** | `GatewayOpenProtocolController#openidConfiguration` | `GET /.well-known/openid-configuration` | `curl -H "Origin: https://any-spa.example.com" "http://localhost:9000/.well-known/openid-configuration"` |
+| **OAuth2 令牌与表单直通** | `GatewayOpenProtocolController#issueToken` | `POST /oauth2/token` | `curl -X POST -H "Content-Type: application/x-www-form-urlencoded" -d "grant_type=authorization_code&client_id=spa-client-1&code=demo" "http://localhost:9000/oauth2/token"` |
+| **OAuth2 UserInfo 匿名隔离** | `GatewayOpenProtocolController#userinfo` | `GET /oauth2/userinfo` | `curl -H "Authorization: Bearer YOUR_ACCESS_TOKEN" "http://localhost:9000/oauth2/userinfo"` |
 | **2MB 载荷硬防爆探测** | `GatewaySecurityGuardController#payloadGuard` | `POST /api/security/payload-guard` | `curl -X POST -H "Content-Type: application/octet-stream" --data-binary "@test.bin" "http://localhost:9000/api/security/payload-guard"` |
 | **IP 黑白名单防卫探测** | `GatewaySecurityGuardController#ipGuard` | `GET /api/security/ip-guard` | `curl -H "X-Forwarded-For: 203.0.113.50" "http://localhost:9000/api/security/ip-guard"` |
 | **目录穿越与路径规范化** | `GatewaySecurityGuardController#pathGuard` | `GET /api/security/path-guard` | `curl "http://localhost:9000///api///security/path-guard"` |
@@ -71,6 +74,6 @@ mvn spring-boot:run -pl ateng-cloud-samples/sample-cloud-gateway -Dspring-boot.r
 mvn test -pl ateng-cloud-gateway,ateng-cloud-samples/sample-cloud-gateway -am -T 1C -nsu -B
 ```
 
-- 回归用例涵盖 `SampleGatewayHttpBoundaryE2EIntegrationTest`（真实 Netty 代理 `X-Trace-Id` 严格单值、2MB 边界与异常透传）、`SampleGatewayExceptionIntegrationTest`（短路异常响应单值 `X-Trace-Id` 及错误信封校验）与 `SampleGatewayWebSocketIntegrationTest`（WebSocket 握手短票据原子消费与身份注入、Query 参数与子协议 Bearer 剥离、`GatewayCryptoFilter` 绕行、租户锁定及 `1MB` 大帧配置与 200KB 代理穿透）。
+- 回归用例涵盖 `SampleGatewayHttpBoundaryE2EIntegrationTest`（真实 Netty 代理 `X-Trace-Id` 严格单值、2MB 边界与异常透传）、`SampleGatewayExceptionIntegrationTest`（短路异常响应单值 `X-Trace-Id` 及错误信封校验）、`SampleGatewayWebSocketIntegrationTest`（WebSocket 握手短票据原子消费与身份注入、Query 参数与子协议 Bearer 剥离、`GatewayCryptoFilter` 绕行、租户锁定及 `1MB` 大帧配置与 200KB 代理穿透）与 `SampleGatewayDynamicCorsAndProtocolIntegrationTest`（动态路径级 CORS 预检/拒止/公开只读剥离凭证、全局加解密与签名排除下 `form-urlencoded` 零污染透传及 `globalcors` 向后兼容）。
 
 > 详细原理机制、配置清单与扩展定制，请参阅核心 Starter 文档：[ateng-cloud-gateway README](../../ateng-cloud-gateway/README.md)。
