@@ -52,7 +52,7 @@ class GatewayMediaTypeUtilsTest {
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
                 MediaType.parseMediaType("IMAGE/PNG")));
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
-                MediaType.parseMediaType("Image/Webp; charset=binary")));
+                MediaType.parseMediaType("Image/Webp; q=0.9")));
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
                 MediaType.parseMediaType("APPLICATION/ZIP")));
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(

@@ -419,8 +419,8 @@ class DubboContextPropagationFilterTest {
         assertThat(LocaleContextHolder.getLocaleContext()).isNotNull();
         assertThat(LocaleContextHolder.getLocale()).isEqualTo(Locale.JAPAN);
 
-        // 异常路径同样必须精准恢复原线程 Locale.JAPAN
-        when(invoker.invoke(any())).thenThrow(new RuntimeException("boom"));
+        // 异常路径同样必须精准恢复原线程 Locale.JAPAN（使用 doThrow 避免 re-stub 触发前次 thenAnswer）
+        Mockito.doThrow(new RuntimeException("boom")).when(invoker).invoke(any());
         assertThatThrownBy(() -> filter.invoke(invoker, invocation))
                 .isInstanceOf(RuntimeException.class)
                 .hasMessage("boom");
