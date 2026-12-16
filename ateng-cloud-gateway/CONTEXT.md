@@ -49,7 +49,7 @@ _Avoid_: 真实IP解析, XFF解析, IP获取
 _Avoid_: 接口限流, 访问频率限制, 网关防刷
 
 **Streaming Passthrough**:
-对 SSE（`text/event-stream`）、分块传输编码及 WebSocket 长连接执行零中间缓冲、随到随推的原生流式直通转发机制。
+对 SSE（`text/event-stream`，含 `POST` 流式与代理防缓冲响应头自动补全）、分块传输编码及 WebSocket 长连接执行零中间缓冲、随到随推的原生流式直通转发机制。
 _Avoid_: 流式缓冲, 长连接转发, SSE代理
 
 **IP Guard SPI**:
@@ -69,7 +69,7 @@ _Avoid_: 路径穿越拦截, 路径清洗, URI规范化
 _Avoid_: 容错重试, 弹性重试机制, 失败轮询
 
 **Security Headers Hardening**:
-网关出站管道默认自动注入符合 OWASP 及等保合规规范的安全响应头（`X-Content-Type-Options`、`X-Frame-Options`、`X-XSS-Protection`、`HSTS` 等）的边界加固机制。
+网关出站管道默认自动注入符合 OWASP 及等保合规规范的安全响应头（`X-Content-Type-Options`、`X-Frame-Options`、`X-XSS-Protection`、`HSTS` 等），并对 `text/event-stream` SSE 响应自动补全代理防缓冲标头（`X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`）的边界加固机制。
 _Avoid_: 安全响应头, 响应头加固, 等保响应头
 
 **API Sign & Replay Defense**:

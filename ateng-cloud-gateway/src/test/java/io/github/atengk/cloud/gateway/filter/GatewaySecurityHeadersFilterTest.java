@@ -7,11 +7,14 @@ import io.github.atengk.cloud.gateway.properties.AtengGatewaySignProperties;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.web.server.WebFilterChain;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -187,5 +190,56 @@ public class GatewaySecurityHeadersFilterTest {
         assertTrue(exposed.contains(GatewayConstants.X_ENCRYPT_IV));
         assertTrue(exposed.contains(GatewayConstants.X_KEY_ID));
         assertTrue(exposed.contains(GatewayConstants.X_ENCRYPT_ALG));
+    }
+
+    @Test
+    @DisplayName("text/event-stream 流式响应自动补全防缓冲头，普通 JSON 不受影响，且不覆盖下游显式配置与支持关闭开关")
+    void testSseAntiBufferingHeadersAndRespectExplicitDownstreamHeaders() {
+        AtengGatewaySecurityHeadersProperties secProps = new AtengGatewaySecurityHeadersProperties();
+        GatewaySecurityHeadersFilter filter = new GatewaySecurityHeadersFilter(secProps);
+
+        // 1. text/event-stream;charset=UTF-8 流式写出自动注入 X-Accel-Buffering 与 Cache-Control
+        MockServerWebExchange sseExchange = MockServerWebExchange.from(MockServerHttpRequest.post("/api/chat/stream").build());
+        filter.filter(sseExchange, ex -> {
+            ex.getResponse().getHeaders().setContentType(MediaType.parseMediaType("text/event-stream;charset=UTF-8"));
+            return ex.getResponse().writeAndFlushWith(Flux.just(Flux.just(
+                    ex.getResponse().bufferFactory().wrap("data: token1\n\n".getBytes(StandardCharsets.UTF_8))
+            )));
+        }).block();
+        HttpHeaders sseHeaders = sseExchange.getResponse().getHeaders();
+        assertEquals("no", sseHeaders.getFirst("X-Accel-Buffering"));
+        assertEquals("no-cache, no-transform", sseHeaders.getFirst(HttpHeaders.CACHE_CONTROL));
+
+        // 2. 普通 application/json 响应不得注入 SSE 防缓冲头
+        MockServerWebExchange jsonExchange = MockServerWebExchange.from(MockServerHttpRequest.post("/api/chat/sync").build());
+        filter.filter(jsonExchange, ex -> {
+            ex.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
+            return ex.getResponse().setComplete();
+        }).block();
+        assertNull(jsonExchange.getResponse().getHeaders().getFirst("X-Accel-Buffering"));
+        assertNull(jsonExchange.getResponse().getHeaders().getFirst(HttpHeaders.CACHE_CONTROL));
+
+        // 3. 下游已显式设置 X-Accel-Buffering / Cache-Control 时不得覆盖
+        MockServerWebExchange customExchange = MockServerWebExchange.from(MockServerHttpRequest.get("/api/chat/custom-sse").build());
+        filter.filter(customExchange, ex -> {
+            ex.getResponse().getHeaders().setContentType(MediaType.TEXT_EVENT_STREAM);
+            ex.getResponse().getHeaders().set("X-Accel-Buffering", "yes");
+            ex.getResponse().getHeaders().set(HttpHeaders.CACHE_CONTROL, "private, no-store");
+            return ex.getResponse().setComplete();
+        }).block();
+        assertEquals("yes", customExchange.getResponse().getHeaders().getFirst("X-Accel-Buffering"));
+        assertEquals("private, no-store", customExchange.getResponse().getHeaders().getFirst(HttpHeaders.CACHE_CONTROL));
+
+        // 4. 关闭 sseAntiBufferingEnabled 后不再补全防缓冲头
+        AtengGatewaySecurityHeadersProperties disabledSseProps = new AtengGatewaySecurityHeadersProperties();
+        disabledSseProps.setSseAntiBufferingEnabled(false);
+        GatewaySecurityHeadersFilter disabledFilter = new GatewaySecurityHeadersFilter(disabledSseProps);
+        MockServerWebExchange offExchange = MockServerWebExchange.from(MockServerHttpRequest.post("/api/chat/stream").build());
+        disabledFilter.filter(offExchange, ex -> {
+            ex.getResponse().getHeaders().setContentType(MediaType.TEXT_EVENT_STREAM);
+            return ex.getResponse().setComplete();
+        }).block();
+        assertNull(offExchange.getResponse().getHeaders().getFirst("X-Accel-Buffering"));
+        assertNull(offExchange.getResponse().getHeaders().getFirst(HttpHeaders.CACHE_CONTROL));
     }
 }

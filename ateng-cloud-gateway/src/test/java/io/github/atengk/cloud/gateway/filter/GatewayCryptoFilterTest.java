@@ -781,6 +781,77 @@ class GatewayCryptoFilterTest {
         assertEquals("{\"ok\":true}", new String(decryptedResp, StandardCharsets.UTF_8));
     }
 
+    @Test
+    @DisplayName("POST SSE 契约: 入站加密 POST 请求解密后对 text/event-stream 实时分片透传，前置失败返回 JSON 429")
+    void shouldSupportPostSseWithDecryptedRequestBodyAndJsonErrorFallback() throws Exception {
+        KeyPair serverKp = RsaUtil.generateKeyPair();
+        KeyPair clientKp = RsaUtil.generateKeyPair();
+        AtengGatewayCryptoProperties props = baseProperties(serverKp, clientKp);
+        props.setRequired(true);
+        props.setMaxBodySize(DataSize.ofBytes(256));
+        GatewayCryptoFilter filter = createFilter(props);
+
+        // 1. 加密 POST JSON 请求体 -> 解密还原后下游实时吐出多段 text/event-stream 分片
+        String plainPrompt = "{\"prompt\":\"hello llm\",\"stream\":true}";
+        GatewayCipherResult reqEnc = rsaCipher.encrypt(
+                plainPrompt.getBytes(StandardCharsets.UTF_8),
+                RsaUtil.encodePublicKeyBase64(serverKp.getPublic()),
+                null);
+        String envelopeReq = objectMapper.writeValueAsString(
+                new GatewayEncryptedPayload(Base64.getEncoder().encodeToString(reqEnc.cipherBytes())));
+
+        MockServerWebExchange postSseEx = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/crypto/chat/stream")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.TEXT_EVENT_STREAM)
+                        .header(GatewayConstants.X_ENCRYPT_KEY, reqEnc.encryptedKey())
+                        .header(GatewayConstants.X_ENCRYPT_IV, reqEnc.iv())
+                        .body(envelopeReq));
+
+        AtomicReference<String> downstreamPrompt = new AtomicReference<>();
+        filter.filter(postSseEx, ex -> DataBufferUtils.join(ex.getRequest().getBody())
+                .flatMap(buf -> {
+                    byte[] bytes = new byte[buf.readableByteCount()];
+                    buf.read(bytes);
+                    DataBufferUtils.release(buf);
+                    downstreamPrompt.set(new String(bytes, StandardCharsets.UTF_8));
+                    ex.getResponse().setStatusCode(HttpStatus.OK);
+                    ex.getResponse().getHeaders().setContentType(MediaType.TEXT_EVENT_STREAM);
+                    return ex.getResponse().writeAndFlushWith(Flux.just(
+                            Flux.just(ex.getResponse().bufferFactory().wrap("data: chunk-1\n\n".getBytes(StandardCharsets.UTF_8))),
+                            Flux.just(ex.getResponse().bufferFactory().wrap("data: chunk-2\n\n".getBytes(StandardCharsets.UTF_8)))
+                    ));
+                })).block();
+
+        assertEquals(plainPrompt, downstreamPrompt.get());
+        assertEquals(HttpStatus.OK, postSseEx.getResponse().getStatusCode());
+        assertEquals(MediaType.TEXT_EVENT_STREAM, postSseEx.getResponse().getHeaders().getContentType());
+        assertFalse(postSseEx.getResponse().getHeaders().containsKey(GatewayConstants.X_ENCRYPT_KEY));
+        assertFalse(postSseEx.getResponse().getHeaders().containsKey(GatewayConstants.X_ENCRYPT_IV));
+        assertEquals("data: chunk-1\n\ndata: chunk-2\n\n", postSseEx.getResponse().getBodyAsString().block());
+
+        // 2. 加密 POST 请求下游校验失败直接返回 429 JSON（encryptError=false 时明文回落）
+        MockServerWebExchange errJsonEx = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/crypto/chat/stream")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.TEXT_EVENT_STREAM)
+                        .header(GatewayConstants.X_ENCRYPT_KEY, reqEnc.encryptedKey())
+                        .header(GatewayConstants.X_ENCRYPT_IV, reqEnc.iv())
+                        .body(envelopeReq));
+        String errBody = "{\"code\":429,\"msg\":\"rate limited\"}";
+        filter.filter(errJsonEx, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
+            ex.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
+            return ex.getResponse().writeWith(Mono.just(
+                    ex.getResponse().bufferFactory().wrap(errBody.getBytes(StandardCharsets.UTF_8))));
+        }).block();
+
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, errJsonEx.getResponse().getStatusCode());
+        assertEquals(MediaType.APPLICATION_JSON, errJsonEx.getResponse().getHeaders().getContentType());
+        assertFalse(errJsonEx.getResponse().getHeaders().containsKey(GatewayConstants.X_ENCRYPT_KEY));
+        assertEquals(errBody, errJsonEx.getResponse().getBodyAsString().block());
+    }
+
     private static byte[] createBinaryPayload(byte[] magicHeader, int totalLength) {
         byte[] payload = new byte[totalLength];
         System.arraycopy(magicHeader, 0, payload, 0, Math.min(magicHeader.length, totalLength));

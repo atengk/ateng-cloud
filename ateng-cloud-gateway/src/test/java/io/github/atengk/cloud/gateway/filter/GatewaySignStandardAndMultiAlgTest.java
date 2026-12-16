@@ -677,6 +677,83 @@ class GatewaySignStandardAndMultiAlgTest {
         assertTrue(HmacUtil.verifyBase64(hmacBase64(outCanonical, "office-stream-secret"), respSig));
     }
 
+    @Test
+    @DisplayName("POST SSE 契约: STANDARD 验签通过后实时零缓冲透传 text/event-stream 分片，下游失败返回 JSON 400")
+    void testPostSseContractWithSignatureGuardAndJsonErrorFallback() {
+        AtengGatewaySignProperties props = new AtengGatewaySignProperties();
+        props.setEnabled(true);
+        props.setCanonicalMode(GatewaySignCanonicalMode.STANDARD);
+        props.setAlgorithm(GatewaySignAlgorithm.HMAC_SHA256);
+        props.setSignResponse(true);
+        props.setMaxBodySize(org.springframework.util.unit.DataSize.ofBytes(256));
+        props.setSecretKey("post-sse-secret");
+        GatewaySignGuardFilter filter = createFilter(props);
+
+        // 1. 合法签名 POST 请求体 -> 下游流式返回超限长度 text/event-stream，不缓冲、不加签响应头
+        String reqBody = "{\"prompt\":\"stream please\"}";
+        String ts1 = String.valueOf(System.currentTimeMillis());
+        String nonce1 = "post-sse-1";
+        String canonical1 = GatewaySignCanonicalUtil.buildStandardRequestCanonicalString(
+                "POST", "/api/open/chat/stream", ts1, nonce1, null, DigestUtil.sha256Hex(reqBody));
+        MockServerWebExchange sseEx = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/open/chat/stream")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.TEXT_EVENT_STREAM)
+                        .header(GatewayConstants.X_APP_ID, "app-sse")
+                        .header(GatewayConstants.X_TIMESTAMP, ts1)
+                        .header(GatewayConstants.X_NONCE, nonce1)
+                        .header(GatewayConstants.X_SIGNATURE, hmacBase64(canonical1, "post-sse-secret"))
+                        .body(reqBody));
+
+        String chunkA = "data: " + "A".repeat(160) + "\n\n";
+        String chunkB = "data: " + "B".repeat(160) + "\n\n";
+        AtomicReference<String> downstreamReq = new AtomicReference<>();
+        filter.filter(sseEx, ex -> DataBufferUtils.join(ex.getRequest().getBody())
+                .flatMap(buf -> {
+                    byte[] bytes = new byte[buf.readableByteCount()];
+                    buf.read(bytes);
+                    DataBufferUtils.release(buf);
+                    downstreamReq.set(new String(bytes, StandardCharsets.UTF_8));
+                    ex.getResponse().setStatusCode(HttpStatus.OK);
+                    ex.getResponse().getHeaders().setContentType(MediaType.TEXT_EVENT_STREAM);
+                    return ex.getResponse().writeAndFlushWith(Flux.just(
+                            Flux.just(ex.getResponse().bufferFactory().wrap(chunkA.getBytes(StandardCharsets.UTF_8))),
+                            Flux.just(ex.getResponse().bufferFactory().wrap(chunkB.getBytes(StandardCharsets.UTF_8)))
+                    ));
+                })).block();
+
+        assertEquals(reqBody, downstreamReq.get());
+        assertEquals(HttpStatus.OK, sseEx.getResponse().getStatusCode());
+        assertNull(sseEx.getResponse().getHeaders().getFirst(GatewayConstants.X_SIGNATURE));
+        assertEquals(chunkA + chunkB, new String(readAllResponseBytes(sseEx), StandardCharsets.UTF_8));
+
+        // 2. 下游前置校验失败返回 400 JSON Result（signErrorResponse=false 时跳过响应加签并透传 JSON）
+        String ts2 = String.valueOf(System.currentTimeMillis());
+        String nonce2 = "post-sse-2";
+        String canonical2 = GatewaySignCanonicalUtil.buildStandardRequestCanonicalString(
+                "POST", "/api/open/chat/stream", ts2, nonce2, null, DigestUtil.sha256Hex(reqBody));
+        MockServerWebExchange errEx = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/api/open/chat/stream")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.TEXT_EVENT_STREAM)
+                        .header(GatewayConstants.X_APP_ID, "app-sse")
+                        .header(GatewayConstants.X_TIMESTAMP, ts2)
+                        .header(GatewayConstants.X_NONCE, nonce2)
+                        .header(GatewayConstants.X_SIGNATURE, hmacBase64(canonical2, "post-sse-secret"))
+                        .body(reqBody));
+        String jsonErr = "{\"code\":400,\"msg\":\"invalid prompt\"}";
+        filter.filter(errEx, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.BAD_REQUEST);
+            ex.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
+            return ex.getResponse().writeWith(Mono.just(
+                    ex.getResponse().bufferFactory().wrap(jsonErr.getBytes(StandardCharsets.UTF_8))));
+        }).block();
+
+        assertEquals(HttpStatus.BAD_REQUEST, errEx.getResponse().getStatusCode());
+        assertNull(errEx.getResponse().getHeaders().getFirst(GatewayConstants.X_SIGNATURE));
+        assertEquals(jsonErr, new String(readAllResponseBytes(errEx), StandardCharsets.UTF_8));
+    }
+
     private static byte[] readAllResponseBytes(MockServerWebExchange exchange) {
         return DataBufferUtils.join(exchange.getResponse().getBody())
                 .map(buf -> {

@@ -6,6 +6,7 @@ import io.github.atengk.cloud.gateway.properties.AtengGatewaySecurityHeadersProp
 import io.github.atengk.cloud.gateway.properties.AtengGatewaySignProperties;
 import org.springframework.core.Ordered;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.util.StringUtils;
 import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilter;
@@ -24,12 +25,17 @@ import java.util.Map;
  * 1. 响应出站自动注入 X-Content-Type-Options、X-Frame-Options、X-XSS-Protection、HSTS 与 Referrer-Policy；
  * 2. 自动对 Access-Control-Allow-Origin 与 Access-Control-Allow-Credentials 执行去重，保留首项以杜绝浏览器 CORS 冲突阻断；
  * 3. 在跨域请求生效时自动将已写出的签名/加密响应头（如 {@code X-Signature}、{@code X-Encrypt-Key} 等）增量合并至
- *    {@code Access-Control-Expose-Headers}，确保前端浏览器 JS 可直接读取密码信封标头。</p>
+ *    {@code Access-Control-Expose-Headers}，确保前端浏览器 JS 可直接读取密码信封标头；
+ * 4. 对 {@code text/event-stream} SSE 流式响应自动补全反向代理防缓冲响应头（{@code X-Accel-Buffering: no} 与
+ *    {@code Cache-Control: no-cache, no-transform}），不覆盖下游显式配置。</p>
  *
  * @author Ateng
  * @since 2026-10-28
  */
 public class GatewaySecurityHeadersFilter implements WebFilter, Ordered {
+
+    private static final String HEADER_X_ACCEL_BUFFERING = "X-Accel-Buffering";
+    private static final String SSE_CACHE_CONTROL = "no-cache, no-transform";
 
     private final AtengGatewaySecurityHeadersProperties properties;
     private final AtengGatewaySignProperties signProperties;
@@ -93,6 +99,17 @@ public class GatewaySecurityHeadersFilter implements WebFilter, Ordered {
 
             // 7. 跨域生效时自动向 Access-Control-Expose-Headers 增量暴露签名与加解密响应头
             appendSecurityExposeHeadersIfCorsActive(headers);
+
+            // 8. SSE 流式响应自动补全反向代理防缓冲标头（不覆盖下游显式设置）
+            if (properties.isSseAntiBufferingEnabled()
+                    && MediaType.TEXT_EVENT_STREAM.isCompatibleWith(headers.getContentType())) {
+                if (!headers.containsKey(HEADER_X_ACCEL_BUFFERING)) {
+                    headers.set(HEADER_X_ACCEL_BUFFERING, "no");
+                }
+                if (!headers.containsKey(HttpHeaders.CACHE_CONTROL)) {
+                    headers.set(HttpHeaders.CACHE_CONTROL, SSE_CACHE_CONTROL);
+                }
+            }
 
             return Mono.empty();
         });

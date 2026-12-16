@@ -21,7 +21,7 @@
 | `AtengGatewayCryptoAutoConfiguration` | 混合加解密装配 | `@AutoConfigureAfter(AtengGatewayAutoConfiguration)` | 注册 `RSA_AES_GCM`/`SM2_SM4_GCM` 引擎、多版本密钥提供者与 `GatewayCryptoFilter` | `crypto.enabled=true`（默认关闭） |
 | `AtengGatewayEnvironmentPostProcessor` | 环境后置处理器 | `LOWEST_PRECEDENCE` | 注入 `spring.cloud.loadbalancer.cache.ttl=3s`、`zone` 映射、Nacos 负载解耦标记及 `websocket.*` 到 `spring.cloud.gateway.httpclient.websocket.*` 代理参数映射 | `EnvironmentPostProcessor.imports` 自动加载 |
 | `GatewayGlobalExceptionHandler` | 全局异常处理器 | `@Order(-2)` (`-2`) | 统一拦截网络、路由、Sentinel、Sa-Token 与 `BusinessException`，转译状态对齐的 `Result<Void>` JSON | `@ConditionalOnMissingBean` |
-| `GatewaySecurityHeadersFilter` | 响应式 `WebFilter` | `ORDER_SECURITY_HEADERS` (`HIGHEST_PRECEDENCE` = `-2147483648`) | 注入 OWASP 等保三级安全响应头、去重重复 CORS 头，并在跨域生效时自动增量追加签名/加密头至 `Access-Control-Expose-Headers` | `security-headers.enabled=true`（默认开启） |
+| `GatewaySecurityHeadersFilter` | 响应式 `WebFilter` | `ORDER_SECURITY_HEADERS` (`HIGHEST_PRECEDENCE` = `-2147483648`) | 注入 OWASP 等保三级安全响应头、去重重复 CORS 头、在跨域生效时自动增量追加签名/加密头至 `Access-Control-Expose-Headers`，并为 `text/event-stream` 自动补全防缓冲响应头 | `security-headers.enabled=true`（默认开启） |
 | `GatewayPathValidationFilter` | `GlobalFilter` | `ORDER_PATH_VALIDATION` (`HIGHEST_PRECEDENCE + 1` = `-2147483647`) | 折叠多重斜杠并校验 URI，拦截 `..`、`%2e%2e` 与空字节目录穿越攻击直接 400 阻断 | `security.path-validation-enabled=true`（默认开启） |
 | `GatewayTraceFilter` | `GlobalFilter` | `ORDER_TRACE` (`HIGHEST_PRECEDENCE + 2` = `-2147483646`) | 提取并校验入站 `X-Trace-Id` / W3C `traceparent`（非空、长度 `<= 64`、安全字符集 `[a-zA-Z0-9\-_.:]`），非法值丢弃并兜底生成 32 位无横杠 UUID，绑定 Reactor `ContextView` 并在 `beforeCommit` 阶段无条件单值归一响应头（消除与下游服务双写叠加及断链） | `security.trace-enabled=true`（默认开启） |
 | `GatewayHeaderSanitizeFilter` | `GlobalFilter` | `ORDER_HEADER_SANITIZE` (`HIGHEST_PRECEDENCE + 3` = `-2147483645`) | 物理剥离公网伪造的 `X-User-Id`、`X-Tenant-Id`、`Same-Token`、`TX_XID`、`X-Traffic-*` 及开放签名受信透传头等内部敏感标头（保留入站签名凭据头） | `security.header-sanitize-enabled=true`（默认开启） |
@@ -129,6 +129,7 @@
 | `ateng.cloud.gateway.security-headers.xss-protection` | `String` | `1; mode=block` | 浏览器 XSS 过滤阻断 `X-XSS-Protection` 标头值 |
 | `ateng.cloud.gateway.security-headers.hsts` | `String` | `max-age=31536000; includeSubDomains` | 强制安全传输 `Strict-Transport-Security` 标头值 |
 | `ateng.cloud.gateway.security-headers.referrer-policy` | `String` | `strict-origin-when-cross-origin` | 来源跳转策略 `Referrer-Policy` 标头值 |
+| `ateng.cloud.gateway.security-headers.sse-anti-buffering-enabled` | `boolean` | `true` | 是否为 `text/event-stream` 流式响应自动补全 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`（不覆盖下游显式设置） |
 | `ateng.cloud.gateway.dynamic-route.enabled` | `boolean` | `true` | 是否启用 Nacos 与主配置双轨动态路由热更监听 |
 | `ateng.cloud.gateway.dynamic-route.data-id` | `String` | `gateway-routes.json` | 独立动态路由配置在 Nacos 中的 Data ID |
 | `ateng.cloud.gateway.dynamic-route.group` | `String` | `DEFAULT_GROUP` | 独立动态路由配置在 Nacos 中的配置分组 Group |
@@ -561,6 +562,7 @@ ateng:
         xss-protection: "1; mode=block"
         hsts: "max-age=31536000; includeSubDomains"
         referrer-policy: strict-origin-when-cross-origin
+        sse-anti-buffering-enabled: true
 ```
 
 **② 真实 Sample 场景 Java 代码（摘自 `sample-cloud-gateway` `GatewaySecurityGuardController` 与 `SampleGatewayStandardSignIntegrationTest`）**：
@@ -1146,7 +1148,7 @@ public Flux<ServerSentEvent<String>> orderEvents() {
 
 **③ 核心机制与微服务边界防御说明**：
 
-- **零中间缓冲流式穿透**：WebFlux 与 Netty 原生支持 `text/event-stream`（SSE）与 `ws://`/`wss://` 长连接双向透传，避免缓冲区积压导致 AI 对话或物流推送卡顿。
+- **零中间缓冲流式穿透与反代防缓冲头自动补全**：WebFlux 与 Netty 原生支持 `GET`/`POST` `text/event-stream`（SSE）与 `ws://`/`wss://` 长连接双向透传；`GatewaySecurityHeadersFilter` 在 `sse-anti-buffering-enabled=true`（默认开启）下检测到 `Content-Type` 兼容 `text/event-stream` 时，自动补全 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`（不覆盖下游已显式配置的值），防止前置 Nginx/Ingress/SLB 输出缓冲导致前端长时卡顿。
 - **文档路径与身份认证解耦**：`/docs/**`、`/v3/api-docs/**` 与 Swagger UI 资源已从 Sa-Token 鉴权链剥离，完全交由 `OpenApiGuardFilter` 依据环境策略独立执行 `DISABLED`（生产一键 404 关停）、`BASIC`（标准 HTTP 401 质询挑战）、`SA_TOKEN`（管理员角色/权限校验）或 `PUBLIC`（仅限本地/内网开发环境）守护。
 
 ---
@@ -1389,6 +1391,7 @@ ateng:
         xss-protection: "1; mode=block"
         hsts: "max-age=31536000; includeSubDomains"
         referrer-policy: strict-origin-when-cross-origin
+        sse-anti-buffering-enabled: true
       dynamic-route:
         enabled: true
         data-id: gateway-routes.json

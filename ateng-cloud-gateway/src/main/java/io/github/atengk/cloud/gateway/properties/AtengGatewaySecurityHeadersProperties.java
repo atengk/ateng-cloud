@@ -38,6 +38,12 @@ public class AtengGatewaySecurityHeadersProperties {
      */
     private String referrerPolicy = "strict-origin-when-cross-origin";
 
+    /**
+     * 是否为 {@code text/event-stream} SSE 流式响应自动补全反向代理防缓冲标头
+     * ({@code X-Accel-Buffering: no} 与 {@code Cache-Control: no-cache, no-transform})，默认 true
+     */
+    private boolean sseAntiBufferingEnabled = true;
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -84,5 +90,13 @@ public class AtengGatewaySecurityHeadersProperties {
 
     public void setReferrerPolicy(String referrerPolicy) {
         this.referrerPolicy = referrerPolicy;
+    }
+
+    public boolean isSseAntiBufferingEnabled() {
+        return sseAntiBufferingEnabled;
+    }
+
+    public void setSseAntiBufferingEnabled(boolean sseAntiBufferingEnabled) {
+        this.sseAntiBufferingEnabled = sseAntiBufferingEnabled;
     }
 }

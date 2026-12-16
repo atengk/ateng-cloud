@@ -6,6 +6,7 @@ import io.github.atengk.cloud.sample.gateway.model.SecureCheckoutDTO;
 import io.github.atengk.cloud.sample.gateway.model.SecureCheckoutVO;
 import io.github.atengk.cloud.sample.gateway.model.SpaProfileVO;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.codec.ServerSentEvent;
@@ -76,6 +77,35 @@ public class GatewayCryptoController {
                 ServerSentEvent.<String>builder().id("1").data("crypto-sse-bypass-1").build(),
                 ServerSentEvent.<String>builder().id("2").data("crypto-sse-bypass-2").build()
         );
+    }
+
+    /**
+     * POST SSE 流式对话场景放行与 JSON 错误回落验证
+     *
+     * @param bodyMono 可选请求体 DTO（解密后透传）
+     * @return SSE 事件流或 429 JSON 错误
+     */
+    @PostMapping(value = "/stream/events")
+    public Mono<ResponseEntity<Object>> postStreamEvents(
+            @RequestBody(required = false) Mono<SecureCheckoutDTO> bodyMono) {
+        Mono<SecureCheckoutDTO> safeBody = bodyMono != null ? bodyMono : Mono.empty();
+        return safeBody
+                .defaultIfEmpty(new SecureCheckoutDTO("CHAT-DEFAULT", 0L, null))
+                .map(dto -> {
+                    if ("BLOCK_429".equals(dto.getOrderNo())) {
+                        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .body(Result.fail(429, "触发流式对话限流"));
+                    }
+                    String tag = dto.getOrderNo() != null ? dto.getOrderNo() : "CHAT-DEFAULT";
+                    Flux<ServerSentEvent<String>> events = Flux.just(
+                            ServerSentEvent.<String>builder().id("1").data("post-sse-" + tag + "-1").build(),
+                            ServerSentEvent.<String>builder().id("2").data("post-sse-" + tag + "-2").build()
+                    );
+                    return ResponseEntity.ok()
+                            .contentType(MediaType.TEXT_EVENT_STREAM)
+                            .body(events);
+                });
     }
 
     /**

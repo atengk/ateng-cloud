@@ -187,10 +187,59 @@ class SampleGatewayCryptoIntegrationTest {
                     .accept(MediaType.TEXT_EVENT_STREAM)
                     .exchange()
                     .expectStatus().isOk()
+                    .expectHeader().valueEquals("X-Accel-Buffering", "no")
+                    .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-cache, no-transform")
                     .expectBody(String.class)
                     .returnResult();
             assertFalse(sseResult.getResponseHeaders().containsKey(GatewayConstants.X_ENCRYPT_KEY));
             assertTrue(sseResult.getResponseBody().contains("crypto-sse-bypass-1"));
+
+            // POST SSE 携带加密请求体 -> 网关解密请求体并透传 SSE 分片流，自动补全防缓冲头
+            String postSsePlain = "{\"orderNo\":\"CHAT-RSA-1\",\"amountCents\":1,\"remark\":\"sse\"}";
+            GatewayCipherResult postSseEnc = RSA_CIPHER.encrypt(
+                    postSsePlain.getBytes(StandardCharsets.UTF_8),
+                    RsaUtil.encodePublicKeyBase64(SERVER_KP.getPublic()),
+                    null);
+            String postSseEnvelope = OBJECT_MAPPER.writeValueAsString(
+                    new GatewayEncryptedPayload(Base64.getEncoder().encodeToString(postSseEnc.cipherBytes())));
+
+            EntityExchangeResult<String> postSseResult = webTestClient.post()
+                    .uri("/api/crypto/stream/events")
+                    .header(GatewayConstants.X_ENCRYPT_KEY, postSseEnc.encryptedKey())
+                    .header(GatewayConstants.X_ENCRYPT_IV, postSseEnc.iv())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .accept(MediaType.TEXT_EVENT_STREAM)
+                    .bodyValue(postSseEnvelope)
+                    .exchange()
+                    .expectStatus().isOk()
+                    .expectHeader().valueEquals("X-Accel-Buffering", "no")
+                    .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-cache, no-transform")
+                    .expectHeader().doesNotExist(GatewayConstants.X_ENCRYPT_KEY)
+                    .expectBody(String.class)
+                    .returnResult();
+            assertTrue(postSseResult.getResponseBody().contains("post-sse-CHAT-RSA-1-1"));
+
+            // POST SSE 下游触发 429 JSON 错误回落（不注入 X-Accel-Buffering）
+            String blockPlain = "{\"orderNo\":\"BLOCK_429\",\"amountCents\":1,\"remark\":\"limit\"}";
+            GatewayCipherResult blockEnc = RSA_CIPHER.encrypt(
+                    blockPlain.getBytes(StandardCharsets.UTF_8),
+                    RsaUtil.encodePublicKeyBase64(SERVER_KP.getPublic()),
+                    null);
+            String blockEnvelope = OBJECT_MAPPER.writeValueAsString(
+                    new GatewayEncryptedPayload(Base64.getEncoder().encodeToString(blockEnc.cipherBytes())));
+
+            webTestClient.post()
+                    .uri("/api/crypto/stream/events")
+                    .header(GatewayConstants.X_ENCRYPT_KEY, blockEnc.encryptedKey())
+                    .header(GatewayConstants.X_ENCRYPT_IV, blockEnc.iv())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .accept(MediaType.TEXT_EVENT_STREAM)
+                    .bodyValue(blockEnvelope)
+                    .exchange()
+                    .expectStatus().isEqualTo(HttpStatus.TOO_MANY_REQUESTS)
+                    .expectHeader().doesNotExist("X-Accel-Buffering")
+                    .expectBody()
+                    .jsonPath("$.code").isEqualTo(429);
 
             // inline image/png 静态图像预览穿透加密网关零改写透传原始字节
             EntityExchangeResult<byte[]> imgResult = webTestClient.get()
@@ -456,6 +505,43 @@ class SampleGatewayCryptoIntegrationTest {
                     .expectStatus().isBadRequest()
                     .expectBody()
                     .jsonPath("$.code").isEqualTo(400);
+
+            // Encrypt-then-Sign 链路下 POST SSE（外层签密文、内层 SM2+AAD 解密请求体、响应流式透传且自动补全防缓冲头）
+            String ssePlain = "{\"orderNo\":\"CHAT-ETS-1\",\"amountCents\":1,\"remark\":\"ets-sse\"}";
+            GatewayCipherResult sseEncV1 = SM2_CIPHER.encrypt(
+                    ssePlain.getBytes(StandardCharsets.UTF_8),
+                    SERVER_CRYPTO_V1.publicKeyBase64(),
+                    aadV1);
+            String sseCipherBody = OBJECT_MAPPER.writeValueAsString(
+                    new GatewayEncryptedPayload(Base64.getEncoder().encodeToString(sseEncV1.cipherBytes())));
+            String nonceSse = "sm2-ets-sse-" + System.nanoTime();
+            String canonicalSse = "POST\n/api/crypto/stream/events\n" + ts + "\n" + nonceSse + "\n\n"
+                    + DigestUtil.sha256Hex(sseCipherBody);
+            String sigSse = RsaUtil.signSha256Base64(
+                    canonicalSse, RsaUtil.encodePrivateKeyBase64(CLIENT_SIGN_KP.getPrivate()));
+
+            EntityExchangeResult<String> etsSseResult = webTestClient.post()
+                    .uri("/api/crypto/stream/events")
+                    .header(GatewayConstants.X_APP_ID, "partner-crypto")
+                    .header(GatewayConstants.X_TIMESTAMP, ts)
+                    .header(GatewayConstants.X_NONCE, nonceSse)
+                    .header(GatewayConstants.X_SIGNATURE, sigSse)
+                    .header(GatewayConstants.X_ENCRYPT_KEY, sseEncV1.encryptedKey())
+                    .header(GatewayConstants.X_ENCRYPT_IV, sseEncV1.iv())
+                    .header(GatewayConstants.X_KEY_ID, "v1")
+                    .header(GatewayConstants.X_ENCRYPT_ALG, "SM2_SM4_GCM")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .accept(MediaType.TEXT_EVENT_STREAM)
+                    .bodyValue(sseCipherBody)
+                    .exchange()
+                    .expectStatus().isOk()
+                    .expectHeader().valueEquals("X-Accel-Buffering", "no")
+                    .expectHeader().valueEquals(HttpHeaders.CACHE_CONTROL, "no-cache, no-transform")
+                    .expectHeader().doesNotExist(GatewayConstants.X_SIGNATURE)
+                    .expectHeader().doesNotExist(GatewayConstants.X_ENCRYPT_KEY)
+                    .expectBody(String.class)
+                    .returnResult();
+            assertTrue(etsSseResult.getResponseBody().contains("post-sse-CHAT-ETS-1-1"));
         }
     }
 }

@@ -67,7 +67,7 @@
 
 11. **路由级弹性超时防级联死锁与流式协议无感穿透 (Timeouts & Streaming Passthrough)**：
     - 设定生产超时双阶基线（默认 `connect-timeout: 3s`, `response-timeout: 10s`），支持在路由元数据中按服务独立放宽；
-    - 对 SSE（`text/event-stream`）与分块传输严格执行流式零缓冲转发（Streaming Passthrough），原生支持 `ws://` 与 `wss://` 长连接握手与双向心跳透传。
+    - 对 SSE（`text/event-stream`）与分块传输严格执行流式零缓冲转发（Streaming Passthrough），配合 `GatewaySecurityHeadersFilter` 为 `text/event-stream` 自动补全 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform` 反向代理防缓冲头（不覆盖下游显式设置），原生支持 `ws://` 与 `wss://` 长连接握手与双向心跳透传。
 
 12. **动态 IP 黑白名单多级防御 SPI (IP Guard SPI)**：
     - 提供 `GatewayIpFilter`，支持配置 IP/CIDR 黑名单（直接 403 熔断）与白名单；
@@ -92,7 +92,7 @@
 
 17. **等保三级与 OWASP 安全响应头强化 (Security Headers Hardening)**：
     - 出站管道默认装配 `GatewaySecurityHeadersFilter`（支持一键开闭与定制，配置收敛于顶层 `ateng.cloud.gateway.security-headers.*`）；
-    - 自动注入 `X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`X-XSS-Protection: 1; mode=block`、`Strict-Transport-Security` 及 `Referrer-Policy`，满足金融政企等保三级安全合规。
+    - 自动注入 `X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`X-XSS-Protection: 1; mode=block`、`Strict-Transport-Security` 及 `Referrer-Policy`（并对 `text/event-stream` 响应按 `sse-anti-buffering-enabled=true` 自动补全 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`），满足金融政企等保三级安全合规与大模型流式推流体验。
 
 18. **开放接口防篡改签名与有界 Nonce 防重放防线 SPI (API Sign & Bounded Nonce Replay Defense SPI)**：
     - 提供可选的 `GatewaySignGuardFilter`，针对开放路由实施时间戳（Timestamp）时钟偏差校验、Nonce 唯一性防重放及 HMAC-SHA256 签名防篡改校验；
