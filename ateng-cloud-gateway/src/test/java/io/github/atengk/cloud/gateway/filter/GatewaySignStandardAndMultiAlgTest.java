@@ -353,6 +353,89 @@ class GatewaySignStandardAndMultiAlgTest {
     }
 
     @Test
+    @DisplayName("开启 signResponse 时跳过 304 NOT_MODIFIED、204 NO_CONTENT、1xx 与 HEAD 响应并完整保留 ETag/Cache-Control")
+    void testOutboundSignSkips304NotModified204NoContent1xxAndHead() {
+        AtengGatewaySignProperties props = new AtengGatewaySignProperties();
+        props.setEnabled(true);
+        props.setCanonicalMode(GatewaySignCanonicalMode.STANDARD);
+        props.setAlgorithm(GatewaySignAlgorithm.HMAC_SHA256);
+        props.setSignResponse(true);
+        props.setSecretKey("cache-skip-secret");
+
+        GatewaySignGuardFilter filter = createFilter(props);
+
+        // 1. 304 NOT_MODIFIED (setComplete 与 writeWith(Mono.empty()) 两种路径均跳过加签且完整透传 ETag/Cache-Control)
+        String ts304 = String.valueOf(System.currentTimeMillis());
+        MockServerWebExchange ex304 = createSignedGetExchange("/api/open/cache", "app-cache", ts304, "n-304-a", "cache-skip-secret");
+        filter.filter(ex304, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.NOT_MODIFIED);
+            ex.getResponse().getHeaders().setETag("\"etag-v1\"");
+            ex.getResponse().getHeaders().setCacheControl("max-age=60, must-revalidate");
+            return ex.getResponse().setComplete();
+        }).block();
+        assertEquals(HttpStatus.NOT_MODIFIED, ex304.getResponse().getStatusCode());
+        assertEquals("\"etag-v1\"", ex304.getResponse().getHeaders().getETag());
+        assertEquals("max-age=60, must-revalidate", ex304.getResponse().getHeaders().getCacheControl());
+        assertNull(ex304.getResponse().getHeaders().getFirst(GatewayConstants.X_SIGNATURE));
+        assertNull(ex304.getResponse().getHeaders().getFirst(GatewayConstants.X_TIMESTAMP));
+        assertNull(ex304.getResponse().getHeaders().getFirst(GatewayConstants.X_NONCE));
+
+        String ts304Write = String.valueOf(System.currentTimeMillis());
+        MockServerWebExchange ex304Write = createSignedGetExchange("/api/open/cache", "app-cache", ts304Write, "n-304-b", "cache-skip-secret");
+        filter.filter(ex304Write, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.NOT_MODIFIED);
+            ex.getResponse().getHeaders().setETag("\"etag-v2\"");
+            return ex.getResponse().writeWith(Mono.empty());
+        }).block();
+        assertEquals(HttpStatus.NOT_MODIFIED, ex304Write.getResponse().getStatusCode());
+        assertEquals("\"etag-v2\"", ex304Write.getResponse().getHeaders().getETag());
+        assertNull(ex304Write.getResponse().getHeaders().getFirst(GatewayConstants.X_SIGNATURE));
+
+        // 2. 204 NO_CONTENT 跳过加签且不注入 Content-Length 或空体签名
+        String ts204 = String.valueOf(System.currentTimeMillis());
+        MockServerWebExchange ex204 = createSignedGetExchange("/api/open/ack", "app-cache", ts204, "n-204", "cache-skip-secret");
+        filter.filter(ex204, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.NO_CONTENT);
+            return ex.getResponse().setComplete();
+        }).block();
+        assertEquals(HttpStatus.NO_CONTENT, ex204.getResponse().getStatusCode());
+        assertNull(ex204.getResponse().getHeaders().getFirst(GatewayConstants.X_SIGNATURE));
+        assertNull(ex204.getResponse().getHeaders().getFirst(GatewayConstants.X_TIMESTAMP));
+        assertNull(ex204.getResponse().getHeaders().getFirst(GatewayConstants.X_NONCE));
+
+        // 3. 1xx 信息响应跳过加签
+        String ts1xx = String.valueOf(System.currentTimeMillis());
+        MockServerWebExchange ex1xx = createSignedGetExchange("/api/open/info", "app-cache", ts1xx, "n-102", "cache-skip-secret");
+        filter.filter(ex1xx, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.PROCESSING);
+            return ex.getResponse().setComplete();
+        }).block();
+        assertEquals(HttpStatus.PROCESSING, ex1xx.getResponse().getStatusCode());
+        assertNull(ex1xx.getResponse().getHeaders().getFirst(GatewayConstants.X_SIGNATURE));
+
+        // 4. HEAD 请求跳过响应加签
+        String tsHead = String.valueOf(System.currentTimeMillis());
+        String headCanonical = "HEAD\n/api/open/head\n" + tsHead + "\nn-head\n\n" + DigestUtil.sha256Hex("");
+        String headSig = hmacBase64(headCanonical, "cache-skip-secret");
+        MockServerWebExchange exHead = MockServerWebExchange.from(
+                MockServerHttpRequest.head("/api/open/head")
+                        .header(GatewayConstants.X_APP_ID, "app-cache")
+                        .header(GatewayConstants.X_TIMESTAMP, tsHead)
+                        .header(GatewayConstants.X_NONCE, "n-head")
+                        .header(GatewayConstants.X_SIGNATURE, headSig)
+                        .build()
+        );
+        filter.filter(exHead, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.OK);
+            ex.getResponse().getHeaders().setContentLength(128L);
+            return ex.getResponse().setComplete();
+        }).block();
+        assertEquals(HttpStatus.OK, exHead.getResponse().getStatusCode());
+        assertEquals(128L, exHead.getResponse().getHeaders().getContentLength());
+        assertNull(exHead.getResponse().getHeaders().getFirst(GatewayConstants.X_SIGNATURE));
+    }
+
+    @Test
     @DisplayName("HMAC_SHA256 + STANDARD 模式下开启 signResponse=true 回写 200 响应签名并校验通过，且 413 清除下游残留帧头")
     void testHmacStandardVerifyAndOutboundResponseSignAndFrameHeaderCleanup() {
         AtengGatewaySignProperties props = new AtengGatewaySignProperties();

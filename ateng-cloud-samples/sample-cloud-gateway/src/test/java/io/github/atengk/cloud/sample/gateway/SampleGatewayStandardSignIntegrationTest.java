@@ -10,6 +10,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.reactive.AutoConfigureWebTestClient;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -121,6 +123,48 @@ class SampleGatewayStandardSignIntegrationTest {
                     .expectStatus().isUnauthorized()
                     .expectBody()
                     .jsonPath("$.code").isEqualTo(401);
+        }
+
+        @Test
+        @DisplayName("GET 304 Not Modified 与 DELETE 204 No Content 响应经 sign-response=true 时跳过加签并完整透传 ETag")
+        void test304NotModifiedAnd204NoContentSkipResponseSigning() {
+            // 1. 304 Not Modified
+            String ts304 = String.valueOf(System.currentTimeMillis());
+            String nonce304 = "e2e-rsa-304-" + System.nanoTime();
+            String canonical304 = "GET\n/api/open/merchant/cache-probe\n" + ts304 + "\n" + nonce304
+                    + "\n\n" + DigestUtil.sha256Hex("");
+            String sig304 = RsaUtil.signSha256Base64(canonical304, RsaUtil.encodePrivateKeyBase64(CLIENT_KP.getPrivate()));
+
+            webTestClient.get()
+                    .uri("/api/open/merchant/cache-probe")
+                    .header(HttpHeaders.IF_NONE_MATCH, "\"v1-etag\"")
+                    .header(GatewayConstants.X_APP_ID, "rsa-merchant")
+                    .header(GatewayConstants.X_TIMESTAMP, ts304)
+                    .header(GatewayConstants.X_NONCE, nonce304)
+                    .header(GatewayConstants.X_SIGNATURE, sig304)
+                    .exchange()
+                    .expectStatus().isEqualTo(HttpStatus.NOT_MODIFIED)
+                    .expectHeader().valueEquals(HttpHeaders.ETAG, "\"v1-etag\"")
+                    .expectHeader().doesNotExist(GatewayConstants.X_SIGNATURE)
+                    .expectBody().isEmpty();
+
+            // 2. 204 No Content
+            String ts204 = String.valueOf(System.currentTimeMillis());
+            String nonce204 = "e2e-rsa-204-" + System.nanoTime();
+            String canonical204 = "DELETE\n/api/open/merchant/ack\n" + ts204 + "\n" + nonce204
+                    + "\n\n" + DigestUtil.sha256Hex("");
+            String sig204 = RsaUtil.signSha256Base64(canonical204, RsaUtil.encodePrivateKeyBase64(CLIENT_KP.getPrivate()));
+
+            webTestClient.delete()
+                    .uri("/api/open/merchant/ack")
+                    .header(GatewayConstants.X_APP_ID, "rsa-merchant")
+                    .header(GatewayConstants.X_TIMESTAMP, ts204)
+                    .header(GatewayConstants.X_NONCE, nonce204)
+                    .header(GatewayConstants.X_SIGNATURE, sig204)
+                    .exchange()
+                    .expectStatus().isNoContent()
+                    .expectHeader().doesNotExist(GatewayConstants.X_SIGNATURE)
+                    .expectBody().isEmpty();
         }
     }
 

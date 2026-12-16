@@ -33,6 +33,14 @@ spring:
           uri: forward:/sample/cloud/gateway/security/open/merchant/inspect-context
           predicates:
             - Path=/api/open/merchant/inspect-context
+        - id: open-cache-probe
+          uri: forward:/sample/cloud/gateway/security/open/merchant/cache-probe
+          predicates:
+            - Path=/api/open/merchant/cache-probe
+        - id: open-ack
+          uri: forward:/sample/cloud/gateway/security/open/merchant/ack
+          predicates:
+            - Path=/api/open/merchant/ack
         - id: security-payload-guard
           uri: forward:/sample/cloud/gateway/security/payload-guard
           predicates:

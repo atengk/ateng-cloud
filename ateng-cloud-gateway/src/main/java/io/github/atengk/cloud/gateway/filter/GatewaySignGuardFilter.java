@@ -485,12 +485,14 @@ public class GatewaySignGuardFilter implements GlobalFilter, Ordered {
         }
         int maxBodyBytes = resolveMaxBodyBytes();
         AtomicBoolean signedOnce = new AtomicBoolean(false);
+        HttpMethod requestMethod = exchange.getRequest().getMethod();
         ServerHttpResponse originalResponse = exchange.getResponse();
 
         ServerHttpResponseDecorator decoratedResponse = new ServerHttpResponseDecorator(originalResponse) {
             @Override
             public Mono<Void> setComplete() {
-                if (shouldSkipResponseSign(getStatusCode(), getHeaders()) || !signedOnce.compareAndSet(false, true)) {
+                if (shouldSkipResponseSign(requestMethod, getStatusCode(), getHeaders())
+                        || !signedOnce.compareAndSet(false, true)) {
                     return super.setComplete();
                 }
                 return computeResponseSignHeaders(this, new byte[0], ctx)
@@ -503,7 +505,8 @@ public class GatewaySignGuardFilter implements GlobalFilter, Ordered {
 
             @Override
             public Mono<Void> writeWith(Publisher<? extends DataBuffer> body) {
-                if (shouldSkipResponseSign(getStatusCode(), getHeaders()) || !signedOnce.compareAndSet(false, true)) {
+                if (shouldSkipResponseSign(requestMethod, getStatusCode(), getHeaders())
+                        || !signedOnce.compareAndSet(false, true)) {
                     return super.writeWith(body);
                 }
                 Flux<? extends DataBuffer> bodyFlux = body != null ? Flux.from(body) : Flux.empty();
@@ -544,7 +547,7 @@ public class GatewaySignGuardFilter implements GlobalFilter, Ordered {
 
             @Override
             public Mono<Void> writeAndFlushWith(Publisher<? extends Publisher<? extends DataBuffer>> body) {
-                if (shouldSkipResponseSign(getStatusCode(), getHeaders())) {
+                if (shouldSkipResponseSign(requestMethod, getStatusCode(), getHeaders()) || signedOnce.get()) {
                     return super.writeAndFlushWith(body);
                 }
                 Flux<? extends DataBuffer> flattened = body != null
@@ -610,9 +613,20 @@ public class GatewaySignGuardFilter implements GlobalFilter, Ordered {
                 });
     }
 
-    private boolean shouldSkipResponseSign(HttpStatusCode statusCode, HttpHeaders headers) {
-        if (statusCode != null && statusCode.value() >= 400 && !properties.isSignErrorResponse()) {
+    private boolean shouldSkipResponseSign(HttpMethod requestMethod, HttpStatusCode statusCode, HttpHeaders headers) {
+        if (HttpMethod.HEAD.equals(requestMethod)) {
             return true;
+        }
+        if (statusCode != null) {
+            int statusValue = statusCode.value();
+            if (statusValue == HttpStatus.NO_CONTENT.value()
+                    || statusValue == HttpStatus.NOT_MODIFIED.value()
+                    || statusCode.is1xxInformational()) {
+                return true;
+            }
+            if (statusValue >= 400 && !properties.isSignErrorResponse()) {
+                return true;
+            }
         }
         if (headers == null) {
             return false;

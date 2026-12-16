@@ -5,7 +5,12 @@ import io.github.atengk.cloud.sample.gateway.model.OpenApiOrderSyncDTO;
 import io.github.atengk.cloud.sample.gateway.model.OpenApiOrderSyncVO;
 import io.github.atengk.cloud.sample.gateway.model.PayloadResultVO;
 import io.github.atengk.cloud.sample.gateway.model.PerimeterSecurityVO;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -98,6 +103,37 @@ public class GatewaySecurityGuardController {
     @RequestMapping(value = "/open/merchant/inspect-context", method = {RequestMethod.GET, RequestMethod.POST})
     public Mono<Result<Map<String, String>>> inspectOpenMerchantContext(ServerHttpRequest request) {
         return inspectEdgeHeaders(request);
+    }
+
+    /**
+     * 开放平台条件缓存探测接口（验证 If-None-Match 命中时返回 304 Not Modified 且跳过出站加签）
+     *
+     * @param request 响应式 HTTP 请求
+     * @return 304 空体或 200 状态视图
+     */
+    @GetMapping("/open/merchant/cache-probe")
+    public Mono<ResponseEntity<Result<OpenApiOrderSyncVO>>> cacheProbe(ServerHttpRequest request) {
+        String ifNoneMatch = request.getHeaders().getFirst(HttpHeaders.IF_NONE_MATCH);
+        if ("\"v1-etag\"".equals(ifNoneMatch)) {
+            return Mono.just(ResponseEntity.status(HttpStatus.NOT_MODIFIED)
+                    .eTag("\"v1-etag\"")
+                    .cacheControl(CacheControl.noCache())
+                    .build());
+        }
+        return Mono.just(ResponseEntity.ok()
+                .eTag("\"v1-etag\"")
+                .body(Result.success(new OpenApiOrderSyncVO(
+                        "CACHE-HIT", "ORD-CACHE", "FRESH", System.currentTimeMillis(), true))));
+    }
+
+    /**
+     * 开放平台无响应体确认接口（返回 204 No Content，验证跳过出站加签）
+     *
+     * @return 204 无响应体
+     */
+    @DeleteMapping("/open/merchant/ack")
+    public Mono<ResponseEntity<Void>> acknowledgeOrder() {
+        return Mono.just(ResponseEntity.noContent().build());
     }
 
     /**

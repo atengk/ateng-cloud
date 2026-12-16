@@ -147,7 +147,7 @@
 | `ateng.cloud.gateway.sign.enabled` | `boolean` | `false` | 是否启用开放接口数字签名与防重放守卫 |
 | `ateng.cloud.gateway.sign.canonical-mode` | `GatewaySignCanonicalMode` | `LEGACY` | 待签串规范协议模式：`LEGACY`（兼容串）或 `STANDARD`（对齐 `ateng-boot-web` 的 6 行请求 + 3 行响应规范串） |
 | `ateng.cloud.gateway.sign.algorithm` | `GatewaySignAlgorithm` | `HMAC_SHA256` | 数字签名与验签算法套件：`HMAC_SHA256`、`RSA` 或国密 `SM2` |
-| `ateng.cloud.gateway.sign.sign-response` | `boolean` | `false` | 是否对出站正常响应计算 SHA-256 摘要并回写 `X-Signature`/`X-Timestamp`/`X-Nonce` |
+| `ateng.cloud.gateway.sign.sign-response` | `boolean` | `false` | 是否对出站正常响应计算 SHA-256 摘要并回写 `X-Signature`/`X-Timestamp`/`X-Nonce`（自动跳过 `HEAD`、`1xx`、`204`、`304`、流式与二进制下载响应） |
 | `ateng.cloud.gateway.sign.sign-error-response` | `boolean` | `false` | 开启出站加签时，是否同时对 HTTP 状态码 `>= 400` 的错误响应执行加签 |
 | `ateng.cloud.gateway.sign.app-id` | `String` | `null` | 缺省应用标识（默认 `null`，未传 `X-App-Id` 直接返回 401；配置后当 `allow-default-app-id-fallback=true` 时缺头回退该值） |
 | `ateng.cloud.gateway.sign.allow-default-app-id-fallback` | `boolean` | `true` | 缺失应用标识头时是否允许回退至默认 `app-id`（严格模式设为 `false` 强制返回 401） |
@@ -620,7 +620,7 @@ assertTrue(RsaUtil.verifySha256Base64(respCanonical, respSig, serverPublicKey));
 - **双模规范待签串与多算法 SPI**：`LEGACY` 保持既往 `appId=...&nonce=...&timestamp=...` 查询参数拼接兼容；`STANDARD` 与 `ateng-boot-web` 对齐（HTTP Method + URI + Timestamp + Nonce + Sorted Query + Body SHA-256），且非二进制/流式写请求默认自动计算 Body 摘要；`GatewayApiSigner` 原生覆盖 `HMAC_SHA256`、`RSA`（`SHA256withRSA`）与国密 `SM2`，`GatewaySignKeyProvider` 支持多应用 `apps.<appId>.*` 独立配置与响应式扩展。
 - **严防回退、401/403 分级拒止与先洗后注透传**：支持 `allow-default-app-id-fallback=false` 强制阻断漏传应用标识头（401）及四头自定义；对应用禁用（`enabled=false`）、IP 不在白名单（`ip-whitelist`）或接口未授权（`allowed-paths`）规范输出 JSON `403`，与缺凭证/验签失败的 `401` 精确区分；验签通过后可结合 `GatewayHeaderSanitizeFilter` 先洗后注透传应用标识、归属租户及自定义 `GatewaySignContextPropagator` 受信头。
 - **四级响应式 Nonce 防重放链**：按“用户自定义 `ReactiveGatewayNonceValidator` > 用户自定义旧版同步 `GatewayNonceValidator`（经 `boundedElastic` 适配器） > `ReactiveStringRedisTemplate`（`SET <prefix><appId>:<nonce> EX 2*ttl NX`） > 有界内存窗口（默认 `100,000` 上限满载拒绝）”递降生效；Redis 异常在默认 `nonce-fail-open=false` 下直接 Fail-Closed 抛出 HTTP 503。
-- **2MB 载荷防爆与大文件直传**：入站或出站超出 `2MB` 限制均立即释放 `DataBuffer` 并返回 HTTP 413；大文件严禁流经网关中转，统一由前端申请 `ateng-boot-storage` 预签名 URL 直传对象存储。
+- **2MB 载荷防爆与大文件直传**：入站或出站超出 `2MB` 限制均立即释放 `DataBuffer` 并返回 HTTP 413；大文件严禁流经网关中转，统一由前端申请 `ateng-boot-storage` 预签名 URL 直传对象存储；出站响应回签自动跳过 `HEAD`、`1xx`、`204 No Content`、`304 Not Modified` 及流式/二进制响应，完整保留 `ETag` 等条件缓存头。
 
 ---
 
