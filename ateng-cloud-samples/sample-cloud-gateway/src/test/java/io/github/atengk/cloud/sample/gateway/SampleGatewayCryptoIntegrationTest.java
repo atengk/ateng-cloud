@@ -31,6 +31,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.util.Base64;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -190,6 +191,20 @@ class SampleGatewayCryptoIntegrationTest {
                     .returnResult();
             assertFalse(sseResult.getResponseHeaders().containsKey(GatewayConstants.X_ENCRYPT_KEY));
             assertTrue(sseResult.getResponseBody().contains("crypto-sse-bypass-1"));
+
+            // inline image/png 静态图像预览穿透加密网关零改写透传原始字节
+            EntityExchangeResult<byte[]> imgResult = webTestClient.get()
+                    .uri("/api/crypto/preview/image")
+                    .exchange()
+                    .expectStatus().isOk()
+                    .expectHeader().contentType(MediaType.IMAGE_PNG)
+                    .expectHeader().doesNotExist(GatewayConstants.X_ENCRYPT_KEY)
+                    .expectHeader().doesNotExist(GatewayConstants.X_ENCRYPT_IV)
+                    .expectBody()
+                    .returnResult();
+            assertArrayEquals(
+                    new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A},
+                    imgResult.getResponseBody());
         }
     }
 

@@ -5,7 +5,9 @@ import io.github.atengk.cloud.gateway.constant.GatewayConstants;
 import io.github.atengk.cloud.sample.gateway.model.SecureCheckoutDTO;
 import io.github.atengk.cloud.sample.gateway.model.SecureCheckoutVO;
 import io.github.atengk.cloud.sample.gateway.model.SpaProfileVO;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -74,5 +76,19 @@ public class GatewayCryptoController {
                 ServerSentEvent.<String>builder().id("1").data("crypto-sse-bypass-1").build(),
                 ServerSentEvent.<String>builder().id("2").data("crypto-sse-bypass-2").build()
         );
+    }
+
+    /**
+     * 内联静态图片预览放行验证（Content-Disposition: inline + image/png 自动零缓冲透传）
+     *
+     * @return PNG 示例字节流
+     */
+    @GetMapping(value = "/preview/image", produces = MediaType.IMAGE_PNG_VALUE)
+    public Mono<ResponseEntity<byte[]>> previewImage() {
+        byte[] pngSignature = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+        return Mono.just(ResponseEntity.ok()
+                .contentType(MediaType.IMAGE_PNG)
+                .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"preview.png\"")
+                .body(pngSignature));
     }
 }

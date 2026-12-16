@@ -165,6 +165,10 @@ spring:
           uri: forward:/sample/cloud/gateway/crypto/stream/events
           predicates:
             - Path=/api/crypto/stream/events
+        - id: crypto-preview-image
+          uri: forward:/sample/cloud/gateway/crypto/preview/image
+          predicates:
+            - Path=/api/crypto/preview/image
         - id: protocol-oidc-discovery
           uri: forward:/sample/cloud/gateway/protocol/well-known/openid-configuration
           predicates:

@@ -632,11 +632,17 @@ class GatewayCryptoFilterTest {
                 MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
                 MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
                 MediaType.parseMediaType("application/vnd.ms-excel"),
+                MediaType.parseMediaType("application/msword"),
                 MediaType.parseMediaType("application/zip"),
                 MediaType.parseMediaType("application/x-zip-compressed"),
                 MediaType.APPLICATION_PDF,
                 MediaType.parseMediaType("APPLICATION/PDF"),
-                MediaType.parseMediaType("APPLICATION/VND.OPENXMLFORMATS-OFFICEDOCUMENT.SPREADSHEETML.SHEET; charset=UTF-8")
+                MediaType.parseMediaType("APPLICATION/VND.OPENXMLFORMATS-OFFICEDOCUMENT.SPREADSHEETML.SHEET; charset=UTF-8"),
+                MediaType.IMAGE_PNG,
+                MediaType.IMAGE_JPEG,
+                MediaType.IMAGE_GIF,
+                MediaType.parseMediaType("image/webp"),
+                MediaType.parseMediaType("image/bmp")
         );
 
         byte[] binaryPayload = createBinaryPayload(new byte[]{0x50, 0x4B, 0x03, 0x04, (byte) 0xD0, (byte) 0xCF}, 256);
@@ -649,7 +655,8 @@ class GatewayCryptoFilterTest {
             filter.filter(exportEx, ex -> {
                 ex.getResponse().setStatusCode(HttpStatus.OK);
                 ex.getResponse().getHeaders().setContentType(mediaType);
-                // 刻意不设置 Content-Disposition 响应头，验证仅凭 MIME 类型即跳过缓冲与加密
+                // 显式验证 inline 预览场景下（未命中 attachment 旁路）仅凭 MIME 白名单即零缓冲透传
+                ex.getResponse().getHeaders().set(HttpHeaders.CONTENT_DISPOSITION, "inline");
                 return ex.getResponse().writeWith(Flux.just(
                         ex.getResponse().bufferFactory().wrap(firstChunk),
                         ex.getResponse().bufferFactory().wrap(secondChunk)
@@ -664,6 +671,18 @@ class GatewayCryptoFilterTest {
             assertFalse(exportEx.getResponse().getHeaders().containsKey(GatewayConstants.X_ENCRYPT_ALG));
             assertArrayEquals(binaryPayload, readAllResponseBytes(exportEx));
         }
+
+        // image/svg+xml 不得绕过安全加密缓冲过滤（超 128B 触发 413 截断）
+        MockServerWebExchange svgEx = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/crypto/report/svg").build());
+        filter.filter(svgEx, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.OK);
+            ex.getResponse().getHeaders().setContentType(MediaType.parseMediaType("image/svg+xml"));
+            ex.getResponse().getHeaders().set(HttpHeaders.CONTENT_DISPOSITION, "inline");
+            return ex.getResponse().writeWith(Mono.just(
+                    ex.getResponse().bufferFactory().wrap("<svg><script>alert(1)</script></svg>".repeat(6).getBytes(StandardCharsets.UTF_8))));
+        }).block();
+        assertEquals(HttpStatus.PAYLOAD_TOO_LARGE, svgEx.getResponse().getStatusCode());
 
         // writeAndFlushWith 分片流式写出场景同样零缓冲无损透传
         MockServerWebExchange flushEx = MockServerWebExchange.from(

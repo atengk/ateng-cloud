@@ -544,10 +544,16 @@ class GatewaySignStandardAndMultiAlgTest {
         List<MediaType> exportTypes = List.of(
                 MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
                 MediaType.parseMediaType("application/vnd.ms-excel"),
+                MediaType.parseMediaType("application/msword"),
                 MediaType.parseMediaType("application/zip"),
                 MediaType.parseMediaType("application/x-zip-compressed"),
                 MediaType.APPLICATION_PDF,
-                MediaType.parseMediaType("APPLICATION/PDF")
+                MediaType.parseMediaType("APPLICATION/PDF"),
+                MediaType.IMAGE_PNG,
+                MediaType.IMAGE_JPEG,
+                MediaType.IMAGE_GIF,
+                MediaType.parseMediaType("image/webp"),
+                MediaType.parseMediaType("image/bmp")
         );
 
         int seq = 0;
@@ -559,7 +565,8 @@ class GatewaySignStandardAndMultiAlgTest {
             filter.filter(exportEx, ex -> {
                 ex.getResponse().setStatusCode(HttpStatus.OK);
                 ex.getResponse().getHeaders().setContentType(exportType);
-                // 不设置 Content-Disposition，验证仅靠 MIME 识别即零缓冲放行超过 maxBodySize (64B) 的流
+                // 验证 inline 预览（非 attachment）仅靠 MIME 白名单即零缓冲放行超过 maxBodySize (64B) 的流
+                ex.getResponse().getHeaders().set(HttpHeaders.CONTENT_DISPOSITION, "inline");
                 return ex.getResponse().writeWith(Flux.just(
                         ex.getResponse().bufferFactory().wrap(chunk1),
                         ex.getResponse().bufferFactory().wrap(chunk2)
@@ -572,6 +579,19 @@ class GatewaySignStandardAndMultiAlgTest {
             assertNull(exportEx.getResponse().getHeaders().getFirst(GatewayConstants.X_NONCE));
             assertArrayEquals(binaryPayload, readAllResponseBytes(exportEx));
         }
+
+        // image/svg+xml 不在白名单内，超 64B 时仍触发响应用流限制返回 413
+        String svgTs = String.valueOf(System.currentTimeMillis());
+        MockServerWebExchange svgEx = createSignedGetExchange(
+                "/api/open/svg", "app-export", svgTs, "exp-nonce-svg", "office-stream-secret");
+        filter.filter(svgEx, ex -> {
+            ex.getResponse().setStatusCode(HttpStatus.OK);
+            ex.getResponse().getHeaders().setContentType(MediaType.parseMediaType("image/svg+xml"));
+            ex.getResponse().getHeaders().set(HttpHeaders.CONTENT_DISPOSITION, "inline");
+            return ex.getResponse().writeWith(Mono.just(
+                    ex.getResponse().bufferFactory().wrap(chunk1)));
+        }).block();
+        assertEquals(HttpStatus.PAYLOAD_TOO_LARGE, svgEx.getResponse().getStatusCode());
 
         // 入站 POST 上传超过 64B 的二进制/办公/归档请求体：使用空体摘要签名放行且不写入 CACHED_REQUEST_BODY_ATTR
         List<MediaType> uploadTypes = List.of(

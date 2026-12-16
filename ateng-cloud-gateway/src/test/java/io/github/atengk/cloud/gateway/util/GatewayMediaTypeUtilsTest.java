@@ -28,16 +28,31 @@ class GatewayMediaTypeUtilsTest {
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
                 MediaType.parseMediaType("application/vnd.ms-excel")));
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
+                MediaType.parseMediaType("application/msword")));
+        assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
                 MediaType.parseMediaType("application/zip")));
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
                 MediaType.parseMediaType("application/x-zip-compressed")));
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
                 MediaType.APPLICATION_PDF));
 
+        // 常见非脚本栅格图像严格白名单
+        assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(MediaType.IMAGE_PNG));
+        assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(MediaType.IMAGE_JPEG));
+        assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(MediaType.IMAGE_GIF));
+        assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(MediaType.parseMediaType("image/webp")));
+        assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(MediaType.parseMediaType("image/bmp")));
+
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
                 MediaType.parseMediaType("APPLICATION/VND.OPENXMLFORMATS-OFFICEDOCUMENT.SPREADSHEETML.SHEET; charset=UTF-8")));
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
                 MediaType.parseMediaType("Application/Vnd.Ms-Excel")));
+        assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
+                MediaType.parseMediaType("Application/Msword")));
+        assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
+                MediaType.parseMediaType("IMAGE/PNG")));
+        assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
+                MediaType.parseMediaType("Image/Webp; charset=binary")));
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
                 MediaType.parseMediaType("APPLICATION/ZIP")));
         assertTrue(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
@@ -68,6 +83,10 @@ class GatewayMediaTypeUtilsTest {
         assertFalse(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(MediaType.ALL));
         assertFalse(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(MediaType.parseMediaType("application/*")));
         assertFalse(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(MediaType.parseMediaType("text/*")));
+        assertFalse(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(MediaType.parseMediaType("image/*")));
+        assertFalse(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(MediaType.parseMediaType("image/svg+xml")));
+        assertFalse(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(
+                MediaType.parseMediaType("IMAGE/SVG+XML; charset=utf-8")));
 
         assertFalse(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(MediaType.APPLICATION_JSON));
         assertFalse(GatewayMediaTypeUtils.isBinaryOrStreamingContentType(

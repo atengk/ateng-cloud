@@ -9,7 +9,7 @@ import java.util.Locale;
 /**
  * 响应式网关二进制与流式媒体类型识别工具类
  *
- * <p>统一判定入站请求与出站响应是否属于二进制流、流式事件、办公文档或归档压缩载荷，
+ * <p>统一判定入站请求与出站响应是否属于二进制流、流式事件、非脚本栅格图像、办公文档或归档压缩载荷，
  * 在不放行通配符绕过的前提下，防止边缘加解密与签名过滤链对大体积流式媒体执行整包缓冲或报文改写。</p>
  *
  * @author Ateng
@@ -64,9 +64,18 @@ public final class GatewayMediaTypeUtils {
                 return true;
             }
             return "vnd.ms-excel".equals(subtype)
+                    || "msword".equals(subtype)
                     || "zip".equals(subtype)
                     || "x-zip-compressed".equals(subtype)
                     || "pdf".equals(subtype);
+        }
+        // 严格白名单放行常见非脚本栅格图像，严禁使用 image/* 或放行可能含 XSS 脚本的 image/svg+xml
+        if ("image".equals(type)) {
+            return "png".equals(subtype)
+                    || "jpeg".equals(subtype)
+                    || "gif".equals(subtype)
+                    || "webp".equals(subtype)
+                    || "bmp".equals(subtype);
         }
         return false;
     }
