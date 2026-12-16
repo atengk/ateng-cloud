@@ -15,6 +15,8 @@ import io.github.atengk.cloud.sample.dubbo.model.UserVO;
 import org.apache.dubbo.common.stream.StreamObserver;
 import org.apache.dubbo.config.annotation.DubboService;
 import org.slf4j.MDC;
+import org.springframework.context.i18n.LocaleContext;
+import org.springframework.context.i18n.LocaleContextHolder;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -71,6 +73,10 @@ public class UserRpcServiceImpl implements UserRpcService {
         map.put("ignoreTenant", String.valueOf(io.github.atengk.boot.core.context.TenantContextHolder.isIgnoreTenant()));
         map.put("trafficTag", org.slf4j.MDC.get("X-Traffic-Tag"));
         map.put("xid", io.github.atengk.cloud.dubbo.support.DubboSeataPropagationSupport.getXID());
+        LocaleContext localeContext = LocaleContextHolder.getLocaleContext();
+        if (localeContext != null && localeContext.getLocale() != null) {
+            map.put("locale", localeContext.getLocale().toLanguageTag());
+        }
 
         var trafficSnapshot = io.github.atengk.cloud.dubbo.support.DubboTrafficPropagationSupport.getSnapshot();
         if (trafficSnapshot != null) {

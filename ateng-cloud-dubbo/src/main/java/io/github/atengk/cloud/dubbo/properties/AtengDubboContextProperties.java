@@ -13,11 +13,24 @@ public class AtengDubboContextProperties {
      */
     private boolean enabled = true;
 
+    /**
+     * 是否双向透传 Spring {@code LocaleContextHolder} 语种上下文 ({@code Accept-Language})，默认 true
+     */
+    private boolean propagateLocale = true;
+
     public boolean isEnabled() {
         return enabled;
     }
 
     public void setEnabled(boolean enabled) {
         this.enabled = enabled;
+    }
+
+    public boolean isPropagateLocale() {
+        return propagateLocale;
+    }
+
+    public void setPropagateLocale(boolean propagateLocale) {
+        this.propagateLocale = propagateLocale;
     }
 }

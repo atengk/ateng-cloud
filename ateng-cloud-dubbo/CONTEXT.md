@@ -9,7 +9,7 @@
 _Avoid_: gRPC协议, HTTP2 RPC, Dubbo3新协议
 
 **4D Context Filter**:
-在 Dubbo RPC 调用出入栈时自动完成四维上下文快照与流量染色标记双向穿透与可靠清理的 SPI 过滤器。
+在 Dubbo RPC 调用出入栈时自动完成四维上下文快照与流量染色标记（含可选 `LocaleContextHolder` / `Accept-Language` 语种上下文）双向穿透与可靠清理的 SPI 过滤器。
 _Avoid_: 上下文拦截器, 隐式传参过滤器, RpcContext透传器
 
 **Same-Token RPC Guard**:

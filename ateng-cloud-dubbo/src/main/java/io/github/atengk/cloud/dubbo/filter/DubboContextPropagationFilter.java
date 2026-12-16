@@ -20,8 +20,11 @@ import org.apache.dubbo.rpc.RpcException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.context.i18n.LocaleContext;
+import org.springframework.context.i18n.LocaleContextHolder;
 import org.springframework.util.StringUtils;
 
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -42,6 +45,11 @@ public class DubboContextPropagationFilter implements Filter, BaseFilter.Listene
 
     public static final String TRAFFIC_TAG = "X-Traffic-Tag";
 
+    /**
+     * 标准 HTTP/RPC 语种透传附件键名
+     */
+    public static final String ACCEPT_LANGUAGE = "Accept-Language";
+
     private static final String[] CONSUMER_MANAGED_ATTACHMENT_KEYS = {
             MessageHeaderConstants.TRACE_ID,
             MessageHeaderConstants.USER_ID,
@@ -51,7 +59,8 @@ public class DubboContextPropagationFilter implements Filter, BaseFilter.Listene
             DubboTrafficPropagationSupport.TRAFFIC_LANE,
             DubboTrafficPropagationSupport.TRAFFIC_RULE,
             DubboSeataPropagationSupport.TX_XID,
-            DubboSeataPropagationSupport.TX_XID_LOWERCASE
+            DubboSeataPropagationSupport.TX_XID_LOWERCASE,
+            ACCEPT_LANGUAGE
     };
 
     @Override
@@ -63,14 +72,19 @@ public class DubboContextPropagationFilter implements Filter, BaseFilter.Listene
 
         boolean isConsumer = DubboAttachmentSupport.isConsumerSide(invoker);
         if (isConsumer) {
-            handleConsumer(invocation);
+            handleConsumer(invocation, properties);
             return invoker.invoke(invocation);
         } else {
+            ProviderLocaleSnapshot localeSnapshot = null;
             boolean boundXid = false;
             try {
+                localeSnapshot = handleProviderLocale(invocation, properties);
                 boundXid = handleProvider(invocation);
                 return invoker.invoke(invocation);
             } finally {
+                if (localeSnapshot != null && localeSnapshot.overridden()) {
+                    restoreLocaleContext(localeSnapshot.previous());
+                }
                 cleanContexts(boundXid);
             }
         }
@@ -81,7 +95,13 @@ public class DubboContextPropagationFilter implements Filter, BaseFilter.Listene
                 || (properties.isEnabled() && (properties.getContext() == null || properties.getContext().isEnabled()));
     }
 
-    private void handleConsumer(Invocation invocation) {
+    private boolean isLocalePropagationEnabled(AtengDubboProperties properties) {
+        return properties == null
+                || properties.getContext() == null
+                || properties.getContext().isPropagateLocale();
+    }
+
+    private void handleConsumer(Invocation invocation, AtengDubboProperties properties) {
         // 1. 对称对齐分布式链路追踪 Trace ID
         String traceId = DubboAttachmentSupport.resolveMdcTraceId();
         DubboAttachmentSupport.reconcileOutboundAttachment(invocation, MessageHeaderConstants.TRACE_ID, traceId);
@@ -123,6 +143,89 @@ public class DubboContextPropagationFilter implements Filter, BaseFilter.Listene
         String xid = DubboSeataPropagationSupport.getXID();
         DubboAttachmentSupport.reconcileOutboundAttachment(invocation, DubboSeataPropagationSupport.TX_XID, xid);
         DubboAttachmentSupport.removeOutboundAttachment(invocation, DubboSeataPropagationSupport.TX_XID_LOWERCASE);
+
+        // 6. 可选对齐 Spring LocaleContextHolder 语种上下文（禁用时零介入）
+        if (isLocalePropagationEnabled(properties)) {
+            DubboAttachmentSupport.reconcileOutboundAttachment(invocation, ACCEPT_LANGUAGE, resolveCurrentLocaleTag());
+        }
+    }
+
+    private ProviderLocaleSnapshot handleProviderLocale(Invocation invocation, AtengDubboProperties properties) {
+        if (!isLocalePropagationEnabled(properties)) {
+            return ProviderLocaleSnapshot.noChange();
+        }
+        String rawLocale = getAttachment(invocation, ACCEPT_LANGUAGE);
+        Locale resolvedLocale = parseLocale(rawLocale);
+        if (resolvedLocale == null) {
+            return ProviderLocaleSnapshot.noChange();
+        }
+        LocaleContext previous = LocaleContextHolder.getLocaleContext();
+        LocaleContextHolder.setLocale(resolvedLocale);
+        return new ProviderLocaleSnapshot(true, previous);
+    }
+
+    private static void restoreLocaleContext(LocaleContext previous) {
+        if (previous != null) {
+            LocaleContextHolder.setLocaleContext(previous);
+        } else {
+            LocaleContextHolder.resetLocaleContext();
+        }
+    }
+
+    private static String resolveCurrentLocaleTag() {
+        LocaleContext localeContext = LocaleContextHolder.getLocaleContext();
+        if (localeContext == null) {
+            return null;
+        }
+        Locale locale = localeContext.getLocale();
+        if (locale == null) {
+            return null;
+        }
+        String tag = locale.toLanguageTag();
+        return isValidLocaleTagValue(tag) ? tag : null;
+    }
+
+    private static Locale parseLocale(String rawLocale) {
+        if (!DubboAttachmentSupport.isValidAttachmentValue(rawLocale)) {
+            return null;
+        }
+        String trimmed = rawLocale.trim();
+        if (trimmed.contains(",") || trimmed.contains(";")) {
+            try {
+                List<Locale.LanguageRange> ranges = Locale.LanguageRange.parse(trimmed);
+                for (Locale.LanguageRange range : ranges) {
+                    String rangeTag = range.getRange();
+                    if ("*".equals(rangeTag)) {
+                        continue;
+                    }
+                    Locale candidate = Locale.forLanguageTag(rangeTag);
+                    if (isValidResolvedLocale(candidate)) {
+                        return candidate;
+                    }
+                }
+            } catch (IllegalArgumentException ignored) {
+                return null;
+            }
+            return null;
+        }
+        Locale candidate = Locale.forLanguageTag(trimmed);
+        return isValidResolvedLocale(candidate) ? candidate : null;
+    }
+
+    private static boolean isValidLocaleTagValue(String tag) {
+        return DubboAttachmentSupport.isValidAttachmentValue(tag) && !"und".equalsIgnoreCase(tag.trim());
+    }
+
+    private static boolean isValidResolvedLocale(Locale locale) {
+        return locale != null
+                && StringUtils.hasText(locale.getLanguage())
+                && !"und".equalsIgnoreCase(locale.getLanguage());
+    }
+
+    private record ProviderLocaleSnapshot(boolean overridden, LocaleContext previous) {
+        private static ProviderLocaleSnapshot noChange() {
+            return new ProviderLocaleSnapshot(false, null);
+        }
     }
 
     private boolean handleProvider(Invocation invocation) {

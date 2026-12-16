@@ -17,10 +17,12 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.i18n.LocaleContextHolder;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.util.TestSocketUtils;
 
+import java.util.Locale;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -48,6 +50,7 @@ public class ContextAndSameTokenDubboRpcTest {
 
     @AfterEach
     void tearDown() {
+        LocaleContextHolder.resetLocaleContext();
         if (RootContext.inGlobalTransaction()) {
             RootContext.unbind();
         }
@@ -70,6 +73,7 @@ public class ContextAndSameTokenDubboRpcTest {
         TenantContextHolder.setIgnoreTenant(true);
         TrafficContextHolder.setContext(TrafficContext.of("gray-canary-v2", "user-lane-01", "rule-user-vip"));
         RootContext.bind("192.168.1.50:8091:8877665544");
+        LocaleContextHolder.setLocale(Locale.US);
 
         // 2. 发起 RPC 调用获取服务端上下文镜像
         Map<String, String> providerContext = userRpcService.getProviderContext();
@@ -84,8 +88,10 @@ public class ContextAndSameTokenDubboRpcTest {
         assertEquals("user-lane-01", providerContext.get("trafficLane"), "TrafficLane 跨进程泳道名透传不匹配");
         assertEquals("rule-user-vip", providerContext.get("trafficRule"), "TrafficRule 跨进程规则标识透传不匹配");
         assertEquals("192.168.1.50:8091:8877665544", providerContext.get("xid"), "Seata XID 跨进程透传不匹配");
+        assertEquals("en-US", providerContext.get("locale"), "Locale 语种上下文跨进程透传不匹配");
         assertEquals("192.168.1.50:8091:8877665544", RootContext.getXID(), "消费端当前线程 XID 应保持不变");
         assertEquals("gray-canary-v2", TrafficContextHolder.getTag(), "消费端当前线程 TrafficContext 应保持不变");
+        assertEquals(Locale.US, LocaleContextHolder.getLocale(), "消费端当前线程 Locale 应保持不变");
     }
 
     @Test
@@ -99,6 +105,7 @@ public class ContextAndSameTokenDubboRpcTest {
         MDC.put("traceId", "dirty-trace-before");
         RootContext.bind("dirty-xid-before");
         TrafficContextHolder.setContext(TrafficContext.of("dirty-tag-before", "dirty-lane", "dirty-rule"));
+        LocaleContextHolder.setLocale(Locale.US);
         userRpcService.getProviderContext();
 
         // 2. 清空消费端上下文后再次发起调用
@@ -107,6 +114,7 @@ public class ContextAndSameTokenDubboRpcTest {
         MDC.clear();
         RootContext.unbind();
         TrafficContextHolder.clear();
+        LocaleContextHolder.resetLocaleContext();
         Map<String, String> cleanContext = userRpcService.getProviderContext();
 
         // 3. 强断言服务端未发生上下文残留脏读
@@ -118,6 +126,7 @@ public class ContextAndSameTokenDubboRpcTest {
         assertNull(cleanContext.get("trafficTag"), "服务端线程池发生 trafficTag 上下文残留污染");
         assertNull(cleanContext.get("trafficLane"), "服务端线程池发生 trafficLane 上下文残留污染");
         assertNull(cleanContext.get("trafficRule"), "服务端线程池发生 trafficRule 上下文残留污染");
+        assertNull(cleanContext.get("locale"), "服务端线程池发生 Locale 语种上下文残留污染");
         assertEquals("false", cleanContext.get("ignoreTenant"), "服务端线程池发生 ignoreTenant 上下文残留污染");
     }
 

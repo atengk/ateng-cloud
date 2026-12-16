@@ -16,7 +16,7 @@
 | `AtengDubboProperties` | 根配置属性类 | 强类型映射配置前缀 `ateng.cloud.dubbo` | 生产默认启用，收敛超时、重试、硬防爆载荷及各治理子项 |
 | `AtengDubboProtocolProperties` | 协议配置属性类 | Triple 协议基线配置（协议名、暴露端口与序列化） | 默认 `tri` 协议、端口 `50051`、`fastjson2` JSONB 序列化 |
 | `AtengDubboApplicationProperties` | 应用配置属性类 | 应用级服务发现模式与优雅停机等待超时 | 默认应用级注册 `instance`，停机超时硬兜底 `15000ms` |
-| `AtengDubboContextProperties` | 上下文配置属性类 | 全链路四维上下文出站注入与入站还原开关 | 默认 `true` 开启 |
+| `AtengDubboContextProperties` | 上下文配置属性类 | 全链路四维上下文及可选 `LocaleContextHolder` 语种上下文出站注入与入站还原开关 | 默认 `enabled=true`、`propagate-locale=true` |
 | `AtengDubboSameTokenProperties` | 零信任配置属性类 | 零信任内网防穿透 Same-Token 校验开关 | 默认 `true` 开启 |
 | `AtengDubboExceptionProperties` | 异常配置属性类 | 因果异常保真、非白名单 `cause` 剥离与第三方未知未受检异常转译开关 | 默认 `enabled=true`、`sanitize-untrusted-cause=true` |
 | `AtengDubboContractProperties` | 契约配置属性类 | 双模契约校验与非 200 业务结果自动断言转译开关 | 默认 `true` 开启 (`ateng.cloud.dubbo.contract.enabled=true`) |
@@ -28,7 +28,7 @@
 | `AtengDubboSlowCallProperties` | 慢调用监测配置属性类 | 配置 RPC 慢调用监测开关、耗时阈值及 Consumer/Provider 监测范围 | 默认开启 (`threshold=3000ms`, `include-consumer=true`, `include-provider=true`) |
 | `AtengDubboEnvironmentPostProcessor` | 环境后置处理器 | 向 Spring 环境预设优雅停机安全基线默认属性 | 预设停机 15s 硬兜底，支持用户 application.yml 优先无缝接管 |
 | `DubboNacosCoexistenceDiagnostics` | 启动诊断组件 | 检测 Spring Cloud Nacos Discovery 与 Dubbo 同名共存且注册模式为 `instance`/`all` 但 HTTP 过滤防线失效时输出 `WARN` 提示 | `SmartInitializingSingleton`，离线 `N/A` 与异名场景零误报 |
-| `DubboContextPropagationFilter` | RPC 过滤器 | 全链路四维上下文、Seata XID、Traffic 泳道透传与 Netty 线程池确定性清理 | 双向激活 (`order = -10000`)，`finally` 块绝对清理杜绝污染 |
+| `DubboContextPropagationFilter` | RPC 过滤器 | 全链路四维上下文、`LocaleContextHolder` 语种、Seata XID、Traffic 泳道透传与 Netty 线程池确定性清理 | 双向激活 (`order = -10000`)，`finally` 块绝对清理/还原杜绝污染 |
 | `DubboSameTokenFilter` | RPC 过滤器 | 零信任 Same-Token 校验拦截器（防公网绕过网关穿透） | 双向激活 (`order = -9800`)，豁免 `injvm` 与白名单接口 |
 | `DubboOverloadFilter` | RPC 过滤器 | 捕获线程池打满拒绝异常并转译为标准 429 限流异常 | 双向激活 (`order = -9500`) |
 | `DubboConsumerExceptionClusterFilter` | 集群过滤器 | 消费端按需将底层 `RpcException` 转译为保真因果的 `BusinessException`（504/503/500） | Consumer 端激活 (`order = -9500`)，让路原生 `mock` 降级 |
@@ -76,6 +76,7 @@
 | `ateng.cloud.dubbo.application.register-mode` | `String` | `"instance"` | 默认服务注册模式，应用级服务发现，彻底避免注册表膨胀 |
 | `ateng.cloud.dubbo.application.shut-wait` | `Duration` | `15000ms` | 优雅停机等待超时时间（由 AtengDubboEnvironmentPostProcessor 注入原生 dubbo.application.shut-down.wait 与 shutwait，默认 15000ms 硬兜底） |
 | `ateng.cloud.dubbo.context.enabled` | `boolean` | `true` | 是否开启全链路四维上下文透传与 Netty 线程池确定性清理 |
+| `ateng.cloud.dubbo.context.propagate-locale` | `boolean` | `true` | 是否双向透传 Spring `LocaleContextHolder` 语种上下文（`Accept-Language`） |
 | `ateng.cloud.dubbo.same-token.enabled` | `boolean` | `true` | 是否开启内部微服务零信任 Same-Token 防穿透隔离校验 |
 | `ateng.cloud.dubbo.same-token.check` | `boolean` | `true` | Provider 端是否强制校验 Same-Token（未携带或非法直接 401 快速失败） |
 | `ateng.cloud.dubbo.same-token.exclude-interfaces` | `List<String>` | `[]` | 豁免 Same-Token 入站强校验的 RPC 接口全限定名或通配符列表（如 `*OpenRpcService`） |
@@ -108,6 +109,7 @@
 | `X-User-Id` | `MessageHeaderConstants.USER_ID` | 当前操作用户 ID，出站从 `UserContextHolder` 提取，入站自动还原 | 原始透传 |
 | `X-Tenant-Id` | `MessageHeaderConstants.TENANT_ID` | 当前多租户 ID，出站从 `TenantContextHolder` 提取，入站自动还原 | 原始透传 |
 | `X-Ignore-Tenant` | `MessageHeaderConstants.IGNORE_TENANT` | 是否忽略多租户隔离过滤逻辑 (`true`/`false`) | 原始透传 |
+| `Accept-Language` | `DubboContextPropagationFilter.ACCEPT_LANGUAGE` | 语种上下文 BCP-47 标签（如 `en-US`），出站从 `LocaleContextHolder` 提取，入站兼容单标签与多权重列表解析并精准恢复原线程 `LocaleContext` | 原始透传 |
 | `X-Traffic-Tag` | `DubboTrafficPropagationSupport.TRAFFIC_TAG` | 全链路流量染色标记 (如 `gray-v1`)，激活 Dubbo 标签路由 | 原始透传 |
 | `X-Traffic-Lane` | `DubboTrafficPropagationSupport.TRAFFIC_LANE` | 流量所属隔离泳道名称 (如 `payment-gray-lane`) | 原始透传 |
 | `X-Traffic-Rule` | `DubboTrafficPropagationSupport.TRAFFIC_RULE` | 命中的动态分流规则标识 (如 `rule-user-vip`) | 原始透传 |
@@ -354,6 +356,7 @@ ateng:
     dubbo:
       context:
         enabled: true # 激活四维上下文透明透传与线程清理
+        propagate-locale: true # 双向透传 Spring LocaleContextHolder 语种上下文（Accept-Language）
 ```
 
 消费端接收到外部请求后，四维上下文快照（$\langle\text{MDC traceId}, \text{userId}, \text{tenantId}, \text{ignoreTenant}\rangle$）自动随 Dubbo RPC 隐式参数穿透至下游服务：
@@ -411,7 +414,7 @@ public class DubboTradeConsumerController {
 ```
 
 **核心机制与容灾边界**：
-- **Netty 线程确定性清理铁律**：`DubboContextPropagationFilter` 在服务端请求执行的 `finally` 块中强制执行 `cleanContexts()`，无条件注销 `UserContextHolder`、`TenantContextHolder` 及 MDC，杜绝线程复用时引发的多租户数据泄露与上下文残留脏读；
+- **Netty 线程确定性清理铁律**：`DubboContextPropagationFilter` 在服务端请求执行的 `finally` 块中强制执行 `cleanContexts()`，无条件注销 `UserContextHolder`、`TenantContextHolder` 及 MDC，并对 `LocaleContextHolder` 按入站前线程快照精准还原（无前值则 `resetLocaleContext()`），杜绝线程复用时引发的多租户数据泄露与上下文残留脏读；
 - **标准 W3C 协议对齐**：调用链 `traceId` 采用统一 MDC 门面，无缝对接 SkyWalking、OpenTelemetry 及 Zipkin。
 
 ---
@@ -1028,9 +1031,10 @@ ateng:
         register-mode: instance
         shut-wait: 15000ms
 
-      # 全链路四维上下文透传
+      # 全链路四维上下文与语种透传
       context:
         enabled: true
+        propagate-locale: true
 
       # 零信任 Same-Token 内部防穿透
       same-token:

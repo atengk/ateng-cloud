@@ -26,9 +26,9 @@
 
 3. **全链路四维上下文透传、Seata 事务与零信任防穿透 (4D Context, Seata XID & Same-Token Guard)**：
    - 实现 `DubboContextPropagationFilter`（双向出入栈拦截）：
-     - **Consumer 出站**：从当前线程提取 `X-Trace-Id`、`X-User-Id`、`X-Tenant-Id`、`X-Ignore-Tenant` 及 `X-Traffic-Tag`，压入 `RpcContext.getClientAttachment()`；平滑探测 Seata `RootContext`，若存在活跃 XID 则自动注入 `TX_XID`；
-     - **Provider 入站**：从 `RpcContext.getServerAttachment()` 还原至 MDC、`UserContextHolder`、`TenantContextHolder` 及 `TrafficContextHolder`；若存在 `TX_XID` 则执行 `RootContext.bind(xid)`；
-     - **确定性生命周期清理**：在 `finally` 块中强制执行 `clear()`，并在且仅在入站执行过 bind 时执行 `RootContext.unbind()`，杜绝 Netty 线程池脏读与事务悬挂；
+     - **Consumer 出站**：从当前线程提取 `X-Trace-Id`、`X-User-Id`、`X-Tenant-Id`、`X-Ignore-Tenant` 及 `X-Traffic-Tag`，压入 `RpcContext.getClientAttachment()`；当 `ateng.cloud.dubbo.context.propagate-locale=true`（默认开启）且当前线程绑定了有效 `LocaleContextHolder` 语种时，同步写出标准 BCP-47 `Accept-Language`（未绑定或为 `"und"` 时对齐清理残留）；平滑探测 Seata `RootContext`，若存在活跃 XID 则自动注入 `TX_XID`；
+     - **Provider 入站**：从 `RpcContext.getServerAttachment()` 还原至 MDC、`UserContextHolder`、`TenantContextHolder`、`TrafficContextHolder` 与可选 `LocaleContextHolder`（兼容单标签及多权重 `Accept-Language` 解析，忽略畸形/空值/`und`）；若存在 `TX_XID` 则执行 `RootContext.bind(xid)`；
+     - **确定性生命周期清理**：在 `finally` 块中强制执行 `clear()`，对 `LocaleContextHolder` 按入站前线程快照精准还原（无前值则 `resetLocaleContext()`，且不在 `onResponse`/`onError` 回调中二次抹除），并在且仅在入站执行过 bind 时执行 `RootContext.unbind()`，杜绝 Netty 线程池脏读与事务悬挂；
    - **零信任内网防穿透**：平滑条件探测 Sa-Token。当微服务开启 `same-token.check=true` 时，Consumer 自动附加 `Same-Token`，Provider 强制执行合法性校验，缺失或无效凭据直接 Fail-Fast 401 阻断；支持 `injvm` 本地短路调用豁免与 `same-token.exclude-interfaces` 接口白名单精确/通配豁免。
 
 4. **因果异常保真、TraceId 回传与反序列化安全防御 (Causal Exception Defense)**：

@@ -25,7 +25,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.slf4j.MDC;
+import org.springframework.context.i18n.LocaleContextHolder;
+import org.springframework.context.i18n.SimpleLocaleContext;
 
+import java.util.Locale;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,6 +60,7 @@ class DubboContextPropagationFilterTest {
     }
 
     private void cleanAllContexts() {
+        LocaleContextHolder.resetLocaleContext();
         UserContextHolder.clear();
         TenantContextHolder.clear();
         TrafficContextHolder.clear();
@@ -354,5 +358,149 @@ class DubboContextPropagationFilterTest {
         assertThat(attachmentGetter.apply(DubboTrafficPropagationSupport.TRAFFIC_RULE)).isNull();
         assertThat(attachmentGetter.apply(DubboSeataPropagationSupport.TX_XID)).isNull();
         assertThat(attachmentGetter.apply(DubboSeataPropagationSupport.TX_XID_LOWERCASE)).isNull();
+        assertThat(attachmentGetter.apply(DubboContextPropagationFilter.ACCEPT_LANGUAGE)).isNull();
+    }
+
+    @Test
+    @DisplayName("语种上下文双向透传: Consumer en-US 写入 Accept-Language 并在 Provider 还原 Locale.US 后无污染清理")
+    void testLocalePropagationConsumerToProviderAndReset() {
+        // 1. Consumer 侧设置 Locale.US 出站写入 Accept-Language
+        LocaleContextHolder.setLocale(Locale.US);
+        Invoker<?> consumerInvoker = mock(Invoker.class);
+        when(consumerInvoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/io.github.atengk.cloud.dubbo.api.DemoService?side=consumer"));
+        when(consumerInvoker.invoke(any())).thenReturn(new AppResponse("ok"));
+
+        RpcInvocation consumerInvocation = new RpcInvocation();
+        filter.invoke(consumerInvoker, consumerInvocation);
+
+        String propagatedTag = RpcContext.getClientAttachment().getAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE);
+        assertThat(propagatedTag).isEqualTo("en-US");
+        assertThat(consumerInvocation.getAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE)).isEqualTo("en-US");
+
+        // 2. 清空线程上下文模拟跨进程到达 Provider
+        LocaleContextHolder.resetLocaleContext();
+        RpcContext.removeClientAttachment();
+
+        Invoker<?> providerInvoker = mock(Invoker.class);
+        when(providerInvoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/io.github.atengk.cloud.dubbo.api.DemoService?side=provider"));
+        RpcInvocation providerInvocation = new RpcInvocation();
+        providerInvocation.setAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE, propagatedTag);
+
+        when(providerInvoker.invoke(any())).thenAnswer(inv -> {
+            assertThat(LocaleContextHolder.getLocale()).isEqualTo(Locale.US);
+            return new AppResponse("ok");
+        });
+
+        Result providerResult = filter.invoke(providerInvoker, providerInvocation);
+        filter.onResponse(providerResult, providerInvoker, providerInvocation);
+        assertThat(LocaleContextHolder.getLocaleContext()).isNull();
+    }
+
+    @Test
+    @DisplayName("Provider 语种上下文恢复: 执行前后（含异常与 onResponse 回调）精准还原原线程 LocaleContext")
+    void testProviderRestoresExistingLocaleContextOnSuccessAndError() {
+        LocaleContextHolder.setLocale(Locale.JAPAN);
+
+        Invoker<?> invoker = mock(Invoker.class);
+        when(invoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/io.github.atengk.cloud.dubbo.api.DemoService?side=provider"));
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8");
+
+        when(invoker.invoke(any())).thenAnswer(inv -> {
+            assertThat(LocaleContextHolder.getLocale()).isEqualTo(Locale.SIMPLIFIED_CHINESE);
+            return new AppResponse("ok");
+        });
+
+        Result result = filter.invoke(invoker, invocation);
+        filter.onResponse(result, invoker, invocation);
+        assertThat(LocaleContextHolder.getLocaleContext()).isNotNull();
+        assertThat(LocaleContextHolder.getLocale()).isEqualTo(Locale.JAPAN);
+
+        // 异常路径同样必须精准恢复原线程 Locale.JAPAN
+        when(invoker.invoke(any())).thenThrow(new RuntimeException("boom"));
+        assertThatThrownBy(() -> filter.invoke(invoker, invocation))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessage("boom");
+        filter.onError(new RuntimeException("boom"), invoker, invocation);
+        assertThat(LocaleContextHolder.getLocale()).isEqualTo(Locale.JAPAN);
+    }
+
+    @Test
+    @DisplayName("propagateLocale=false 时零介入: Consumer 跳过写入与清理，Provider 跳过覆写")
+    void testPropagateLocaleDisabledSkipsBothSides() {
+        AtengDubboProperties props = new AtengDubboProperties();
+        props.getContext().setPropagateLocale(false);
+        DubboPropertiesHolder.set(props);
+
+        // Consumer 侧零介入：不写入本地语种，也不清理调用方手工设置的附件
+        LocaleContextHolder.setLocale(Locale.FRANCE);
+        RpcContext.getClientAttachment().setAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE, "manual-keep");
+
+        Invoker<?> consumerInvoker = mock(Invoker.class);
+        when(consumerInvoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/io.github.atengk.cloud.dubbo.api.DemoService?side=consumer"));
+        when(consumerInvoker.invoke(any())).thenReturn(new AppResponse("ok"));
+
+        RpcInvocation consumerInvocation = new RpcInvocation();
+        consumerInvocation.setAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE, "manual-keep");
+        filter.invoke(consumerInvoker, consumerInvocation);
+        assertThat(RpcContext.getClientAttachment().getAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE))
+                .isEqualTo("manual-keep");
+        assertThat(consumerInvocation.getAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE))
+                .isEqualTo("manual-keep");
+
+        // Provider 侧零介入：保持原线程语种不被覆写
+        LocaleContextHolder.setLocaleContext(new SimpleLocaleContext(Locale.GERMANY));
+        Invoker<?> providerInvoker = mock(Invoker.class);
+        when(providerInvoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/io.github.atengk.cloud.dubbo.api.DemoService?side=provider"));
+        RpcInvocation providerInvocation = new RpcInvocation();
+        providerInvocation.setAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE, "en-US");
+        when(providerInvoker.invoke(any())).thenAnswer(inv -> {
+            assertThat(LocaleContextHolder.getLocale()).isEqualTo(Locale.GERMANY);
+            return new AppResponse("ok");
+        });
+
+        filter.invoke(providerInvoker, providerInvocation);
+        assertThat(LocaleContextHolder.getLocale()).isEqualTo(Locale.GERMANY);
+    }
+
+    @Test
+    @DisplayName("Provider 语种防卫与 Consumer 同线程清理: 忽略畸形/空值/und 标签且二次调用自动清洗旧 Accept-Language")
+    void testMalformedLocaleIgnoredAndConsumerReconcilesStaleLocale() {
+        // 1. Provider 安全忽略畸形与无意义标签
+        LocaleContextHolder.setLocale(Locale.KOREA);
+        Invoker<?> providerInvoker = mock(Invoker.class);
+        when(providerInvoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/io.github.atengk.cloud.dubbo.api.DemoService?side=provider"));
+        when(providerInvoker.invoke(any())).thenAnswer(inv -> {
+            assertThat(LocaleContextHolder.getLocale()).isEqualTo(Locale.KOREA);
+            return new AppResponse("ok");
+        });
+
+        for (String badTag : new String[]{"", "   ", "null", "und", "invalid@@@", "*, *;q=0.5"}) {
+            RpcInvocation badInv = new RpcInvocation();
+            badInv.setAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE, badTag);
+            filter.invoke(providerInvoker, badInv);
+            assertThat(LocaleContextHolder.getLocale()).isEqualTo(Locale.KOREA);
+        }
+
+        // 2. Consumer 同线程清空 LocaleContext 后二次调用彻底清除残留 Accept-Language
+        LocaleContextHolder.resetLocaleContext();
+        Invoker<?> consumerInvoker = mock(Invoker.class);
+        when(consumerInvoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/io.github.atengk.cloud.dubbo.api.DemoService?side=consumer"));
+        when(consumerInvoker.invoke(any())).thenReturn(new AppResponse("ok"));
+
+        RpcContext.getClientAttachment().setAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE, "en-US");
+        RpcInvocation staleInv = new RpcInvocation();
+        staleInv.setAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE, "en-US");
+        filter.invoke(consumerInvoker, staleInv);
+
+        assertThat(RpcContext.getClientAttachment().getAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE)).isNull();
+        assertThat(staleInv.getAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE)).isNull();
     }
 }

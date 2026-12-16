@@ -14,6 +14,8 @@ import io.github.atengk.cloud.sample.dubbo.model.TradeBillingResult;
 import org.apache.dubbo.common.stream.StreamObserver;
 import org.apache.dubbo.config.annotation.DubboService;
 import org.slf4j.MDC;
+import org.springframework.context.i18n.LocaleContext;
+import org.springframework.context.i18n.LocaleContextHolder;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -90,6 +92,10 @@ public class TradeBillingDubboServiceImpl implements TradeBillingDubboService {
         context.put("ignoreTenant", String.valueOf(TenantContextHolder.isIgnoreTenant()));
         context.put("trafficTag", MDC.get(DubboContextPropagationFilter.TRAFFIC_TAG));
         context.put("xid", DubboSeataPropagationSupport.getXID());
+        LocaleContext localeContext = LocaleContextHolder.getLocaleContext();
+        if (localeContext != null && localeContext.getLocale() != null) {
+            context.put("locale", localeContext.getLocale().toLanguageTag());
+        }
 
         var trafficSnapshot = DubboTrafficPropagationSupport.getSnapshot();
         if (trafficSnapshot != null) {
