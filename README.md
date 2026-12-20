@@ -69,7 +69,7 @@ flowchart TD
         <dependency>
             <groupId>io.github.atengk</groupId>
             <artifactId>ateng-cloud-bom</artifactId>
-            <version>1.1.1</version>
+            <version>1.2.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
