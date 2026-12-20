@@ -581,6 +581,7 @@ class SaTokenGatewayFilterTest {
     @Test
     @DisplayName("Sec-WebSocket-Protocol 鉴权令牌多格式受控剥离并保留 RFC 6455 子协议与默认关闭态")
     void testStripSubprotocolBearerMultiFormatsAndOptInSwitch() {
+        setupRealReactorSaContext();
         AtengGatewaySecurityProperties properties = new AtengGatewaySecurityProperties();
         properties.setSameTokenEnabled(false);
         properties.setExcludePaths(List.of("/ws/**"));
