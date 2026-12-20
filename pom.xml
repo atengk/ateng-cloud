@@ -58,8 +58,8 @@
         <spring-boot.version>3.3.13</spring-boot.version>
         <spring-cloud.version>2023.0.6</spring-cloud.version>
         <spring-cloud-alibaba.version>2023.0.3.4</spring-cloud-alibaba.version>
-        <dubbo.version>3.3.6</dubbo.version>
-        <seata.version>2.5.0</seata.version>
+        <dubbo.version>3.3.7</dubbo.version>
+        <seata.version>2.6.0</seata.version>
         <sa-token.version>1.46.0</sa-token.version>
         <transmittable-thread-local.version>2.14.5</transmittable-thread-local.version>
 
@@ -67,9 +67,9 @@
         <maven-compiler-plugin.version>3.16.0</maven-compiler-plugin.version>
         <maven-source-plugin.version>3.4.0</maven-source-plugin.version>
         <maven-javadoc-plugin.version>3.12.0</maven-javadoc-plugin.version>
-        <maven-surefire-plugin.version>3.5.2</maven-surefire-plugin.version>
+        <maven-surefire-plugin.version>3.6.1</maven-surefire-plugin.version>
         <maven-gpg-plugin.version>3.2.8</maven-gpg-plugin.version>
-        <central-publishing-maven-plugin.version>0.11.0</central-publishing-maven-plugin.version>
+        <central-publishing-maven-plugin.version>0.12.0</central-publishing-maven-plugin.version>
 
         <!-- Surefire 测试参数 (Java 21+ 动态代理增强，默认空以兼容 Java 17) -->
         <argLine></argLine>
