@@ -274,4 +274,163 @@ class GatewayTenantFilterTest {
             return Mono.empty();
         }).block();
     }
+
+    @Test
+    @DisplayName("allowHeaderPaths 命中时未登录流量校验通过并同步回写清洗后单值至属性与请求头，未命中路径剥离")
+    void testAllowHeaderPathsMatchesAndStripsOthers() {
+        AtengGatewayTenantProperties properties = new AtengGatewayTenantProperties();
+        properties.setAllowHeader(false);
+        properties.setAllowHeaderPaths(List.of(" ", "/app/**"));
+        GatewayTenantFilter tenantFilter = new GatewayTenantFilter(properties);
+
+        // 1. 命中路径且含首尾空白 -> trim 后双写 ATTR_TENANT_ID 与出站请求头
+        MockServerWebExchange appExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/app/catalog")
+                        .header(GatewayConstants.X_TENANT_ID, " 1001 ")
+                        .build());
+        tenantFilter.filter(appExchange, ex -> {
+            assertEquals("1001", ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertEquals(List.of("1001"), ex.getRequest().getHeaders().get(GatewayConstants.X_TENANT_ID));
+            assertEquals("1001", ex.getAttribute(GatewayConstants.ATTR_TENANT_ID));
+            return Mono.empty();
+        }).block();
+
+        // 2. 同值重复头 -> 归一化为单值
+        MockServerWebExchange duplicateSameExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/app/items")
+                        .header(GatewayConstants.X_TENANT_ID, " 1001 ", "1001")
+                        .build());
+        tenantFilter.filter(duplicateSameExchange, ex -> {
+            assertEquals(List.of("1001"), ex.getRequest().getHeaders().get(GatewayConstants.X_TENANT_ID));
+            assertEquals("1001", ex.getAttribute(GatewayConstants.ATTR_TENANT_ID));
+            return Mono.empty();
+        }).block();
+
+        // 3. 未命中路径 -> 彻底剥离
+        MockServerWebExchange adminExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/admin/auth/login")
+                        .header(GatewayConstants.X_TENANT_ID, "1001")
+                        .build());
+        tenantFilter.filter(adminExchange, ex -> {
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertNull(ex.getAttribute(GatewayConstants.ATTR_TENANT_ID));
+            return Mono.empty();
+        }).block();
+
+        // 4. 编码绕过 rawPath 与大小写不一致 -> Fail-Closed 不误放行并剥离
+        MockServerWebExchange encodedExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/%61pp/catalog")
+                        .header(GatewayConstants.X_TENANT_ID, "1001")
+                        .build());
+        tenantFilter.filter(encodedExchange, ex -> {
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertNull(ex.getAttribute(GatewayConstants.ATTR_TENANT_ID));
+            return Mono.empty();
+        }).block();
+
+        MockServerWebExchange upperCaseExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/APP/catalog")
+                        .header(GatewayConstants.X_TENANT_ID, "1001")
+                        .build());
+        tenantFilter.filter(upperCaseExchange, ex -> {
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertNull(ex.getAttribute(GatewayConstants.ATTR_TENANT_ID));
+            return Mono.empty();
+        }).block();
+
+        // 5. 空路径兜底 "/" 匹配
+        AtengGatewayTenantProperties rootProps = new AtengGatewayTenantProperties();
+        rootProps.setAllowHeaderPaths(List.of("/"));
+        GatewayTenantFilter rootFilter = new GatewayTenantFilter(rootProps);
+        MockServerWebExchange rootExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("")
+                        .header(GatewayConstants.X_TENANT_ID, "1001")
+                        .build());
+        rootFilter.filter(rootExchange, ex -> {
+            assertEquals("1001", ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertEquals("1001", ex.getAttribute(GatewayConstants.ATTR_TENANT_ID));
+            return Mono.empty();
+        }).block();
+
+        // 6. null 兜底空列表语义
+        properties.setAllowHeaderPaths(null);
+        assertEquals(List.of(), properties.getAllowHeaderPaths());
+    }
+
+    @Test
+    @DisplayName("匿名放行分支下非法格式、控制字符、超长及多值冲突返回 400，纯空白值剥离且不报错")
+    void testAnonymousHeaderValidationBlankAndConflict() {
+        AtengGatewayTenantProperties pathProps = new AtengGatewayTenantProperties();
+        pathProps.setAllowHeader(false);
+        pathProps.setAllowHeaderPaths(List.of("/app/**"));
+        GatewayTenantFilter pathFilter = new GatewayTenantFilter(pathProps);
+
+        AtengGatewayTenantProperties globalProps = new AtengGatewayTenantProperties();
+        globalProps.setAllowHeader(true);
+        GatewayTenantFilter globalFilter = new GatewayTenantFilter(globalProps);
+
+        // 1. 纯空白值 -> 剥离且不报错
+        MockServerWebExchange blankExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/app/catalog")
+                        .header(GatewayConstants.X_TENANT_ID, "   ")
+                        .build());
+        pathFilter.filter(blankExchange, ex -> {
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertNull(ex.getAttribute(GatewayConstants.ATTR_TENANT_ID));
+            return Mono.empty();
+        }).block();
+
+        // 2. 非法格式样本（路径穿越、结尾点、控制符、首尾换行、超 64 位）
+        String overLong = "a".repeat(65);
+        List<String> invalidValues = List.of("../evil", "tenant.", "1001\r\n", "\n1001", "1001\u0000", "bad tenant", overLong);
+        for (String invalid : invalidValues) {
+            MockServerWebExchange badPathEx = MockServerWebExchange.from(
+                    MockServerHttpRequest.get("/app/catalog")
+                            .header(GatewayConstants.X_TENANT_ID, invalid)
+                            .build());
+            BusinessException ex1 = assertThrows(BusinessException.class,
+                    () -> pathFilter.filter(badPathEx, ex -> Mono.empty()).block());
+            assertEquals(CommonResultCode.BAD_REQUEST.getCode(), ex1.getCode());
+
+            MockServerWebExchange badGlobalEx = MockServerWebExchange.from(
+                    MockServerHttpRequest.get("/public/info")
+                            .header(GatewayConstants.X_TENANT_ID, invalid)
+                            .build());
+            BusinessException ex2 = assertThrows(BusinessException.class,
+                    () -> globalFilter.filter(badGlobalEx, ex -> Mono.empty()).block());
+            assertEquals(CommonResultCode.BAD_REQUEST.getCode(), ex2.getCode());
+        }
+
+        // 3. 多值冲突 -> 400 Fail-Fast
+        MockServerWebExchange conflictExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/app/catalog")
+                        .header(GatewayConstants.X_TENANT_ID, "1001", "2002")
+                        .build());
+        BusinessException conflictEx = assertThrows(BusinessException.class,
+                () -> pathFilter.filter(conflictExchange, ex -> Mono.empty()).block());
+        assertEquals(CommonResultCode.BAD_REQUEST.getCode(), conflictEx.getCode());
+    }
+
+    @Test
+    @DisplayName("已登录普通用户访问命中 allowHeaderPaths 的路径时仍锁定会话租户，绝不受 allowHeaderPaths 影响")
+    void testAuthenticatedUserIgnoresAllowHeaderPaths() {
+        AtengGatewayTenantProperties properties = new AtengGatewayTenantProperties();
+        properties.setAllowHeader(false);
+        properties.setAllowHeaderPaths(List.of("/app/**"));
+        GatewayTenantFilter tenantFilter = new GatewayTenantFilter(properties);
+
+        MockServerWebExchange exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/app/catalog")
+                        .header(GatewayConstants.X_TENANT_ID, "9999")
+                        .build());
+        exchange.getAttributes().put(GatewayConstants.ATTR_AUTHENTICATED, Boolean.TRUE);
+        exchange.getAttributes().put(GatewayConstants.ATTR_USER_ID, "member-1");
+        exchange.getAttributes().put(GatewayConstants.ATTR_TENANT_ID, "1001");
+
+        tenantFilter.filter(exchange, ex -> {
+            assertEquals("1001", ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertEquals("1001", ex.getAttribute(GatewayConstants.ATTR_TENANT_ID));
+            return Mono.empty();
+        }).block();
+    }
 }

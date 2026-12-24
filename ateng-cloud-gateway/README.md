@@ -24,7 +24,7 @@
 | `GatewaySecurityHeadersFilter` | 响应式 `WebFilter` | `ORDER_SECURITY_HEADERS` (`HIGHEST_PRECEDENCE` = `-2147483648`) | 注入 OWASP 等保三级安全响应头、去重重复 CORS 头、在跨域生效时自动增量追加签名/加密头至 `Access-Control-Expose-Headers`，并为 `text/event-stream` 自动补全防缓冲响应头 | `security-headers.enabled=true`（默认开启） |
 | `GatewayPathValidationFilter` | `GlobalFilter` | `ORDER_PATH_VALIDATION` (`HIGHEST_PRECEDENCE + 1` = `-2147483647`) | 折叠多重斜杠并校验 URI，拦截 `..`、`%2e%2e` 与空字节目录穿越攻击直接 400 阻断 | `security.path-validation-enabled=true`（默认开启） |
 | `GatewayTraceFilter` | `GlobalFilter` | `ORDER_TRACE` (`HIGHEST_PRECEDENCE + 2` = `-2147483646`) | 提取并校验入站 `X-Trace-Id` / W3C `traceparent`（非空、长度 `<= 64`、安全字符集 `[a-zA-Z0-9\-_.:]`），非法值丢弃并兜底生成 32 位无横杠 UUID，绑定 Reactor `ContextView` 并在 `beforeCommit` 阶段无条件单值归一响应头（消除与下游服务双写叠加及断链） | `security.trace-enabled=true`（默认开启） |
-| `GatewayHeaderSanitizeFilter` | `GlobalFilter` | `ORDER_HEADER_SANITIZE` (`HIGHEST_PRECEDENCE + 3` = `-2147483645`) | 物理剥离公网伪造的 `X-User-Id`、`X-Tenant-Id`、`Same-Token`、`TX_XID`、`X-Traffic-*` 及开放签名受信透传头等内部敏感标头（保留入站签名凭据头） | `security.header-sanitize-enabled=true`（默认开启） |
+| `GatewayHeaderSanitizeFilter` | `GlobalFilter` | `ORDER_HEADER_SANITIZE` (`HIGHEST_PRECEDENCE + 3` = `-2147483645`) | 物理剥离公网伪造的 `X-User-Id`、`X-Tenant-Id`、`Same-Token`、`TX_XID`、`X-Traffic-*` 及开放签名受信透传头等内部敏感标头（保留入站签名凭据头；当 `tenant.allow-header=true` 或 `tenant.enabled=true` 且命中 `tenant.allow-header-paths` 时受控免剥离租户头） | `security.header-sanitize-enabled=true`（默认开启） |
 | `GatewayClientIpFilter` | `GlobalFilter` | `ORDER_CLIENT_IP` (`HIGHEST_PRECEDENCE + 4` = `-2147483644`) | 依据 `trusted-proxy-count` 从右向左安全倒推真实客户端 IP，写入 `ATTR_CLIENT_IP` 与 `X-Real-IP` | `security.client-ip-enabled=true`（默认开启） |
 | `GatewayIpFilter` | `GlobalFilter` | `ORDER_IP_FILTER` (`HIGHEST_PRECEDENCE + 5` = `-2147483643`) | 依托 `IpFilterProvider` 执行 IPv4/IPv6 与 CIDR 掩码黑白名单匹配，未授权直接 403 熔断 | `security.ip-filter-enabled=true`（默认开启） |
 | `OpenApiGuardFilter` | 响应式 `WebFilter` | `ORDER_OPENAPI_GUARD` (`HIGHEST_PRECEDENCE + 6` = `-2147483642`) | 守卫 `/docs`、`/v3/api-docs/**` 与 Swagger 资源，提供 `DISABLED`/`BASIC`/`SA_TOKEN`/`PUBLIC` 四模管控 | `openapi.enabled=true`（默认开启） |
@@ -32,7 +32,7 @@
 | `GatewaySignGuardFilter` | `GlobalFilter` | `ORDER_SIGN_GUARD` (`-101`) | 校验开放平台四签名头（支持自定义头名、禁静态回退、`LEGACY`/`STANDARD`、多算法 `HMAC_SHA256`/`RSA`/`SM2`、401/403 分级拒止、受信上下文下游透传及可选出站响应回签） | `sign.enabled=true`（默认关闭） |
 | `SaTokenGatewayFilter` | `GlobalFilter` | `ORDER_SA_TOKEN` (`-100`) | 反应式集中登录校验（支持多账号 `login-type-mappings` 路由、`<tokenName>-<loginType>` 懒加载、`login_user` JSON 与 `{tenantId}_{userId}` 解包、超管身份解析）、纯匿名通道隔离（`anonymous-only-paths`）、WebSocket 握手一次性短票据核销与 `Sec-WebSocket-Protocol` Bearer 剥离及白名单同步；按 `same-token-enabled` 动态签发 `Same-Token`/`SAME_TOKEN`/`SA-SAME-TOKEN`、`X-User-Id` 与租户锁定标记 | `security.sa-token-enabled=true`（默认开启） |
 | `GatewayCryptoFilter` | `GlobalFilter` | `ORDER_CRYPTO` (`-95`) | 边缘 `RSA_AES_GCM`/`SM2_SM4_GCM` 混合加解密、多版本密钥轮转、AAD 绑定、SPA `REQUEST_SESSION_KEY` 无体握手，放行流式传输与 `GET` + `Upgrade: websocket` 握手，与 `-101` 构成 `Encrypt-then-Sign` | `crypto.enabled=true`（默认关闭） |
-| `GatewayTenantFilter` | `GlobalFilter` | `ORDER_TENANT` (`-90`) | 鉴权优先锁定会话 `tenantId`；支持平台超管在 `allow-super-admin-switch=true` 下经格式与 `GatewayTenantSwitchValidator` 校验后受控切租户；匿名流量受 `tenant.allow-header` 控制 | `tenant.enabled=true`（默认开启） |
+| `GatewayTenantFilter` | `GlobalFilter` | `ORDER_TENANT` (`-90`) | 鉴权优先锁定会话 `tenantId`；支持平台超管在 `allow-super-admin-switch=true` 下经格式与 `GatewayTenantSwitchValidator` 校验后受控切租户；匿名流量支持 `tenant.allow-header` 与 `tenant.allow-header-paths` 并集放行，并强制执行格式校验、控制字符/多值冲突 `400` 拦截与单值清洗回写 | `tenant.enabled=true`（默认开启） |
 | `GatewayTrafficTagFilter` | `GlobalFilter` | `ORDER_TRAFFIC_TAG` (`-80`) | 依托 `TrafficTagResolver` 决议全链路灰度标签 `X-Traffic-Tag`；未解析出标签时剥离外部伪造值 | `traffic.enabled=true`（默认开启） |
 | `GatewayRateLimitResponseFilter` | `GlobalFilter` | `ORDER_RATE_LIMIT_RESPONSE` (`-20`) | 仅拦截网关自身限流 HTTP 429，释放原 `DataBuffer`、清除残留 `Content-Encoding`/`Transfer-Encoding` 后输出标准 `Result` JSON 与精确 `Content-Length`；已路由下游 429 原样透传 | `rate-limiter.enabled=true`（默认开启） |
 | `GatewayAccessLogFilter` | `GlobalFilter` | `ORDER_ACCESS_LOG` (`LOWEST_PRECEDENCE` = `2147483647`) | 基于 Reactor `doFinally` 无阻塞输出单行 `[ACCESS]` 日志与慢请求 WARN，支持 Query 脱敏与 256 字符截断 | `access-log.enabled=true`（默认关闭） |
@@ -102,7 +102,7 @@
 | `ateng.cloud.gateway.security.enabled` | `boolean` | `true` | 是否启用边缘安全防卫与鉴权子装配模块总开关 |
 | `ateng.cloud.gateway.security.path-validation-enabled` | `boolean` | `true` | 是否启用 URI 规范化与目录穿越防卫过滤器 |
 | `ateng.cloud.gateway.security.header-sanitize-enabled` | `boolean` | `true` | 是否启用入站敏感与内部受信标头物理剥离过滤器 |
-| `ateng.cloud.gateway.security.sanitize-headers` | `List<String>` | `["X-User-Id", "X-Tenant-Id", "X-Ignore-Tenant", "Same-Token", "SAME_TOKEN", "SA-SAME-TOKEN", "TX_XID", "X-Traffic-Lane", "X-Traffic-Rule"]` | 入站强制剥离的敏感内部标头名清单（当 `tenant.allow-header=true` 时受控放行租户标头） |
+| `ateng.cloud.gateway.security.sanitize-headers` | `List<String>` | `["X-User-Id", "X-Tenant-Id", "X-Ignore-Tenant", "Same-Token", "SAME_TOKEN", "SA-SAME-TOKEN", "TX_XID", "X-Traffic-Lane", "X-Traffic-Rule"]` | 入站强制剥离的敏感内部标头名清单（当 `tenant.allow-header=true` 或 `tenant.enabled=true` 且命中 `tenant.allow-header-paths` 时受控放行租户标头） |
 | `ateng.cloud.gateway.security.client-ip-enabled` | `boolean` | `true` | 是否启用真实公网客户端 IP 倒推解析过滤器 |
 | `ateng.cloud.gateway.security.trusted-proxy-count` | `int` | `1` | 网关前置可信反向代理层数（如 1 层 Nginx/SLB 填 `1`） |
 | `ateng.cloud.gateway.security.ip-filter-enabled` | `boolean` | `true` | 是否启用 IP 黑白名单边缘拦截过滤器 |
@@ -140,6 +140,7 @@
 | `ateng.cloud.gateway.traffic.zone` | `String` | `null` | 当前网关节点所属机房/可用区标识（非空时映射为 `spring.cloud.loadbalancer.zone` 实现同机房亲和） |
 | `ateng.cloud.gateway.tenant.enabled` | `boolean` | `true` | 是否启用多租户入站解析与防越权跨越隔离过滤器 |
 | `ateng.cloud.gateway.tenant.allow-header` | `boolean` | `false` | 未登录开放/白名单请求是否允许读取入站 `X-Tenant-Id`（默认严格禁止，已登录态始终以令牌内 `tenantId` 为准） |
+| `ateng.cloud.gateway.tenant.allow-header-paths` | `List<String>` | `[]` | 仅对指定 Ant 路径白名单（基于 `rawPath` 区分大小写匹配）的未登录流量受控放行入站 `X-Tenant-Id`，与 `allow-header` 取并集且仅在 `tenant.enabled=true` 时联动免剥离；命中后强制校验格式与多值冲突 |
 | `ateng.cloud.gateway.tenant.header-name` | `String` | `X-Tenant-Id` | 向下游微服务传递多租户标识的 HTTP 标头名称 |
 | `ateng.cloud.gateway.tenant.allow-super-admin-switch` | `boolean` | `false` | 是否允许平台超级管理员通过请求头受控临时切换目标租户上下文（默认严格关闭） |
 | `ateng.cloud.gateway.tenant.platform-tenant-ids` | `List<String>` | `[]` | 允许执行跨租户切换的平台租户白名单（默认空集合不额外限制；非空时须同时命中平台租户与超管身份） |
@@ -329,6 +330,7 @@ ateng:
       tenant:
         enabled: true
         allow-header: false # 默认严格禁止未登录请求透传外部 X-Tenant-Id
+        allow-header-paths: [] # 可按需配置 Ant 路径白名单（如 ["/app/**"]）仅对消费端匿名流量受控放行
         header-name: X-Tenant-Id
         allow-super-admin-switch: false # 默认关闭；开启后仅平台超级管理员经校验可切换目标租户
         platform-tenant-ids: [] # 非空时须同时命中超管角色与平台租户白名单（如 ["0"]）
@@ -457,7 +459,7 @@ public class GatewayAuthController {
 - **零信任内网闭环与多账号隔离**：`SaTokenGatewayFilter`（Order `-100`）先基于 `login-type-mappings`（采用 `AntPathMatcher.getPatternComparator` 最具体模式优先仲裁，未命中回退 `default-login-type`）确定目标账号体系并解析 `StpLogic`（优先复用 `SaManager` 已注册实例，未注册时使用 `ReentrantLock` 无 Pinning 懒加载注册 `<tokenName>-<loginType>`），跨账号凭据严格 401 零回退；校验通过后出站重注纯净 `X-User-Id` 并调用 `SaSameUtil.getToken()` 同步签发 `Same-Token`、`SAME_TOKEN` 与 `SA-SAME-TOKEN`（兼容 `ateng-boot-satoken` 原生 `@CheckSameToken`）；下游微服务强制开启 `sa-token.same-token.check=true`，未携带有效同源凭据的内网直连流量立即 Fail-Closed 401 阻断。
 - **`LoginUser` 协议兼容与复合主键解包**：全兼容读取 Account Session 与 TokenSession 中的 `login_user` JSON 载荷（经 `ateng-boot-core` `JsonUtil` 解析）、`switch_target_user_id` 模拟态、`"tenantId"` 直接键值与 JWT `extra`；当缺少 `login_user` 且 `composite-login-id-enabled=true` 时受控按首个 `_` 解包 `{tenantId}_{userId}`，避免复合串原样透传下游；命中普通白名单路径（`exclude-paths`）亦同步解析目标 `loginType` 并按需提取已登录身份；命中纯匿名通道（`anonymous-only-paths`）则优先短路并强制跳过主会话提取（即使客户端顺带携带有效 Cookie/Token 亦不注入 `X-User-Id`/会话 `X-Tenant-Id`），同时保留上游签名过滤器写入的伙伴租户并正常签发 `Same-Token`。
 - **SaReactorSyncHolder 响应桥接**：WebFlux 控制器内同步调用 `StpUtil` / `StpLogic` 时，必须使用 `SaReactorSyncHolder.setContext(exchange, ...)` 包裹并在单步回调结束时自动清理，防止跨请求 ThreadLocal 脏读。
-- **多租户防越权与超管受控切换不变量**：`GatewayTenantFilter`（Order `-90`）默认强制以已认证令牌会话绑定的 `tenantId` 覆盖一切外部入站租户头；仅当显式开启 `allow-super-admin-switch=true` 时，`GatewayHeaderSanitizeFilter` 先行暂存并物理剥离入站 `X-Tenant-Id`，鉴权确认平台租户白名单（`platform-tenant-ids`）与超管角色/权限后，由 `GatewayTenantFilter` 校验安全字符集格式与可选响应式 `GatewayTenantSwitchValidator` SPI 放行切换（普通用户与匿名流量仍 100% 锁死，若下游微服务亦挂载了 `ateng-boot-satoken` 拦截器，须同步开启 `sa-token.tenant.allow-super-admin-switch=true` 防止二次覆写）。
+- **多租户防越权、路径级匿名放行与超管受控切换不变量**：`GatewayTenantFilter`（Order `-90`）默认强制以已认证令牌会话绑定的 `tenantId` 覆盖一切外部入站租户头；面向未登录消费端多租户场景，可将 `allow-header` 保持 `false` 并仅配置 `allow-header-paths`（与 `allow-header` 取并集，基于 `rawPath` + 默认区分大小写 `AntPathMatcher` 匹配），`GatewayHeaderSanitizeFilter` 在 `tenant.enabled=true` 时联动免剥离命中路径的租户头，随后由 `GatewayTenantFilter` 对匿名放行流量执行严格防卫（纯空白剥离、控制字符/多值冲突/非法格式/超 64 位直接返回 `400 BusinessException`，同值重复与合法值清洗后单值双写 `ATTR_TENANT_ID` 与出站请求头），已登录流量与非命中路径绝对不受影响；仅当显式开启 `allow-super-admin-switch=true` 时，`GatewayHeaderSanitizeFilter` 先行暂存并物理剥离入站 `X-Tenant-Id`，鉴权确认平台租户白名单（`platform-tenant-ids`）与超管角色/权限后，由 `GatewayTenantFilter` 校验安全字符集格式与可选响应式 `GatewayTenantSwitchValidator` SPI 放行切换（普通用户与匿名流量仍 100% 锁死，若下游微服务亦挂载了 `ateng-boot-satoken` 拦截器，须同步开启 `sa-token.tenant.allow-super-admin-switch=true` 防止二次覆写）。
 
 ---
 
@@ -1405,6 +1407,7 @@ ateng:
       tenant:
         enabled: true
         allow-header: false
+        allow-header-paths: []
         header-name: X-Tenant-Id
         allow-super-admin-switch: false
         platform-tenant-ids: []

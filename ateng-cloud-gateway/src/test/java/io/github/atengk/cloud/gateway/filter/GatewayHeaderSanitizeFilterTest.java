@@ -11,6 +11,8 @@ import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import reactor.core.publisher.Mono;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
@@ -155,5 +157,63 @@ class GatewayHeaderSanitizeFilterTest {
         };
 
         filter.filter(exchange, chain).block();
+    }
+
+    @Test
+    @DisplayName("allowHeaderPaths 仅在 tenant.enabled=true 时免剥离租户头，未命中路径或关闭租户过滤器时仍物理剥离")
+    void testAllowHeaderPathsPreserveOnlyWhenTenantFilterEnabled() {
+        AtengGatewaySecurityProperties securityProperties = new AtengGatewaySecurityProperties();
+        AtengGatewayTenantProperties tenantProperties = new AtengGatewayTenantProperties();
+        tenantProperties.setEnabled(true);
+        tenantProperties.setAllowHeader(false);
+        tenantProperties.setAllowHeaderPaths(List.of("/app/**"));
+
+        GatewayHeaderSanitizeFilter filter = new GatewayHeaderSanitizeFilter(securityProperties, tenantProperties);
+
+        // 1. 命中 allowHeaderPaths -> 仅放行 X-Tenant-Id，其他敏感头照常剥离
+        MockServerWebExchange appExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/app/catalog")
+                        .header(GatewayConstants.X_TENANT_ID, "1001")
+                        .header(GatewayConstants.X_USER_ID, "forged-user")
+                        .header(GatewayConstants.SAME_TOKEN, "forged-same")
+                        .build());
+        filter.filter(appExchange, ex -> {
+            assertEquals("1001", ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.SAME_TOKEN));
+            return Mono.empty();
+        }).block();
+
+        // 2. 未命中 allowHeaderPaths -> 物理剥离 X-Tenant-Id
+        MockServerWebExchange adminExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/admin/auth/login")
+                        .header(GatewayConstants.X_TENANT_ID, "1001")
+                        .build());
+        filter.filter(adminExchange, ex -> {
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            return Mono.empty();
+        }).block();
+
+        // 3. tenant.enabled=false -> 禁用租户过滤器时 allowHeaderPaths 不免剥离，防未校验头裸透下游
+        tenantProperties.setEnabled(false);
+        MockServerWebExchange disabledExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/app/catalog")
+                        .header(GatewayConstants.X_TENANT_ID, "1001")
+                        .build());
+        filter.filter(disabledExchange, ex -> {
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            return Mono.empty();
+        }).block();
+
+        // 4. 向后兼容：allowHeader=true 且 tenant.enabled=false 时仍保持既有免剥离行为
+        tenantProperties.setAllowHeader(true);
+        MockServerWebExchange legacyGlobalExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/admin/auth/login")
+                        .header(GatewayConstants.X_TENANT_ID, "1001")
+                        .build());
+        filter.filter(legacyGlobalExchange, ex -> {
+            assertEquals("1001", ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+            return Mono.empty();
+        }).block();
     }
 }

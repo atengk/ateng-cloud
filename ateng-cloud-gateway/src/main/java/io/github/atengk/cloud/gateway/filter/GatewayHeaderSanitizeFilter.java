@@ -29,8 +29,9 @@ import java.util.Set;
  * <p>置于网关最外层边缘防御管道（{@link GatewayConstants#ORDER_HEADER_SANITIZE}），
  * 默认物理剥离入站请求中的 {@code X-User-Id}、{@code X-Tenant-Id}、{@code X-Ignore-Tenant}、
  * {@code Same-Token} 以及开放接口签名验签透传的受信标头，彻底杜绝外部恶意客户端冒充内部受信任身份实施的越权穿透攻击。
- * 若业务显式配置允许入站租户标头（{@code ateng.cloud.gateway.tenant.allow-header: true}），
- * 则放行租户标头供下游 {@link GatewayTenantFilter} 受控消费。</p>
+ * 若业务显式配置全局允许入站租户标头（{@code ateng.cloud.gateway.tenant.allow-header: true}），
+ * 或启用租户过滤器且请求路径命中 {@code ateng.cloud.gateway.tenant.allow-header-paths}，
+ * 则放行租户标头供下游 {@link GatewayTenantFilter} 受控消费与校验。</p>
  *
  * @author Ateng
  * @since 2026-10-28
@@ -67,7 +68,11 @@ public class GatewayHeaderSanitizeFilter implements GlobalFilter, Ordered {
             return chain.filter(exchange);
         }
 
-        boolean allowTenantHeader = tenantProperties != null && tenantProperties.isAllowHeader();
+        // allowHeaderPaths 联动免剥离须受 tenant.enabled 守卫，防止关闭租户过滤器后未校验标头裸透下游
+        boolean allowTenantHeader = tenantProperties != null
+                && (tenantProperties.isAllowHeader()
+                || (tenantProperties.isEnabled()
+                && GatewayTenantFilter.matchesAllowHeaderPath(exchange, tenantProperties.getAllowHeaderPaths())));
         boolean captureRequestedTenant = tenantProperties != null
                 && tenantProperties.isEnabled()
                 && tenantProperties.isAllowSuperAdminSwitch();

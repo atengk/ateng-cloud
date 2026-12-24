@@ -26,6 +26,13 @@ public class AtengGatewayTenantProperties {
     private boolean allowHeader = false;
 
     /**
+     * 允许未登录开放/白名单请求读取入站 X-Tenant-Id 请求标头的 Ant 路径白名单
+     * <p>默认空列表；与 {@link #allowHeader} 取并集（OR），仅在 {@link #enabled} 为 {@code true} 时生效。
+     * 命中路径仍须经 {@code GatewayTenantFilter} 格式与单值归一化校验后方可透传下游；已登录认证流量不受影响。</p>
+     */
+    private List<String> allowHeaderPaths = new ArrayList<>();
+
+    /**
      * 多租户标头名称 (默认 X-Tenant-Id)
      */
     private String headerName = GatewayConstants.X_TENANT_ID;
@@ -64,6 +71,14 @@ public class AtengGatewayTenantProperties {
 
     public void setAllowHeader(boolean allowHeader) {
         this.allowHeader = allowHeader;
+    }
+
+    public List<String> getAllowHeaderPaths() {
+        return allowHeaderPaths;
+    }
+
+    public void setAllowHeaderPaths(List<String> allowHeaderPaths) {
+        this.allowHeaderPaths = allowHeaderPaths != null ? allowHeaderPaths : new ArrayList<>();
     }
 
     public String getHeaderName() {

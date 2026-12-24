@@ -5,7 +5,7 @@
 ## Language
 
 **Header Sanitization**:
-网关在执行鉴权与路由转发前，强制对外部请求传入的所有内部受信标头（`X-User-Id`、`X-Tenant-Id`、`X-Ignore-Tenant`、`Same-Token`、`SA-SAME-TOKEN`、`TX_XID`、`X-Traffic-Lane`、`X-Traffic-Rule` 等）进行物理剥离与清空，仅由网关在校验合法后基于可信上下文重新生成的边界防御机制。
+网关在执行鉴权与路由转发前，强制对外部请求传入的所有内部受信标头（`X-User-Id`、`X-Tenant-Id`、`X-Ignore-Tenant`、`Same-Token`、`SA-SAME-TOKEN`、`TX_XID`、`X-Traffic-Lane`、`X-Traffic-Rule` 等）进行物理剥离与清空，仅在鉴权可信上下文或受控的全局/路径级匿名租户头白名单下重新生成或经校验放行的边界防御机制。
 _Avoid_: 请求头清理, 标头过滤, 参数重置
 
 **Zero-Trust Same-Token**:
@@ -151,6 +151,10 @@ _Avoid_: 复合主键原样转发, 无条件截断loginId, 凭据字符串混用
 **Super-Admin Tenant Switch**:
 当显式开启受控跨租户开关时，网关对入站 `X-Tenant-Id` 先行暂存并物理剥离，在集中鉴权确认平台超级管理员角色/权限与归属平台租户白名单、并校验目标租户格式与响应式 `GatewayTenantSwitchValidator` SPI 通过后，才允许临时切换目标租户上下文并锁死普通用户与匿名流量的零信任隔离机制。
 _Avoid_: 全局放开租户头, 无条件信任X-Tenant-Id, 超管硬编码租户
+
+**Path-Scoped Anonymous Tenant Header**:
+面向多租户消费端匿名流量的按路径受控放行机制：在默认关闭全局匿名租户头的前提下，仅对显式配置的 Ant 路径白名单免剥离并经格式与单值规范化校验后接受入站 `X-Tenant-Id`，已登录会话及未命中路径始终维持零信任隔离。
+_Avoid_: 全局放开租户头, 匿名免校验租户
 
 **SA-SAME-TOKEN Dual-Header**:
 网关签发内部同源数字签名凭据时同时注入 `Same-Token`、`SAME_TOKEN` 与 `SA-SAME-TOKEN` 请求头，同时兼容旧版网关契约与 `ateng-boot-satoken` 原生 `@CheckSameToken` 校验规范的出站同源签发机制。

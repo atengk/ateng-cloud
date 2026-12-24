@@ -12,6 +12,7 @@ import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.core.Ordered;
 import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.util.AntPathMatcher;
 import org.springframework.util.StringUtils;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
@@ -29,8 +30,9 @@ import java.util.regex.Pattern;
  *     <li><b>平台超管受控切换</b>：仅当显式开启 {@code allow-super-admin-switch=true}、会话具备超管身份且命中
  *     {@code platform-tenant-ids}（为空时不限制）时，才允许在校验格式与可选 {@link GatewayTenantSwitchValidator}
  *     响应式 SPI 通过后受控切换目标租户；</li>
- *     <li><b>受控开放解析</b>：未登录的开放/白名单流量，仅当配置 {@code ateng.cloud.gateway.tenant.allow-header=true}
- *     时才允许读取入站标头；若未开启则坚决剥离置空，实现零信任防线。</li>
+ *     <li><b>受控开放解析</b>：未登录的开放/白名单流量，当 {@code allow-header=true} 或请求路径命中
+ *     {@code allow-header-paths} 时才允许读取入站标头，并强制执行控制字符检查、多值冲突拒绝与格式校验后双写属性和单值出站头；
+ *     空白值剥离移除，未命中规则时坚决剥离置空，实现零信任防线。</li>
  * </ul>
  * </p>
  *
@@ -42,6 +44,8 @@ public class GatewayTenantFilter implements GlobalFilter, Ordered {
     private static final Logger log = LoggerFactory.getLogger(GatewayTenantFilter.class);
 
     private static final Pattern TENANT_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$");
+    private static final AntPathMatcher ANT_PATH_MATCHER = new AntPathMatcher();
+    private static final int MAX_LOG_VALUE_LENGTH = 128;
 
     private final AtengGatewayTenantProperties tenantProperties;
     private final GatewayTenantSwitchValidator switchValidator;
@@ -85,25 +89,95 @@ public class GatewayTenantFilter implements GlobalFilter, Ordered {
             return applyAuthenticatedTenantHeader(exchange, chain, headerName, authenticatedTenantId);
         }
 
-        // 2. 未登录/开放/白名单流量受控解析
-        boolean allowHeader = tenantProperties != null && tenantProperties.isAllowHeader();
+        // 2. 未登录/开放/白名单流量受控解析（allowHeader 与 allowHeaderPaths 取并集）
+        boolean allowHeader = tenantProperties != null
+                && (tenantProperties.isAllowHeader()
+                || matchesAllowHeaderPath(exchange, tenantProperties.getAllowHeaderPaths()));
         if (allowHeader) {
-            String incomingTenantId = exchange.getRequest().getHeaders().getFirst(headerName);
-            if (StringUtils.hasText(incomingTenantId)) {
-                String cleanTenantId = incomingTenantId.trim();
-                exchange.getAttributes().put(GatewayConstants.ATTR_TENANT_ID, cleanTenantId);
-                return chain.filter(exchange);
-            }
-        } else {
-            // 若未开启 allowHeader，确保未登录请求绝对不得携带伪造的 X-Tenant-Id
-            if (exchange.getRequest().getHeaders().containsKey(headerName)) {
-                ServerHttpRequest mutatedRequest = exchange.getRequest().mutate()
-                        .headers(httpHeaders -> httpHeaders.remove(headerName))
-                        .build();
-                return chain.filter(exchange.mutate().request(mutatedRequest).build());
+            return handleAnonymousAllowedTenantHeader(exchange, chain, headerName);
+        }
+        // 未命中放行规则时，确保未登录请求绝对不得携带伪造的 X-Tenant-Id
+        return stripTenantHeaderAndContinue(exchange, chain, headerName);
+    }
+
+    /**
+     * 判断当前请求原始路径（{@code rawPath}，空串兜底 {@code "/"}）是否命中匿名租户头放行白名单
+     *
+     * @param exchange         当前响应式请求上下文
+     * @param allowHeaderPaths Ant 路径模式白名单
+     * @return 是否命中任一有效模式
+     */
+    public static boolean matchesAllowHeaderPath(ServerWebExchange exchange, List<String> allowHeaderPaths) {
+        if (exchange == null || allowHeaderPaths == null || allowHeaderPaths.isEmpty()) {
+            return false;
+        }
+        String path = resolveRawPath(exchange);
+        for (String pattern : allowHeaderPaths) {
+            if (StringUtils.hasText(pattern) && ANT_PATH_MATCHER.match(pattern.trim(), path)) {
+                return true;
             }
         }
+        return false;
+    }
 
+    private Mono<Void> handleAnonymousAllowedTenantHeader(ServerWebExchange exchange,
+                                                          GatewayFilterChain chain,
+                                                          String headerName) {
+        List<String> rawValues = exchange.getRequest().getHeaders().get(headerName);
+        if (rawValues == null || rawValues.isEmpty()) {
+            return chain.filter(exchange);
+        }
+        String cleanTenantId = null;
+        for (String rawValue : rawValues) {
+            if (rawValue == null) {
+                continue;
+            }
+            if (containsControlChars(rawValue)) {
+                log.warn("网关拦截含控制字符的匿名租户请求头: tenantId=[{}], path=[{}]",
+                        sanitizeForLog(rawValue), sanitizeForLog(resolveRawPath(exchange)));
+                return Mono.error(badTenantFormatException());
+            }
+            String trimmed = rawValue.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            if (cleanTenantId == null) {
+                cleanTenantId = trimmed;
+            } else if (!cleanTenantId.equals(trimmed)) {
+                log.warn("网关拦截多值冲突的匿名租户请求头: header=[{}], path=[{}]",
+                        sanitizeForLog(headerName), sanitizeForLog(resolveRawPath(exchange)));
+                return Mono.error(badTenantFormatException());
+            }
+        }
+        if (cleanTenantId == null) {
+            return stripTenantHeaderAndContinue(exchange, chain, headerName);
+        }
+        if (!isValidTenantIdFormat(cleanTenantId)) {
+            log.warn("网关拦截非法格式的匿名租户请求头: tenantId=[{}], path=[{}]",
+                    sanitizeForLog(cleanTenantId), sanitizeForLog(resolveRawPath(exchange)));
+            return Mono.error(badTenantFormatException());
+        }
+        final String normalizedTenantId = cleanTenantId;
+        exchange.getAttributes().put(GatewayConstants.ATTR_TENANT_ID, normalizedTenantId);
+        if (rawValues.size() == 1 && normalizedTenantId.equals(rawValues.get(0))) {
+            return chain.filter(exchange);
+        }
+        // 使用 headers.set 强制覆盖为单值，顺带去除前后空白与同值重复头
+        ServerHttpRequest mutatedRequest = exchange.getRequest().mutate()
+                .headers(httpHeaders -> httpHeaders.set(headerName, normalizedTenantId))
+                .build();
+        return chain.filter(exchange.mutate().request(mutatedRequest).build());
+    }
+
+    private Mono<Void> stripTenantHeaderAndContinue(ServerWebExchange exchange,
+                                                    GatewayFilterChain chain,
+                                                    String headerName) {
+        if (exchange.getRequest().getHeaders().containsKey(headerName)) {
+            ServerHttpRequest mutatedRequest = exchange.getRequest().mutate()
+                    .headers(httpHeaders -> httpHeaders.remove(headerName))
+                    .build();
+            return chain.filter(exchange.mutate().request(mutatedRequest).build());
+        }
         return chain.filter(exchange);
     }
 
@@ -117,13 +191,11 @@ public class GatewayTenantFilter implements GlobalFilter, Ordered {
                     .build();
             return chain.filter(exchange.mutate().request(mutatedRequest).build());
         }
-        if (exchange.getRequest().getHeaders().containsKey(headerName)) {
-            ServerHttpRequest mutatedRequest = exchange.getRequest().mutate()
-                    .headers(httpHeaders -> httpHeaders.remove(headerName))
-                    .build();
-            return chain.filter(exchange.mutate().request(mutatedRequest).build());
-        }
-        return chain.filter(exchange);
+        return stripTenantHeaderAndContinue(exchange, chain, headerName);
+    }
+
+    private static BusinessException badTenantFormatException() {
+        return new BusinessException(CommonResultCode.BAD_REQUEST, "非法租户标识格式");
     }
 
     private Mono<Void> handleSuperAdminTenantSwitch(ServerWebExchange exchange,
@@ -197,6 +269,41 @@ public class GatewayTenantFilter implements GlobalFilter, Ordered {
             return captured;
         }
         return exchange.getRequest().getHeaders().getFirst(headerName);
+    }
+
+    private static String resolveRawPath(ServerWebExchange exchange) {
+        String rawPath = exchange.getRequest().getURI().getRawPath();
+        return StringUtils.hasText(rawPath) ? rawPath : "/";
+    }
+
+    private static boolean containsControlChars(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if ((ch < 0x20 && ch != '\t') || ch == 0x7F) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String sanitizeForLog(String value) {
+        if (value == null) {
+            return "";
+        }
+        int limit = Math.min(value.length(), MAX_LOG_VALUE_LENGTH);
+        StringBuilder sb = new StringBuilder(limit);
+        for (int i = 0; i < limit; i++) {
+            char ch = value.charAt(i);
+            if (ch < 0x20 || ch == 0x7F) {
+                sb.append('_');
+            } else {
+                sb.append(ch);
+            }
+        }
+        if (value.length() > MAX_LOG_VALUE_LENGTH) {
+            sb.append("...");
+        }
+        return sb.toString();
     }
 
     private static boolean isValidTenantIdFormat(String tenantId) {

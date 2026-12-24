@@ -80,7 +80,7 @@
 14. **多租户安全入站解析与防跨越不变量 (Multi-Tenancy Ingress Resolution & Super-Admin Controlled Switch)**：
     - 鉴权优先：已登录请求（标记 `ATTR_AUTHENTICATED` 或 `ATTR_USER_ID`）默认强制使用 Token/Session 内部绑定的真实 `tenantId` 覆盖任何入站头；即便已登录会话自身未绑定 `tenantId`，也绝不采信入站 `X-Tenant-Id`，彻底杜绝越权串租户；
     - 平台超管受控切换：当显式开启 `ateng.cloud.gateway.tenant.allow-super-admin-switch=true`（默认 `false`）时，`GatewayHeaderSanitizeFilter` 在物理剥离 `X-Tenant-Id` 前将其暂存至 Exchange 属性；经 `SaTokenGatewayFilter` 确认超管角色/权限与 `platform-tenant-ids`（为空时不限制）后，由 `GatewayTenantFilter` 执行格式正则防卫与可选响应式 `GatewayTenantSwitchValidator` SPI 校验通过后放行目标租户，同时保持普通登录用户与匿名流量绝对隔离；
-    - 开放/白名单匿名流量受控解析：仅在未登录且 `ateng.cloud.gateway.tenant.allow-header: true` 时允许读取入站 `X-Tenant-Id`，否则强制置空。
+    - 开放/白名单匿名流量受控解析：默认关闭 `ateng.cloud.gateway.tenant.allow-header=false` 且 `allow-header-paths=[]`；二者取并集（OR），`GatewayHeaderSanitizeFilter` 与 `GatewayTenantFilter` 共享基于 `rawPath`（空串兜底 `/`）与默认区分大小写 `AntPathMatcher` 的路径判定（`allow-header-paths` 联动放行须满足 `tenant.enabled=true`，防止关闭租户过滤器后未校验标头裸透下游）；未命中放行规则时继续物理剥离 `X-Tenant-Id`；命中放行且为未登录流量时，空白值剥离移除（不报 `400`），多值不同冲突或格式非法（含 `..`、结尾 `.`、非法/控制字符或超 64 位）均 Fail-Fast 返回 `400 BusinessException`（告警日志转义控制字符防注入），同值重复与合法值归一化为单值后同步回写 `ATTR_TENANT_ID` 与出站请求头。
 
 15. **URI 规范化与目录穿越攻击快速熔断 (Path Traversal & Normalization Defense)**：
     - 实现 `GatewayPathValidationFilter`：自动规范化多重斜杠（`///` $\to$ `/`）；

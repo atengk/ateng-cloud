@@ -78,6 +78,6 @@ mvn spring-boot:run -pl ateng-cloud-samples/sample-cloud-gateway -Dspring-boot.r
 mvn test -pl ateng-cloud-gateway,ateng-cloud-samples/sample-cloud-gateway -am -T 1C -nsu -B
 ```
 
-- 回归用例涵盖 `SampleGatewayHttpBoundaryE2EIntegrationTest`（真实 Netty 代理 `X-Trace-Id` 严格单值、2MB 边界与异常透传）、`SampleGatewayExceptionIntegrationTest`（短路异常响应单值 `X-Trace-Id` 及错误信封校验）、`SampleGatewayWebSocketIntegrationTest`（WebSocket 握手短票据原子消费与身份注入、Query 参数与子协议 Bearer 剥离、`GatewayCryptoFilter` 绕行、租户锁定及 `1MB` 大帧配置与 200KB 代理穿透）与 `SampleGatewayDynamicCorsAndProtocolIntegrationTest`（动态路径级 CORS 预检/拒止/公开只读剥离凭证、全局加解密与签名排除下 `form-urlencoded` 零污染透传及 `globalcors` 向后兼容）。
+- 回归用例涵盖 `SampleGatewayHttpBoundaryE2EIntegrationTest`（真实 Netty 代理 `X-Trace-Id` 严格单值、2MB 边界与异常透传）、`SampleGatewayExceptionIntegrationTest`（短路异常响应单值 `X-Trace-Id` 及错误信封校验）、`SampleGatewayWebSocketIntegrationTest`（WebSocket 握手短票据原子消费与身份注入、Query 参数与子协议 Bearer 剥离、`GatewayCryptoFilter` 绕行、租户锁定及 `1MB` 大帧配置与 200KB 代理穿透）、`SampleGatewayDynamicCorsAndProtocolIntegrationTest`（动态路径级 CORS 预检/拒止/公开只读剥离凭证、全局加解密与签名排除下 `form-urlencoded` 零污染透传及 `globalcors` 向后兼容）与 `SampleGatewayTenantAllowHeaderPathsIntegrationTest`（路径级匿名租户头放行 `allowHeaderPaths`、`HeaderSanitize → SaToken → Tenant` 联动透传与未命中剥离、空白剥离、非法格式/超长/多值冲突 `400` 拦截及登录态/纯匿名通道隔离）。
 
 > 详细原理机制、配置清单与扩展定制，请参阅核心 Starter 文档：[ateng-cloud-gateway README](../../ateng-cloud-gateway/README.md)。
