@@ -1,8 +1,11 @@
 package io.github.atengk.cloud.dubbo.filter;
 
+import io.github.atengk.cloud.dubbo.metrics.DubboMetricsManager;
+import io.github.atengk.cloud.dubbo.properties.AtengDubboMetricsProperties;
 import io.github.atengk.cloud.dubbo.properties.AtengDubboProperties;
 import io.github.atengk.cloud.dubbo.properties.AtengDubboSlowCallProperties;
 import io.github.atengk.cloud.dubbo.support.DubboAttachmentSupport;
+import io.github.atengk.cloud.dubbo.support.DubboContextHeaderSupport;
 import io.github.atengk.cloud.dubbo.support.DubboExceptionUtils;
 import io.github.atengk.cloud.dubbo.support.DubboPropertiesHolder;
 import io.github.atengk.cloud.dubbo.support.DubboSlowCallMetrics;
@@ -17,7 +20,7 @@ import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.util.ClassUtils;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 
 import java.time.Duration;
@@ -25,13 +28,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Dubbo RPC Slow Call Detection 慢调用监测与结构化告警过滤器
+ * Dubbo RPC 全量低基数耗时度量与慢调用告警过滤器
  * <p>
  * 1. 自动豁免 {@code injvm} 本地短路调用与 {@code StreamObserver} 长连接流式调用（Stream Passthrough）；
- * 2. 对单次 Unary RPC 同步与异步响应精准计时（包含 {@code onResponse} / {@code onError} 回调阶段）；
- * 3. 当实际耗时达到或超过配置阈值时，输出包含 {@code side}、{@code service}、{@code method}、
- *    {@code elapsedMs}、{@code thresholdMs}、{@code traceId} 的结构化 {@code WARN} 日志并累加
- *    Micrometer {@code dubbo.rpc.slow.calls} 指标。
+ * 2. 对单次 Unary RPC 同步与异步响应精准计时（包含 {@code onResponse} / {@code onError} 回调阶段），
+ *    并在上报后立即清理 {@link Invocation} 槽位杜绝重试复用时丢失二次计时；
+ * 3. 当 {@code metrics.record-rpc-timer=true} 时向 {@link DubboMetricsManager} 上报低基数 {@code dubbo.rpc.calls} Timer；
+ * 4. 当耗时达到慢调用阈值且未命中 {@code slow-call.exclude-interfaces} 时，输出结构化 {@code WARN} 日志并累加 {@code dubbo.rpc.slow.calls}。
+ * </p>
  *
  * @author Ateng
  * @since 2026-11-12
@@ -42,22 +46,12 @@ public class DubboSlowCallFilter implements Filter, BaseFilter.Listener {
     private static final Logger log = LoggerFactory.getLogger(DubboSlowCallFilter.class);
 
     private static final String SLOW_CALL_CONTEXT_KEY = DubboSlowCallFilter.class.getName() + ".CONTEXT";
-
     private static final Duration DEFAULT_THRESHOLD = Duration.ofMillis(3000);
-
-    private static final boolean MICROMETER_PRESENT = ClassUtils.isPresent(
-            "io.micrometer.core.instrument.MeterRegistry", DubboSlowCallFilter.class.getClassLoader());
 
     @Override
     public Result invoke(Invoker<?> invoker, Invocation invocation) throws RpcException {
         AtengDubboProperties properties = DubboPropertiesHolder.get();
-        AtengDubboSlowCallProperties slowCallProps = properties != null ? properties.getSlowCall() : null;
-        if (!isFeatureEnabled(properties, slowCallProps)) {
-            return invoker.invoke(invocation);
-        }
-
-        long thresholdMs = resolvePositiveThresholdMs(slowCallProps);
-        if (thresholdMs <= 0) {
+        if (properties != null && !properties.isEnabled()) {
             return invoker.invoke(invocation);
         }
 
@@ -65,16 +59,29 @@ public class DubboSlowCallFilter implements Filter, BaseFilter.Listener {
             return invoker.invoke(invocation);
         }
 
+        AtengDubboSlowCallProperties slowCallProps = properties != null ? properties.getSlowCall() : null;
         boolean consumerSide = DubboAttachmentSupport.isConsumerSide(invoker);
-        if (!isSideEnabled(slowCallProps, consumerSide)) {
+        String serviceName = resolveServiceName(invoker, invocation);
+
+        boolean timerActive = isRpcTimerActive(properties);
+        long thresholdMs = resolvePositiveThresholdMs(slowCallProps);
+        boolean slowCallActive = isSlowCallEnabled(slowCallProps)
+                && thresholdMs > 0
+                && isSideEnabled(slowCallProps, consumerSide)
+                && !(slowCallProps != null
+                && DubboContextHeaderSupport.matchesInterfacePattern(serviceName, slowCallProps.getExcludeInterfaces()));
+
+        if (!timerActive && !slowCallActive) {
             return invoker.invoke(invocation);
         }
 
         SlowCallContext ctx = new SlowCallContext(
                 System.nanoTime(),
                 thresholdMs,
+                slowCallActive,
+                timerActive,
                 consumerSide ? CommonConstants.CONSUMER_SIDE : CommonConstants.PROVIDER_SIDE,
-                resolveServiceName(invoker, invocation),
+                serviceName,
                 DubboExceptionUtils.resolveMethodName(invocation),
                 DubboAttachmentSupport.resolveTraceId(invocation, consumerSide)
         );
@@ -85,73 +92,100 @@ public class DubboSlowCallFilter implements Filter, BaseFilter.Listener {
         try {
             Result result = invoker.invoke(invocation);
             if (isCompletedResult(result)) {
-                reportIfSlow(ctx);
+                String outcome = (result != null && result.hasException()) ? "error" : "success";
+                reportCompletion(ctx, outcome, invocation);
             }
             return result;
         } catch (Throwable ex) {
-            reportIfSlow(ctx);
+            reportCompletion(ctx, "error", invocation);
             throw ex;
         }
     }
 
     @Override
     public void onResponse(Result appResponse, Invoker<?> invoker, Invocation invocation) {
-        reportFromInvocation(invocation);
+        String outcome = (appResponse != null && appResponse.hasException()) ? "error" : "success";
+        reportFromInvocation(invocation, outcome);
     }
 
     @Override
     public void onError(Throwable t, Invoker<?> invoker, Invocation invocation) {
-        reportFromInvocation(invocation);
+        reportFromInvocation(invocation, "error");
     }
 
-    private void reportFromInvocation(Invocation invocation) {
+    private void reportFromInvocation(@Nullable Invocation invocation, String outcome) {
         if (invocation == null) {
             return;
         }
         Object raw = invocation.get(SLOW_CALL_CONTEXT_KEY);
         if (raw instanceof SlowCallContext ctx) {
-            reportIfSlow(ctx);
+            reportCompletion(ctx, outcome, invocation);
         }
     }
 
-    private void reportIfSlow(SlowCallContext ctx) {
+    private void reportCompletion(SlowCallContext ctx, String outcome, @Nullable Invocation invocation) {
         if (!ctx.reported.compareAndSet(false, true)) {
             return;
         }
-        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - ctx.startNanos);
-        if (elapsedMs < ctx.thresholdMs) {
-            return;
+        // 清理 Invocation 槽位，避免重试复用 Invocation 对象时丢失二次计时
+        if (invocation != null && invocation.get(SLOW_CALL_CONTEXT_KEY) == ctx) {
+            invocation.put(SLOW_CALL_CONTEXT_KEY, null);
         }
-        log.warn("[DUBBO-SLOW-CALL] RPC 调用耗时过长: side={}, service={}, method={}, elapsedMs={}, thresholdMs={}, traceId={}",
-                ctx.side, ctx.serviceName, ctx.methodName, elapsedMs, ctx.thresholdMs, ctx.traceId);
-        if (MICROMETER_PRESENT) {
-            DubboSlowCallMetrics.recordSlowCall(ctx.side, ctx.serviceName, ctx.methodName);
+
+        long elapsedMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - ctx.startNanos));
+
+        if (ctx.timerActive) {
+            DubboMetricsManager manager = resolveMetricsManager();
+            if (manager != null) {
+                manager.recordRpcCall(ctx.side, ctx.serviceName, ctx.methodName, outcome, elapsedMs);
+            }
+        }
+
+        if (ctx.slowCallActive && elapsedMs >= ctx.thresholdMs) {
+            log.warn("[DUBBO-SLOW-CALL] RPC 调用耗时过长: side={}, service={}, method={}, outcome={}, elapsedMs={}, thresholdMs={}, traceId={}",
+                    ctx.side, ctx.serviceName, ctx.methodName, outcome, elapsedMs, ctx.thresholdMs, ctx.traceId);
+            if (DubboMetricsManager.isMicrometerPresent()) {
+                DubboSlowCallMetrics.recordSlowCall(ctx.side, ctx.serviceName, ctx.methodName, outcome);
+            } else {
+                DubboMetricsManager manager = resolveMetricsManager();
+                if (manager != null) {
+                    manager.recordSlowCall(ctx.side, ctx.serviceName, ctx.methodName, outcome);
+                }
+            }
         }
     }
 
-    private boolean isFeatureEnabled(AtengDubboProperties properties, AtengDubboSlowCallProperties slowCallProps) {
-        if (properties != null && !properties.isEnabled()) {
-            return false;
-        }
+    @Nullable
+    private static DubboMetricsManager resolveMetricsManager() {
+        DubboMetricsManager manager = DubboPropertiesHolder.getMetricsManager();
+        return manager != null ? manager : DubboMetricsManager.getActiveInstance();
+    }
+
+    private boolean isSlowCallEnabled(@Nullable AtengDubboSlowCallProperties slowCallProps) {
         return slowCallProps == null || slowCallProps.isEnabled();
     }
 
-    private boolean isSideEnabled(AtengDubboSlowCallProperties slowCallProps, boolean consumerSide) {
+    private boolean isRpcTimerActive(@Nullable AtengDubboProperties properties) {
+        AtengDubboMetricsProperties metricsProps = properties != null ? properties.getMetrics() : null;
+        if (metricsProps != null && (!metricsProps.isEnabled() || !metricsProps.isRecordRpcTimer())) {
+            return false;
+        }
+        return resolveMetricsManager() != null;
+    }
+
+    private boolean isSideEnabled(@Nullable AtengDubboSlowCallProperties slowCallProps, boolean consumerSide) {
         if (slowCallProps == null) {
             return true;
         }
         return consumerSide ? slowCallProps.isIncludeConsumer() : slowCallProps.isIncludeProvider();
     }
 
-    private long resolvePositiveThresholdMs(AtengDubboSlowCallProperties slowCallProps) {
+    private long resolvePositiveThresholdMs(@Nullable AtengDubboSlowCallProperties slowCallProps) {
         Duration threshold = slowCallProps != null ? slowCallProps.getThreshold() : DEFAULT_THRESHOLD;
-        if (threshold == null) {
-            return 0L;
-        }
-        return threshold.toMillis();
+        return threshold != null ? threshold.toMillis() : 0L;
     }
 
-    private boolean isCompletedResult(Result result) {
+    private boolean isCompletedResult(@Nullable Result result) {
         if (result instanceof AsyncRpcResult asyncResult) {
             return asyncResult.getResponseFuture() == null || asyncResult.getResponseFuture().isDone();
         }
@@ -169,16 +203,26 @@ public class DubboSlowCallFilter implements Filter, BaseFilter.Listener {
     private static final class SlowCallContext {
         private final long startNanos;
         private final long thresholdMs;
+        private final boolean slowCallActive;
+        private final boolean timerActive;
         private final String side;
         private final String serviceName;
         private final String methodName;
         private final String traceId;
         private final AtomicBoolean reported = new AtomicBoolean(false);
 
-        private SlowCallContext(long startNanos, long thresholdMs, String side,
-                                String serviceName, String methodName, String traceId) {
+        private SlowCallContext(long startNanos,
+                                long thresholdMs,
+                                boolean slowCallActive,
+                                boolean timerActive,
+                                String side,
+                                String serviceName,
+                                String methodName,
+                                String traceId) {
             this.startNanos = startNanos;
             this.thresholdMs = thresholdMs;
+            this.slowCallActive = slowCallActive;
+            this.timerActive = timerActive;
             this.side = side;
             this.serviceName = serviceName;
             this.methodName = methodName;

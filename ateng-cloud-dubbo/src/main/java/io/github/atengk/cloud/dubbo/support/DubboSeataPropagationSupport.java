@@ -3,18 +3,19 @@ package io.github.atengk.cloud.dubbo.support;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.lang.Nullable;
 import org.springframework.util.ClassUtils;
-import org.springframework.util.StringUtils;
 
 import java.lang.reflect.Method;
 
 /**
  * Dubbo 与 Seata 分布式事务全局 XID 透传平滑适配桥梁
  * <p>
- * 基于反射与 ClassUtils 条件探测，提供对 Seata RootContext 的解耦支持：
- * 1. 零强依赖：类路径缺失 Seata 时自动静默短路，不抛出 ClassNotFoundException；
- * 2. 状态对称保护：提供严格的局部状态判定绑定与释放语义，仅当本端真正绑定 XID 时才在出口执行 unbind；
- * 3. 线程安全与因果保真：防御线程池复用污染与异常覆盖。
+ * 基于反射与 ClassUtils 条件探测，提供对 Seata {@code RootContext}（兼容 {@code org.apache.seata} 与 {@code io.seata}）的解耦支持：
+ * 1. 零强依赖：类路径缺失 Seata 时平滑回退读取/传递 SLF4J MDC {@code xid}，绝不抛出 {@link ClassNotFoundException}；
+ * 2. 状态对称保护：通过 {@link BindSnapshot} 记录本次是否实际绑定 {@code RootContext} 以及入站前 MDC {@code xid} 快照，
+ *    出口 {@code finally} 块严格对称解绑与无损恢复，绝不误清外层既有全局事务或 MDC。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-31
@@ -50,21 +51,7 @@ public final class DubboSeataPropagationSupport {
         Method unbind = null;
 
         ClassLoader classLoader = DubboSeataPropagationSupport.class.getClassLoader();
-        Class<?> rootContextClass = null;
-        if (ClassUtils.isPresent("org.apache.seata.core.context.RootContext", classLoader)) {
-            try {
-                rootContextClass = ClassUtils.forName("org.apache.seata.core.context.RootContext", classLoader);
-            } catch (Throwable t) {
-                log.debug("[DUBBO-SEATA] 加载 org.apache.seata.core.context.RootContext 失败: {}", t.getMessage());
-            }
-        } else if (ClassUtils.isPresent("io.seata.core.context.RootContext", classLoader)) {
-            try {
-                rootContextClass = ClassUtils.forName("io.seata.core.context.RootContext", classLoader);
-            } catch (Throwable t) {
-                log.debug("[DUBBO-SEATA] 加载 io.seata.core.context.RootContext 失败: {}", t.getMessage());
-            }
-        }
-
+        Class<?> rootContextClass = resolveRootContextClass(classLoader);
         if (rootContextClass != null) {
             try {
                 getXid = rootContextClass.getMethod("getXID");
@@ -72,7 +59,7 @@ public final class DubboSeataPropagationSupport {
                 unbind = rootContextClass.getMethod("unbind");
                 available = true;
             } catch (Throwable t) {
-                log.debug("[DUBBO-SEATA] 初始化 Seata RootContext 反射方法失败，降级为不可用: {}", t.getMessage());
+                log.debug("[DUBBO-SEATA] 初始化 Seata RootContext 反射方法失败，降级为 MDC 模式: {}", t.getMessage());
             }
         }
 
@@ -85,6 +72,24 @@ public final class DubboSeataPropagationSupport {
     private DubboSeataPropagationSupport() {
     }
 
+    @Nullable
+    private static Class<?> resolveRootContextClass(ClassLoader classLoader) {
+        String[] candidates = {
+                "org.apache.seata.core.context.RootContext",
+                "io.seata.core.context.RootContext"
+        };
+        for (String className : candidates) {
+            if (ClassUtils.isPresent(className, classLoader)) {
+                try {
+                    return ClassUtils.forName(className, classLoader);
+                } catch (Throwable t) {
+                    log.debug("[DUBBO-SEATA] 加载 {} 失败: {}", className, t.getMessage());
+                }
+            }
+        }
+        return null;
+    }
+
     /**
      * 判断当前运行环境类路径中是否存在可用的 Seata RootContext
      *
@@ -95,77 +100,124 @@ public final class DubboSeataPropagationSupport {
     }
 
     /**
-     * 提取当前线程绑定的 Seata 全局事务 ID (XID)
+     * 提取当前线程绑定的 Seata 全局事务 ID (XID)；优先读取 {@code RootContext}，为空或未引入 Seata 时平滑回退 MDC
      *
-     * @return 当前事务 XID，若无事务或 Seata 未引入则返回 null
+     * @return 当前事务 XID，若无事务则返回 null
      */
+    @Nullable
     public static String getXID() {
-        if (!SEATA_AVAILABLE || GET_XID_METHOD == null) {
-            return null;
+        if (SEATA_AVAILABLE && GET_XID_METHOD != null) {
+            try {
+                String xid = DubboContextHeaderSupport.normalizeBounded(
+                        (String) GET_XID_METHOD.invoke(null), DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+                if (xid != null) {
+                    return xid;
+                }
+            } catch (Throwable t) {
+                log.debug("[DUBBO-SEATA] 读取当前线程 Seata XID 异常: {}", t.getMessage());
+            }
         }
-        try {
-            return (String) GET_XID_METHOD.invoke(null);
-        } catch (Throwable t) {
-            log.debug("[DUBBO-SEATA] 读取当前线程 Seata XID 异常: {}", t.getMessage());
-            return null;
-        }
+        return DubboContextHeaderSupport.firstValidMdcValue(MDC_KEY_XID, TX_XID);
     }
 
     /**
-     * 将远端 RPC 传入的全局事务 XID 绑定至当前线程 RootContext
-     * <p>
-     * 仅当当前线程尚未绑定 XID 时才执行绑定并返回 true；
-     * 若当前线程已存在相同 XID 或绑定失败则返回 false，防止次生重复解绑。
+     * 入站绑定远端 RPC 传入的全局事务 XID，并返回携带入站前 MDC 状态的对称快照
      *
      * @param rpcXid 远端透传的全局事务 XID
-     * @return true 表示本次调用成功绑定了 XID（调用方在 finally 中必须执行对称 unbind），false 表示未执行绑定
+     * @return 用于 {@code finally} 对称解绑与恢复的 {@link BindSnapshot}
      */
-    public static boolean bind(String rpcXid) {
-        if (!SEATA_AVAILABLE || BIND_METHOD == null || !StringUtils.hasText(rpcXid)
-                || "null".equalsIgnoreCase(rpcXid.trim())) {
-            return false;
+    public static BindSnapshot bindSnapshot(@Nullable String rpcXid) {
+        String previousMdcXid = MDC.get(MDC_KEY_XID);
+        String trimmedXid = DubboContextHeaderSupport.normalizeBounded(
+                rpcXid, DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+        if (trimmedXid == null) {
+            return new BindSnapshot(false, previousMdcXid);
         }
-        String trimmedXid = rpcXid.trim();
-        try {
-            String currentXid = getXID();
-            if (currentXid == null) {
-                BIND_METHOD.invoke(null, trimmedXid);
-                MDC.put(MDC_KEY_XID, trimmedXid);
-                if (log.isDebugEnabled()) {
-                    log.debug("[DUBBO-SEATA] 成功为当前线程绑定全局事务 XID 与 MDC 黄金关联: [{}]", trimmedXid);
+
+        boolean boundRoot = false;
+        boolean shouldSetMdc = !SEATA_AVAILABLE;
+        if (SEATA_AVAILABLE && GET_XID_METHOD != null && BIND_METHOD != null) {
+            try {
+                String currentXid = DubboContextHeaderSupport.normalize((String) GET_XID_METHOD.invoke(null));
+                if (currentXid == null) {
+                    BIND_METHOD.invoke(null, trimmedXid);
+                    boundRoot = true;
+                    shouldSetMdc = true;
+                    if (log.isDebugEnabled()) {
+                        log.debug("[DUBBO-SEATA] 成功为当前线程绑定全局事务 XID 与 MDC 黄金关联: [{}]", trimmedXid);
+                    }
+                } else if (trimmedXid.equalsIgnoreCase(currentXid)) {
+                    shouldSetMdc = true;
+                } else {
+                    log.warn("[DUBBO-SEATA] 入站请求携带 XID [{}] 与当前线程已绑定 XID [{}] 冲突，跳过重新绑定",
+                            trimmedXid, currentXid);
                 }
-                return true;
-            } else if (!trimmedXid.equalsIgnoreCase(currentXid)) {
-                log.warn("[DUBBO-SEATA] 入站请求携带 XID [{}] 与当前线程已绑定 XID [{}] 冲突，跳过重新绑定",
-                        trimmedXid, currentXid);
+            } catch (Throwable t) {
+                log.warn("[DUBBO-SEATA] 绑定 Seata 全局事务 XID 异常: {}", t.getMessage());
             }
-        } catch (Throwable t) {
-            log.warn("[DUBBO-SEATA] 绑定 Seata 全局事务 XID 异常: {}", t.getMessage());
         }
-        return false;
+
+        if (shouldSetMdc) {
+            MDC.put(MDC_KEY_XID, trimmedXid);
+        }
+        return new BindSnapshot(boundRoot, previousMdcXid);
     }
 
     /**
-     * 依据绑定状态执行对称解绑
-     * <p>
-     * 遵循确定性生命周期与对称释放防线：当且仅当入站时由本过滤器实际绑定了 XID（bound 为 true）时，
-     * 才在出口 finally 触发 unbind；未绑定时严禁盲目释放外层既有上下文。
+     * 依据入站绑定快照执行对称解绑并无损恢复入站前 MDC {@code xid}
      *
-     * @param bound 当前线程是否在本次入站中成功执行了 bind
+     * @param snapshot 入站绑定返回的快照
      */
-    public static void unbind(boolean bound) {
-        if (!bound || !SEATA_AVAILABLE || UNBIND_METHOD == null) {
+    public static void unbind(@Nullable BindSnapshot snapshot) {
+        if (snapshot == null) {
             return;
         }
         try {
-            UNBIND_METHOD.invoke(null);
-            if (log.isDebugEnabled()) {
-                log.debug("[DUBBO-SEATA] 成功对称解绑当前线程全局事务 XID");
+            if (snapshot.boundRootContext() && SEATA_AVAILABLE && UNBIND_METHOD != null) {
+                UNBIND_METHOD.invoke(null);
+                if (log.isDebugEnabled()) {
+                    log.debug("[DUBBO-SEATA] 成功对称解绑当前线程全局事务 XID");
+                }
             }
         } catch (Throwable t) {
             log.warn("[DUBBO-SEATA] 对称解绑 Seata 全局事务 XID 异常: {}", t.getMessage());
         } finally {
-            MDC.remove(MDC_KEY_XID);
+            if (snapshot.previousMdcXid() != null) {
+                MDC.put(MDC_KEY_XID, snapshot.previousMdcXid());
+            } else {
+                MDC.remove(MDC_KEY_XID);
+            }
         }
+    }
+
+    /**
+     * 将远端 RPC 传入的全局事务 XID 绑定至当前线程 RootContext（向后兼容旧签名）
+     *
+     * @param rpcXid 远端透传的全局事务 XID
+     * @return true 表示本次调用成功绑定了 RootContext XID
+     */
+    public static boolean bind(@Nullable String rpcXid) {
+        return bindSnapshot(rpcXid).boundRootContext();
+    }
+
+    /**
+     * 依据绑定状态执行对称解绑（向后兼容旧签名）
+     *
+     * @param bound 当前线程是否在本次入站中成功执行了 bind
+     */
+    public static void unbind(boolean bound) {
+        if (!bound) {
+            return;
+        }
+        unbind(new BindSnapshot(true, null));
+    }
+
+    /**
+     * Seata 全局事务 XID 入站绑定状态快照
+     *
+     * @param boundRootContext 本次入站是否实际向 RootContext 执行了 bind
+     * @param previousMdcXid   入站前 MDC 中原有的 xid 值
+     */
+    public record BindSnapshot(boolean boundRootContext, @Nullable String previousMdcXid) {
     }
 }

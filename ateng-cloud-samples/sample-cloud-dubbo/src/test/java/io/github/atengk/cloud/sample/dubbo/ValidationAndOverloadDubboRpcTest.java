@@ -181,7 +181,7 @@ public class ValidationAndOverloadDubboRpcTest {
     }
 
     @Test
-    @DisplayName("定制 DubboOverloadHandler 拒绝策略执行时抛出 BusinessException(TOO_MANY_REQUESTS) 并记录过载诊断")
+    @DisplayName("定制 DubboOverloadHandler 拒绝策略执行时抛出 DubboThreadPoolExhaustedException(RejectedExecutionException 子类) 并单一记账")
     void testDubboOverloadHandlerExecution() {
         DubboOverloadHandler handler = new DubboOverloadHandler("TestWorkerPool");
         ThreadPoolExecutor mockPool = new ThreadPoolExecutor(
@@ -189,13 +189,27 @@ public class ValidationAndOverloadDubboRpcTest {
 
         long countBefore = DubboOverloadListener.getRejectedCount();
 
-        BusinessException ex = assertThrows(BusinessException.class,
+        io.github.atengk.cloud.dubbo.overload.DubboThreadPoolExhaustedException ex = assertThrows(
+                io.github.atengk.cloud.dubbo.overload.DubboThreadPoolExhaustedException.class,
                 () -> handler.rejectedExecution(() -> {}, mockPool),
-                "拒绝处理器必须抛出 BusinessException");
+                "拒绝处理器必须抛出 DubboThreadPoolExhaustedException 以兼容经典 dubbo sendFeedback 与 Triple 快速失败");
 
-        assertEquals(CommonResultCode.TOO_MANY_REQUESTS.getCode(), ex.getCode());
-        assertTrue(DubboOverloadListener.getRejectedCount() > countBefore, "全局拒绝总数应递增");
+        assertTrue(ex instanceof java.util.concurrent.RejectedExecutionException);
+        assertTrue(ex.isCounted());
+        assertEquals(countBefore + 1, DubboOverloadListener.getRejectedCount(), "全局拒绝总数应精准递增 1 次");
         mockPool.shutdown();
+    }
+
+    @Test
+    @DisplayName("单引擎 Jakarta Validation 3.0 端到端校验方法签名标量注解 (@NotNull/@Min/@NotBlank)")
+    void testScalarParameterValidationEndToEnd() {
+        assertEquals("account:101:ORDER", userRpcService.findAccountByScalar(101L, "ORDER"));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> userRpcService.findAccountByScalar(0L, "   "),
+                "方法标量参数违规必须被单引擎 DubboValidationFilter 拦截返回 400");
+        assertEquals(CommonResultCode.BAD_REQUEST.getCode(), ex.getCode());
+        assertTrue(ex.getMessage().contains("参数校验失败"));
     }
 
     @Test

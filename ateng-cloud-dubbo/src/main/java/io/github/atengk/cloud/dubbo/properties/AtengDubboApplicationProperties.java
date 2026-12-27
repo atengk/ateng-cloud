@@ -20,6 +20,12 @@ public class AtengDubboApplicationProperties {
      */
     private Duration shutWait = Duration.ofMillis(15000);
 
+    /**
+     * 是否开启 Dubbo 内置 QoS 运维端口 (默认 22222)，生产基线默认 false 以消除多实例端口冲突与未授权运维暴露面；
+     * 若显式配置原生 {@code dubbo.application.qos-enable} 则以原生配置优先
+     */
+    private Boolean qosEnable = false;
+
     public String getRegisterMode() {
         return registerMode;
     }
@@ -34,5 +40,13 @@ public class AtengDubboApplicationProperties {
 
     public void setShutWait(Duration shutWait) {
         this.shutWait = shutWait;
+    }
+
+    public Boolean getQosEnable() {
+        return qosEnable;
+    }
+
+    public void setQosEnable(Boolean qosEnable) {
+        this.qosEnable = qosEnable;
     }
 }

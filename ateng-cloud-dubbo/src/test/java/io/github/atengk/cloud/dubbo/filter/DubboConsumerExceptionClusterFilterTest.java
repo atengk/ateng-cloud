@@ -281,6 +281,57 @@ class DubboConsumerExceptionClusterFilterTest {
         assertThat(illegalStateResponse.getException()).isInstanceOf(IllegalStateException.class);
     }
 
+    @Test
+    @DisplayName("消费端精细状态码映射: 429(LIMIT_EXCEEDED) / 413(ExceedPayloadLimit) / 403(AUTHORIZATION) / 404(METHOD_NOT_FOUND) 并回填 traceId")
+    void testFineGrainedStatusMappingAndTraceIdBackfill() {
+        enableTranslation();
+        org.slf4j.MDC.put("traceId", "consumer-trace-555");
+        try {
+            Invoker<?> invoker = mockConsumerInvoker("tri://127.0.0.1:50051/DemoService");
+            RpcInvocation invocation = newInvocation("ping");
+
+            // 1. LIMIT_EXCEEDED_EXCEPTION -> 429
+            org.mockito.Mockito.doThrow(new RpcException(RpcException.LIMIT_EXCEEDED_EXCEPTION, "limit reached"))
+                    .when(invoker).invoke(invocation);
+            assertThatThrownBy(() -> filter.invoke(invoker, invocation))
+                    .isInstanceOf(BusinessException.class)
+                    .satisfies(e -> {
+                        BusinessException be = (BusinessException) e;
+                        assertThat(be.getCode()).isEqualTo(CommonResultCode.TOO_MANY_REQUESTS.getCode());
+                        assertThat(be.getTraceId()).isEqualTo("consumer-trace-555");
+                    });
+
+            // 2. ExceedPayloadLimitException -> 413
+            org.apache.dubbo.remoting.transport.ExceedPayloadLimitException payloadEx =
+                    new org.apache.dubbo.remoting.transport.ExceedPayloadLimitException("Data length too large: 20MB");
+            org.mockito.Mockito.doThrow(new RpcException(RpcException.SERIALIZATION_EXCEPTION, "payload error", payloadEx))
+                    .when(invoker).invoke(invocation);
+            assertThatThrownBy(() -> filter.invoke(invoker, invocation))
+                    .isInstanceOf(BusinessException.class)
+                    .satisfies(e -> {
+                        BusinessException be = (BusinessException) e;
+                        assertThat(be.getCode()).isEqualTo(413);
+                        assertThat(be.getTraceId()).isEqualTo("consumer-trace-555");
+                    });
+
+            // 3. AUTHORIZATION_EXCEPTION -> 403
+            org.mockito.Mockito.doThrow(new RpcException(RpcException.AUTHORIZATION_EXCEPTION, "auth failed"))
+                    .when(invoker).invoke(invocation);
+            assertThatThrownBy(() -> filter.invoke(invoker, invocation))
+                    .isInstanceOf(BusinessException.class)
+                    .satisfies(e -> assertThat(((BusinessException) e).getCode()).isEqualTo(CommonResultCode.FORBIDDEN.getCode()));
+
+            // 4. METHOD_NOT_FOUND -> 404
+            org.mockito.Mockito.doThrow(new RpcException(RpcException.METHOD_NOT_FOUND, "no such method"))
+                    .when(invoker).invoke(invocation);
+            assertThatThrownBy(() -> filter.invoke(invoker, invocation))
+                    .isInstanceOf(BusinessException.class)
+                    .satisfies(e -> assertThat(((BusinessException) e).getCode()).isEqualTo(CommonResultCode.NOT_FOUND.getCode()));
+        } finally {
+            org.slf4j.MDC.remove("traceId");
+        }
+    }
+
     private static void enableTranslation() {
         AtengDubboProperties properties = new AtengDubboProperties();
         properties.getException().setTranslateConsumerRpcException(true);

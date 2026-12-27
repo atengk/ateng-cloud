@@ -302,11 +302,74 @@ class DubboValidationFilterTest {
         assertThat(result.getValue()).isEqualTo("safe-ok");
     }
 
+    @Test
+    @DisplayName("单引擎方法签名标量校验 (@NotNull/@NotBlank/@Min)、容器 DoS 上限 (maxContainerElements)、消费端前置校验与 excludeInterfaces")
+    void testExecutableScalarValidationContainerLimitConsumerValidationAndExclusions() {
+        Invoker<?> providerInvoker = mock(Invoker.class);
+        when(providerInvoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/" + ScalarValidatedService.class.getName() + "?side=provider"));
+        when(providerInvoker.getInterface()).thenReturn((Class) ScalarValidatedService.class);
+        when(providerInvoker.invoke(any())).thenReturn(new AppResponse("ok"));
+
+        // 1. 方法签名标量注解 @Min(1) 与 @NotBlank 在单引擎下被立即拦截（无需 Dubbo 原生 Javassist validation="true"）
+        RpcInvocation badScalar = new RpcInvocation();
+        badScalar.setMethodName("findAccount");
+        badScalar.setParameterTypes(new Class<?>[]{Long.class, String.class});
+        badScalar.setArguments(new Object[]{0L, ""});
+        Result scalarRes = filter.invoke(providerInvoker, badScalar);
+        assertThat(scalarRes.hasException()).isTrue();
+        assertThat(scalarRes.getException()).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) scalarRes.getException()).getCode()).isEqualTo(CommonResultCode.BAD_REQUEST.getCode());
+
+        // 合法标量放行
+        RpcInvocation goodScalar = new RpcInvocation();
+        goodScalar.setMethodName("findAccount");
+        goodScalar.setParameterTypes(new Class<?>[]{Long.class, String.class});
+        goodScalar.setArguments(new Object[]{10L, "vip"});
+        assertThat(filter.invoke(providerInvoker, goodScalar).getValue()).isEqualTo("ok");
+
+        // 2. maxContainerElements 防 DoS 熔断
+        AtengDubboProperties limitProps = new AtengDubboProperties();
+        limitProps.getValidation().setMaxContainerElements(2);
+        DubboPropertiesHolder.set(limitProps);
+        List<ValidUserDto> tooLargeBatch = List.of(
+                new ValidUserDto("u1", 20),
+                new ValidUserDto("u2", 21),
+                new ValidUserDto("u3", 22)
+        );
+        Result dosRes = filter.invoke(providerInvoker, buildInvocation("batch", new Object[]{tooLargeBatch}));
+        assertThat(dosRes.hasException()).isTrue();
+        assertThat(dosRes.getException()).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) dosRes.getException()).getMessage()).contains("超过安全上限 (2)");
+
+        // 3. validateOnConsumer=true 时消费端出站前置校验拦截
+        AtengDubboProperties consumerValProps = new AtengDubboProperties();
+        consumerValProps.getValidation().setValidateOnConsumer(true);
+        DubboPropertiesHolder.set(consumerValProps);
+
+        Invoker<?> consumerInvoker = mock(Invoker.class);
+        when(consumerInvoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/" + ScalarValidatedService.class.getName() + "?side=consumer"));
+        when(consumerInvoker.getInterface()).thenReturn((Class) ScalarValidatedService.class);
+        Result consumerRes = filter.invoke(consumerInvoker, badScalar);
+        assertThat(consumerRes.hasException()).isTrue();
+        assertThat(((BusinessException) consumerRes.getException()).getCode()).isEqualTo(CommonResultCode.BAD_REQUEST.getCode());
+
+        // 4. excludeInterfaces 命中后豁免校验
+        consumerValProps.getValidation().setExcludeInterfaces(List.of("*ScalarValidatedService"));
+        when(consumerInvoker.invoke(any())).thenReturn(new AppResponse("excluded-ok"));
+        assertThat(filter.invoke(consumerInvoker, badScalar).getValue()).isEqualTo("excluded-ok");
+    }
+
     private RpcInvocation buildInvocation(String methodName, Object[] args) {
         RpcInvocation invocation = new RpcInvocation();
         invocation.setMethodName(methodName);
         invocation.setArguments(args);
         return invocation;
+    }
+
+    interface ScalarValidatedService {
+        String findAccount(@jakarta.validation.constraints.NotNull @Min(1) Long id, @NotBlank String code);
     }
 
     interface DemoService {

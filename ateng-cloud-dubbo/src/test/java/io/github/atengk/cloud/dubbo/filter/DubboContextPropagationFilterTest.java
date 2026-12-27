@@ -114,6 +114,7 @@ class DubboContextPropagationFilterTest {
 
         RpcInvocation invocation = new RpcInvocation();
         invocation.setMethodName("processOrder");
+        invocation.put(DubboSameTokenFilter.SAME_TOKEN_VERIFIED_ATTR, Boolean.TRUE);
         invocation.setAttachment(MessageHeaderConstants.TRACE_ID, "trace-provider-9999");
         invocation.setAttachment(MessageHeaderConstants.USER_ID, "user-9999");
         invocation.setAttachment(MessageHeaderConstants.TENANT_ID, "tenant-9999");
@@ -502,5 +503,144 @@ class DubboContextPropagationFilterTest {
 
         assertThat(RpcContext.getClientAttachment().getAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE)).isNull();
         assertThat(staleInv.getAttachment(DubboContextPropagationFilter.ACCEPT_LANGUAGE)).isNull();
+    }
+
+    @Test
+    @DisplayName("三态 allow-inbound-ignore-tenant 门控: 默认 null 仅 Same-Token 验真放行，true 放行，false 强拒绝")
+    void testThreeStateAllowInboundIgnoreTenant() {
+        Invoker<?> invoker = mock(Invoker.class);
+        when(invoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/io.github.atengk.cloud.dubbo.api.DemoService?side=provider"));
+        boolean[] seenIgnore = new boolean[1];
+        when(invoker.invoke(any())).thenAnswer(inv -> {
+            seenIgnore[0] = TenantContextHolder.isIgnoreTenant();
+            return new AppResponse("ok");
+        });
+
+        // 1. 默认 null 且未通过 Same-Token 验真 -> 拒绝越权
+        RpcInvocation unverifiedInv = new RpcInvocation();
+        unverifiedInv.setMethodName("queryAll");
+        unverifiedInv.setAttachment(MessageHeaderConstants.IGNORE_TENANT, "true");
+        filter.invoke(invoker, unverifiedInv);
+        assertThat(seenIgnore[0]).isFalse();
+
+        // 2. 默认 null 且通过 Same-Token 验真 -> 放行
+        RpcInvocation verifiedInv = new RpcInvocation();
+        verifiedInv.setMethodName("queryAll");
+        verifiedInv.put(DubboSameTokenFilter.SAME_TOKEN_VERIFIED_ATTR, Boolean.TRUE);
+        verifiedInv.setAttachment(MessageHeaderConstants.IGNORE_TENANT, "true");
+        filter.invoke(invoker, verifiedInv);
+        assertThat(seenIgnore[0]).isTrue();
+
+        // 3. 显式 false：即便 Same-Token 验真通过也强拒绝
+        AtengDubboProperties denyProps = new AtengDubboProperties();
+        denyProps.getContext().setAllowInboundIgnoreTenant(Boolean.FALSE);
+        DubboPropertiesHolder.set(denyProps);
+        filter.invoke(invoker, verifiedInv);
+        assertThat(seenIgnore[0]).isFalse();
+
+        // 4. 显式 true：即使无 Same-Token 验真也放行
+        AtengDubboProperties allowProps = new AtengDubboProperties();
+        allowProps.getContext().setAllowInboundIgnoreTenant(Boolean.TRUE);
+        DubboPropertiesHolder.set(allowProps);
+        filter.invoke(invoker, unverifiedInv);
+        assertThat(seenIgnore[0]).isTrue();
+    }
+
+    @Test
+    @DisplayName("入站安全防卫: 非法 X-Tenant-Id 立即 400 Fail-Fast；非法 X-Trace-Id 丢弃并支持 W3C traceparent 严格回退")
+    void testInboundTenantValidationAndW3cTraceparentFallback() {
+        Invoker<?> invoker = mock(Invoker.class);
+        when(invoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/io.github.atengk.cloud.dubbo.api.DemoService?side=provider"));
+        when(invoker.invoke(any())).thenAnswer(inv -> new AppResponse(MDC.get("traceId")));
+
+        // 1. 非法租户 ID（路径穿越 / 含空格 / 控制字符 / 超长）全部 400 Fail-Fast
+        for (String badTenant : new String[]{"../etc", "tenant..bad", "tenant.", "bad tenant!", "a\r\nb", "a".repeat(65)}) {
+            RpcInvocation badInv = new RpcInvocation();
+            badInv.setMethodName("op");
+            badInv.setAttachment(MessageHeaderConstants.TENANT_ID, badTenant);
+            assertThatThrownBy(() -> filter.invoke(invoker, badInv))
+                    .isInstanceOf(io.github.atengk.boot.core.exception.BusinessException.class)
+                    .satisfies(e -> assertThat(((io.github.atengk.boot.core.exception.BusinessException) e).getCode())
+                            .isEqualTo(io.github.atengk.boot.core.code.CommonResultCode.BAD_REQUEST.getCode()));
+        }
+
+        // 2. 非法 X-Trace-Id 被忽略，同时合法 W3C traceparent 回退提取 32 位 traceId
+        RpcInvocation traceInv = new RpcInvocation();
+        traceInv.setMethodName("op");
+        traceInv.setAttachment(MessageHeaderConstants.TRACE_ID, "bad trace\r\n");
+        traceInv.setAttachment("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        Result res = filter.invoke(invoker, traceInv);
+        assertThat(res.getValue()).isEqualTo("4bf92f3577b34da6a3ce929d0e0e4736");
+        assertThat(MDC.get("traceId")).isNull();
+    }
+
+    @Test
+    @DisplayName("X-Origin-Service 双向透传、白名单 passthrough-attachments 多跳续传（含硬黑名单防卫）、出站排除与无损快照恢复")
+    void testOriginServicePassthroughExclusionsAndNonDestructiveRestore() {
+        org.springframework.mock.env.MockEnvironment env = new org.springframework.mock.env.MockEnvironment()
+                .withProperty("spring.application.name", "order-service");
+        DubboPropertiesHolder.setEnvironment(env);
+
+        AtengDubboProperties props = new AtengDubboProperties();
+        props.getContext().setPassthroughAttachments(java.util.List.of("X-App-Channel", "Same-Token", "Authorization", "dubbo.tag"));
+        props.getContext().setExcludeInterfaces(java.util.List.of("com.partner.*"));
+        DubboPropertiesHolder.set(props);
+
+        // 1. 消费端出站：注入 X-Origin-Service + 白名单 X-App-Channel（从上游 ServerAttachment 读取），硬黑名单被拦截
+        RpcContext.getServerAttachment().setAttachment("X-App-Channel", "miniapp-ios");
+        RpcContext.getServerAttachment().setAttachment("Authorization", "Bearer secret-must-not-pass");
+        UserContextHolder.setUserId("u-100");
+
+        Invoker<?> internalInvoker = mock(Invoker.class);
+        when(internalInvoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/io.github.atengk.cloud.InternalService?side=consumer"));
+        when(internalInvoker.invoke(any())).thenReturn(new AppResponse("ok"));
+        RpcInvocation internalInv = new RpcInvocation();
+        filter.invoke(internalInvoker, internalInv);
+
+        assertThat(internalInv.getAttachment(DubboContextPropagationFilter.ORIGIN_SERVICE)).isEqualTo("order-service");
+        assertThat(internalInv.getAttachment("X-App-Channel")).isEqualTo("miniapp-ios");
+        assertThat(internalInv.getAttachment("Authorization")).isNull();
+        filter.onResponse(new AppResponse("ok"), internalInvoker, internalInv);
+        assertThat(RpcContext.getClientAttachment().getAttachment("X-App-Channel")).isNull();
+
+        // 2. 外部排除接口命中 context.exclude-interfaces：清洗全部内部身份与自定义透传附件防外泄
+        Invoker<?> partnerInvoker = mock(Invoker.class);
+        when(partnerInvoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/com.partner.ExternalPayService?side=consumer"));
+        when(partnerInvoker.invoke(any())).thenReturn(new AppResponse("ok"));
+        RpcInvocation partnerInv = new RpcInvocation();
+        filter.invoke(partnerInvoker, partnerInv);
+        assertThat(partnerInv.getAttachment(MessageHeaderConstants.USER_ID)).isNull();
+        assertThat(partnerInv.getAttachment(DubboContextPropagationFilter.ORIGIN_SERVICE)).isNull();
+        assertThat(partnerInv.getAttachment("X-App-Channel")).isNull();
+
+        // 3. Provider 无损快照恢复（RunAs / 嵌套调用）：外层已绑定用户/租户/MDC 在入站执行完毕后原封不动恢复
+        UserContextHolder.setUserId("outer-user");
+        TenantContextHolder.setTenantId("outer-tenant");
+        MDC.put("traceId", "outer-trace");
+
+        Invoker<?> providerInvoker = mock(Invoker.class);
+        when(providerInvoker.getUrl()).thenReturn(
+                URL.valueOf("tri://127.0.0.1:50051/io.github.atengk.cloud.InternalService?side=provider"));
+        when(providerInvoker.invoke(any())).thenAnswer(inv -> {
+            assertThat(UserContextHolder.getUserId()).isEqualTo("inner-user");
+            assertThat(TenantContextHolder.getTenantId()).isEqualTo("inner-tenant");
+            assertThat(MDC.get(DubboContextPropagationFilter.ORIGIN_SERVICE)).isEqualTo("order-service");
+            return new AppResponse("inner-ok");
+        });
+
+        RpcInvocation providerInv = new RpcInvocation();
+        providerInv.setAttachment(MessageHeaderConstants.USER_ID, "inner-user");
+        providerInv.setAttachment(MessageHeaderConstants.TENANT_ID, "inner-tenant");
+        providerInv.setAttachment(DubboContextPropagationFilter.ORIGIN_SERVICE, "order-service");
+        filter.invoke(providerInvoker, providerInv);
+
+        assertThat(UserContextHolder.getUserId()).isEqualTo("outer-user");
+        assertThat(TenantContextHolder.getTenantId()).isEqualTo("outer-tenant");
+        assertThat(MDC.get("traceId")).isEqualTo("outer-trace");
+        assertThat(MDC.get(DubboContextPropagationFilter.ORIGIN_SERVICE)).isNull();
     }
 }

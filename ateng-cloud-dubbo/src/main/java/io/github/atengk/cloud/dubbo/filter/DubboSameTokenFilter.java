@@ -2,57 +2,83 @@ package io.github.atengk.cloud.dubbo.filter;
 
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
+import io.github.atengk.cloud.dubbo.metrics.DubboMetricsManager;
+import io.github.atengk.cloud.dubbo.properties.AtengDubboProperties;
+import io.github.atengk.cloud.dubbo.properties.AtengDubboSameTokenProperties;
+import io.github.atengk.cloud.dubbo.spi.DubboSameTokenProvider;
+import io.github.atengk.cloud.dubbo.spi.SaTokenDubboSameTokenProvider;
 import io.github.atengk.cloud.dubbo.support.DubboAttachmentSupport;
+import io.github.atengk.cloud.dubbo.support.DubboContextHeaderSupport;
+import io.github.atengk.cloud.dubbo.support.DubboMaskingSupport;
 import io.github.atengk.cloud.dubbo.support.DubboPropertiesHolder;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.extension.Activate;
+import org.apache.dubbo.rpc.AsyncRpcResult;
+import org.apache.dubbo.rpc.BaseFilter;
 import org.apache.dubbo.rpc.Filter;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
-import org.apache.dubbo.rpc.RpcInvocation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.util.ClassUtils;
-import org.springframework.util.PatternMatchUtils;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 
-import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 
 /**
  * Dubbo 零信任内网防穿透与 Same-Token 校验过滤器
  * <p>
- * 在微服务架构中实现零信任防御与平滑条件探测：
- * 1. 消费端出站：探测 Sa-Token 环境，自动提取当前进程的 Same-Token 受信凭据并注入 RPC Attachment；
- * 2. 服务端入站：强制校验 Same-Token 凭据，若绕过网关直连内部微服务暴露端口则直接 401 Fail-Fast 阻断；
- * 3. 依赖解耦：若类路径无 Sa-Token，平滑静默降级，绝不抛出 ClassNotFoundException。
+ * 位于所有业务与上下文过滤器之前（{@code order = -10100}），实现零信任纵深防卫闭环：
+ * 1. 消费端出站：支持 {@link DubboSameTokenProvider} SPI 扩展与默认 Sa-Token 桥接，
+ *    支持 {@code exclude-outbound-interfaces} 防内网凭据外泄，兼容三标头（{@code Same-Token}/{@code SA-SAME-TOKEN}/{@code SAME_TOKEN}），
+ *    在 {@code onResponse}/{@code onError} 对称清理并自动识别旧轮换凭据残留防止轮换失效；
+ * 2. 服务端入站：强制校验三标头受信凭据，验真通过后仅在 JVM 本地写入 {@link #SAME_TOKEN_VERIFIED_ATTR}
+ *    供下游 {@link DubboContextPropagationFilter} 门控入站 {@code X-Ignore-Tenant} 越权；
+ *    拒绝日志 100% 掩码脱敏，绝不打印明文凭据；
+ * 3. 缺失提供器策略：默认启动告警并平滑降级，开启 {@code fail-closed-on-missing-provider=true} 时强阻断返回 401。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-28
  */
-@Activate(group = {CommonConstants.CONSUMER, CommonConstants.PROVIDER}, order = -9800)
-public class DubboSameTokenFilter implements Filter {
+@Activate(group = {CommonConstants.CONSUMER, CommonConstants.PROVIDER}, order = -10100)
+public class DubboSameTokenFilter implements Filter, BaseFilter.Listener {
 
     private static final Logger log = LoggerFactory.getLogger(DubboSameTokenFilter.class);
 
     public static final String SAME_TOKEN_KEY = "Same-Token";
     public static final String SA_SAME_TOKEN_KEY = "SA-SAME-TOKEN";
+    public static final String SAME_TOKEN_UNDERSCORE_KEY = "SAME_TOKEN";
 
-    private static final boolean SA_TOKEN_PRESENT = ClassUtils.isPresent(
-            "cn.dev33.satoken.same.SaSameUtil", DubboSameTokenFilter.class.getClassLoader());
+    /**
+     * 仅存于当前 JVM 进程内存 {@link Invocation#get(Object)} 的入站验真成功标记（绝不走网络传输，彻底防客户端伪造）
+     */
+    public static final String SAME_TOKEN_VERIFIED_ATTR = DubboSameTokenFilter.class.getName() + ".VERIFIED";
+
+    private static final String AUTO_INJECTED_ATTR = DubboSameTokenFilter.class.getName() + ".AUTO_INJECTED";
+
+    private static final String[] ALL_SAME_TOKEN_KEYS = {
+            SAME_TOKEN_KEY,
+            SA_SAME_TOKEN_KEY,
+            SAME_TOKEN_UNDERSCORE_KEY
+    };
+
+    private static final DubboSameTokenProvider DEFAULT_SA_TOKEN_PROVIDER =
+            SaTokenDubboSameTokenProvider.isSaTokenPresent() ? new SaTokenDubboSameTokenProvider() : null;
+
+    /**
+     * 记录当前调用线程最近一次由框架自动注入的 Same-Token 值，用于在异步回调跨线程清理未覆盖本地线程时，
+     * 精准区分“陈旧自动注入值（须刷新轮换新凭据）”与“调用方显式指定值（须尊重）”
+     */
+    private static final ThreadLocal<String> LAST_AUTO_INJECTED_TOKEN = new ThreadLocal<>();
 
     @Override
     public Result invoke(Invoker<?> invoker, Invocation invocation) throws RpcException {
-        var properties = DubboPropertiesHolder.get();
-        if (properties != null && (!properties.isEnabled()
-                || (properties.getSameToken() != null && !properties.getSameToken().isEnabled()))) {
-            return invoker.invoke(invocation);
-        }
-
-        if (!SA_TOKEN_PRESENT) {
+        AtengDubboProperties properties = DubboPropertiesHolder.get();
+        if (!isSameTokenEnabled(properties)) {
             return invoker.invoke(invocation);
         }
 
@@ -63,124 +89,255 @@ public class DubboSameTokenFilter implements Filter {
 
         boolean isConsumer = DubboAttachmentSupport.isConsumerSide(invoker);
         if (isConsumer) {
-            handleConsumer(invocation);
-            return invoker.invoke(invocation);
+            handleConsumer(invoker, invocation, properties);
+            try {
+                Result result = invoker.invoke(invocation);
+                // 异步 RPC 回调将在 Netty 线程执行，提前释放调用线程 ThreadLocal 彻底杜绝泄漏
+                if (result instanceof AsyncRpcResult asyncResult
+                        && asyncResult.getResponseFuture() != null
+                        && !asyncResult.getResponseFuture().isDone()) {
+                    LAST_AUTO_INJECTED_TOKEN.remove();
+                }
+                return result;
+            } catch (Throwable ex) {
+                // 同步调用异常不会触发 onResponse/onError，必须立即对称清理调用线程状态
+                cleanupConsumerToken(invoker, invocation);
+                throw ex;
+            }
         } else {
             handleProvider(invoker, invocation, properties);
             return invoker.invoke(invocation);
         }
     }
 
-    private void handleConsumer(Invocation invocation) {
+    @Override
+    public void onResponse(Result appResponse, Invoker<?> invoker, Invocation invocation) {
+        cleanupConsumerToken(invoker, invocation);
+    }
+
+    @Override
+    public void onError(Throwable t, Invoker<?> invoker, Invocation invocation) {
+        cleanupConsumerToken(invoker, invocation);
+    }
+
+    private void handleConsumer(Invoker<?> invoker, Invocation invocation, @Nullable AtengDubboProperties properties) {
+        AtengDubboSameTokenProperties sameTokenProps = properties != null ? properties.getSameToken() : null;
+        String interfaceName = DubboAttachmentSupport.resolveInterfaceName(invoker);
+        if (sameTokenProps != null
+                && DubboContextHeaderSupport.matchesInterfacePattern(interfaceName, sameTokenProps.getExcludeOutboundInterfaces())) {
+            clearAutoInjectedToken(invocation);
+            if (log.isDebugEnabled()) {
+                log.debug("[DUBBO-ZERO-TRUST] 消费端出站接口命中 excludeOutboundInterfaces，已跳过 Same-Token 注入防凭据外泄: interface={}",
+                        interfaceName);
+            }
+            return;
+        }
+
+        DubboSameTokenProvider provider = resolveProvider();
+        if (provider == null) {
+            return;
+        }
+
         try {
-            // 若调用方已显式指定 Same-Token 标头键 (即便为空白，也服从调用方意志，供测试或模拟无受信直连)，则不予自动覆盖
-            if (hasExplicitSameToken(invocation)) {
+            // 若调用方显式指定了非框架残留的 Same-Token 标头键（包括显式设为空串模拟未授权直连），服从调用方意志不覆写
+            if (hasExplicitUserSameToken(invocation)) {
                 return;
             }
 
-            String token = SaTokenDelegate.getToken();
-            if (StringUtils.hasText(token)) {
-                RpcContext.getClientAttachment().setAttachment(SAME_TOKEN_KEY, token);
-                RpcContext.getClientAttachment().setAttachment(SA_SAME_TOKEN_KEY, token);
-                if (invocation instanceof RpcInvocation rpcInvocation) {
-                    rpcInvocation.setAttachment(SAME_TOKEN_KEY, token);
-                    rpcInvocation.setAttachment(SA_SAME_TOKEN_KEY, token);
+            String token = DubboContextHeaderSupport.normalize(provider.getSameToken());
+            if (token != null) {
+                DubboAttachmentSupport.setOutboundAttachment(invocation, SAME_TOKEN_KEY, token);
+                DubboAttachmentSupport.setOutboundAttachment(invocation, SA_SAME_TOKEN_KEY, token);
+                DubboAttachmentSupport.setOutboundAttachment(invocation, SAME_TOKEN_UNDERSCORE_KEY, token);
+                LAST_AUTO_INJECTED_TOKEN.set(token);
+                if (invocation != null) {
+                    invocation.put(AUTO_INJECTED_ATTR, Boolean.TRUE);
+                }
+            } else {
+                clearAutoInjectedToken(invocation);
+            }
+        } catch (Throwable t) {
+            log.warn("[DUBBO-ZERO-TRUST] 消费端提取 Same-Token 受信凭据异常: {}", t.getMessage(), t);
+        }
+    }
+
+    private boolean hasExplicitUserSameToken(@Nullable Invocation invocation) {
+        String lastAuto = LAST_AUTO_INJECTED_TOKEN.get();
+        if (invocation != null && invocation.getAttachments() != null) {
+            Map<String, String> invAttachments = invocation.getAttachments();
+            for (String key : ALL_SAME_TOKEN_KEYS) {
+                if (invAttachments.containsKey(key)) {
+                    String val = invAttachments.get(key);
+                    if (lastAuto == null || !lastAuto.equals(val)) {
+                        return true;
+                    }
                 }
             }
-        } catch (Throwable t) {
-            log.warn("[DUBBO] 消费端提取 Same-Token 受信凭据异常: {}", t.getMessage());
         }
-    }
-
-    private boolean hasExplicitSameToken(Invocation invocation) {
-        if (invocation.getAttachments() != null
-                && (invocation.getAttachments().containsKey(SAME_TOKEN_KEY) || invocation.getAttachments().containsKey(SA_SAME_TOKEN_KEY))) {
-            return true;
-        }
-        var clientAttachments = RpcContext.getClientAttachment().getObjectAttachments();
-        return clientAttachments != null
-                && (clientAttachments.containsKey(SAME_TOKEN_KEY) || clientAttachments.containsKey(SA_SAME_TOKEN_KEY));
-    }
-
-    private void handleProvider(Invoker<?> invoker, Invocation invocation, io.github.atengk.cloud.dubbo.properties.AtengDubboProperties properties) {
-        if (properties == null || properties.getSameToken() == null || !properties.getSameToken().isCheck()) {
-            return;
-        }
-
-        String interfaceName = DubboAttachmentSupport.resolveInterfaceName(invoker);
-        String displayInterfaceName = StringUtils.hasText(interfaceName) ? interfaceName : "UnknownService";
-        if (isExcludedInterface(interfaceName, properties.getSameToken().getExcludeInterfaces())) {
-            if (log.isDebugEnabled()) {
-                log.debug("[DUBBO] 零信任白名单放行: 接口 [{}.{}] 命中 excludeInterfaces，豁免 Same-Token 校验",
-                        displayInterfaceName, invocation.getMethodName());
-            }
-            return;
-        }
-
-        String token = getAttachment(invocation, SAME_TOKEN_KEY);
-        if (!StringUtils.hasText(token)) {
-            token = getAttachment(invocation, SA_SAME_TOKEN_KEY);
-        }
-
-        if (!StringUtils.hasText(token) || "null".equalsIgnoreCase(token.trim())) {
-            log.warn("[DUBBO] 零信任防穿透拦截: 接口 [{}.{}] 未携带合法 Same-Token 受信凭据，阻断直连访问",
-                    displayInterfaceName, invocation.getMethodName());
-            throw new BusinessException(CommonResultCode.UNAUTHORIZED.getCode(),
-                    "微服务内部调用未携带合法 Same-Token 受信凭据，拒绝非法访问");
-        }
-
-        boolean valid;
-        try {
-            valid = SaTokenDelegate.isValid(token);
-        } catch (Throwable t) {
-            log.warn("[DUBBO] 零信任 Same-Token 校验执行异常: {}", t.getMessage());
-            valid = false;
-        }
-
-        if (!valid) {
-            log.warn("[DUBBO] 零信任防穿透拦截: 接口 [{}.{}] 携带的 Same-Token 凭据校验无效或已过期: token={}",
-                    displayInterfaceName, invocation.getMethodName(), token);
-            throw new BusinessException(CommonResultCode.UNAUTHORIZED.getCode(),
-                    "微服务内部调用 Same-Token 凭据校验无效或已过期，拒绝非法访问");
-        }
-    }
-
-    private boolean isExcludedInterface(String interfaceName, List<String> excludeInterfaces) {
-        if (!StringUtils.hasText(interfaceName) || excludeInterfaces == null || excludeInterfaces.isEmpty()) {
-            return false;
-        }
-        for (String pattern : excludeInterfaces) {
-            if (StringUtils.hasText(pattern) && PatternMatchUtils.simpleMatch(pattern.trim(), interfaceName)) {
-                return true;
+        Map<String, Object> clientAttachments = RpcContext.getClientAttachment().getObjectAttachments();
+        if (clientAttachments != null) {
+            for (String key : ALL_SAME_TOKEN_KEYS) {
+                if (clientAttachments.containsKey(key)) {
+                    Object val = clientAttachments.get(key);
+                    if (lastAuto == null || !lastAuto.equals(val)) {
+                        return true;
+                    }
+                }
             }
         }
         return false;
     }
 
-    private String getAttachment(Invocation invocation, String key) {
-        String value = invocation.getAttachment(key);
-        if (!StringUtils.hasText(value)) {
-            value = invocation.getAttachment(key.toLowerCase(Locale.ROOT));
+    private void clearAutoInjectedToken(@Nullable Invocation invocation) {
+        String lastAuto = LAST_AUTO_INJECTED_TOKEN.get();
+        if (lastAuto != null) {
+            if (invocation != null && invocation.getAttachments() != null) {
+                for (String key : ALL_SAME_TOKEN_KEYS) {
+                    if (lastAuto.equals(invocation.getAttachment(key))) {
+                        DubboAttachmentSupport.removeOutboundAttachment(invocation, key);
+                    }
+                }
+            }
+            Map<String, Object> clientAttachments = RpcContext.getClientAttachment().getObjectAttachments();
+            if (clientAttachments != null) {
+                for (String key : ALL_SAME_TOKEN_KEYS) {
+                    if (lastAuto.equals(clientAttachments.get(key))) {
+                        DubboAttachmentSupport.removeClientAttachments(key);
+                    }
+                }
+            }
+            LAST_AUTO_INJECTED_TOKEN.remove();
         }
-        if (!StringUtils.hasText(value)) {
-            value = RpcContext.getServerAttachment().getAttachment(key);
+    }
+
+    private void cleanupConsumerToken(Invoker<?> invoker, @Nullable Invocation invocation) {
+        if (!isSameTokenEnabled(DubboPropertiesHolder.get()) || DubboAttachmentSupport.isInjvmProtocol(invoker)) {
+            return;
         }
-        if (!StringUtils.hasText(value)) {
-            value = RpcContext.getServerAttachment().getAttachment(key.toLowerCase(Locale.ROOT));
+        if (!DubboAttachmentSupport.isConsumerSide(invoker)) {
+            return;
         }
-        return value;
+        if (invocation != null && Boolean.TRUE.equals(invocation.get(AUTO_INJECTED_ATTR))) {
+            DubboAttachmentSupport.removeClientAttachments(ALL_SAME_TOKEN_KEYS);
+            LAST_AUTO_INJECTED_TOKEN.remove();
+        }
+    }
+
+    private void handleProvider(Invoker<?> invoker, Invocation invocation, @Nullable AtengDubboProperties properties) {
+        AtengDubboSameTokenProperties sameTokenProps = properties != null ? properties.getSameToken() : null;
+        if (sameTokenProps != null && !sameTokenProps.isCheck()) {
+            return;
+        }
+
+        String interfaceName = DubboAttachmentSupport.resolveInterfaceName(invoker);
+        String displayInterfaceName = StringUtils.hasText(interfaceName) ? interfaceName : "UnknownService";
+        if (sameTokenProps != null
+                && DubboContextHeaderSupport.matchesInterfacePattern(interfaceName, sameTokenProps.getExcludeInterfaces())) {
+            if (log.isDebugEnabled()) {
+                log.debug("[DUBBO-ZERO-TRUST] 零信任白名单放行: 接口 [{}.{}] 命中 excludeInterfaces，豁免 Same-Token 校验",
+                        displayInterfaceName, invocation.getMethodName());
+            }
+            return;
+        }
+
+        DubboSameTokenProvider provider = resolveProvider();
+        String traceId = DubboAttachmentSupport.resolveTraceIdOrNull(invocation, false);
+        if (provider == null) {
+            if (sameTokenProps != null && sameTokenProps.isFailClosedOnMissingProvider()) {
+                recordRejectedMetric("no_provider");
+                log.warn("[DUBBO-ZERO-TRUST] 零信任强阻断拦截: 接口 [{}.{}] 未配置可用 Same-Token 提供器且 fail-closed-on-missing-provider=true, traceId={}",
+                        displayInterfaceName, invocation.getMethodName(), traceId != null ? traceId : "N/A");
+                throw buildUnauthorizedException(
+                        "微服务内部调用零信任提供器未就绪，已触发强阻断保护", traceId);
+            }
+            return;
+        }
+
+        String rawToken = resolveInboundSameToken(invocation);
+        String normalizedToken = DubboContextHeaderSupport.normalize(rawToken);
+        if (normalizedToken == null) {
+            recordRejectedMetric("missing");
+            log.warn("[DUBBO-ZERO-TRUST] 零信任防穿透拦截: 接口 [{}.{}] 未携带合法 Same-Token 受信凭据，阻断直连访问, traceId={}",
+                    displayInterfaceName, invocation.getMethodName(), traceId != null ? traceId : "N/A");
+            throw buildUnauthorizedException(
+                    "微服务内部调用未携带合法 Same-Token 受信凭据，拒绝非法访问", traceId);
+        }
+
+        boolean valid;
+        try {
+            valid = provider.isValidSameToken(normalizedToken);
+        } catch (Throwable t) {
+            recordRejectedMetric("provider_error");
+            log.warn("[DUBBO-ZERO-TRUST] 零信任 Same-Token 校验执行异常: interface={}.{}, token={}, traceId={}, error={}",
+                    displayInterfaceName, invocation.getMethodName(),
+                    DubboMaskingSupport.maskToken(normalizedToken),
+                    traceId != null ? traceId : "N/A",
+                    t.getMessage(), t);
+            throw buildUnauthorizedException(
+                    "微服务内部调用 Same-Token 凭据校验执行失败，拒绝非法访问", traceId);
+        }
+
+        if (!valid) {
+            recordRejectedMetric("invalid");
+            log.warn("[DUBBO-ZERO-TRUST] 零信任防穿透拦截: 接口 [{}.{}] 携带的 Same-Token 凭据校验无效或已过期: token={}, traceId={}",
+                    displayInterfaceName, invocation.getMethodName(),
+                    DubboMaskingSupport.maskToken(normalizedToken),
+                    traceId != null ? traceId : "N/A");
+            throw buildUnauthorizedException(
+                    "微服务内部调用 Same-Token 凭据校验无效或已过期，拒绝非法访问", traceId);
+        }
+
+        // 仅在 JVM 进程内本地标记本次入站已通过零信任验真，绝不进入网络附件
+        if (invocation != null) {
+            invocation.put(SAME_TOKEN_VERIFIED_ATTR, Boolean.TRUE);
+        }
+    }
+
+    @Nullable
+    private String resolveInboundSameToken(Invocation invocation) {
+        for (String key : ALL_SAME_TOKEN_KEYS) {
+            String value = DubboAttachmentSupport.getInboundAttachment(invocation, key);
+            if (StringUtils.hasText(value)) {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private static DubboSameTokenProvider resolveProvider() {
+        DubboSameTokenProvider configured = DubboPropertiesHolder.getSameTokenProvider();
+        if (configured != null) {
+            return configured;
+        }
+        return DEFAULT_SA_TOKEN_PROVIDER;
+    }
+
+    private static boolean isSameTokenEnabled(@Nullable AtengDubboProperties properties) {
+        return properties == null
+                || (properties.isEnabled()
+                && (properties.getSameToken() == null || properties.getSameToken().isEnabled()));
+    }
+
+    private static BusinessException buildUnauthorizedException(String message, @Nullable String traceId) {
+        BusinessException ex = new BusinessException(CommonResultCode.UNAUTHORIZED.getCode(), message);
+        return traceId != null ? ex.withTraceId(traceId) : ex;
+    }
+
+    private static void recordRejectedMetric(String reason) {
+        DubboMetricsManager manager = DubboPropertiesHolder.getMetricsManager();
+        if (manager == null) {
+            manager = DubboMetricsManager.getActiveInstance();
+        }
+        if (manager != null) {
+            manager.recordSameTokenRejected(reason);
+        }
     }
 
     /**
-     * Sa-Token 延迟加载委托类，隔离外部未引入 Sa-Token 时的字节码解析
+     * 清理当前线程自动注入记录（仅供单元测试隔离清理）
      */
-    private static class SaTokenDelegate {
-        static String getToken() {
-            return cn.dev33.satoken.same.SaSameUtil.getToken();
-        }
-
-        static boolean isValid(String token) {
-            return cn.dev33.satoken.same.SaSameUtil.isValid(token);
-        }
+    public static void clearThreadLocalState() {
+        LAST_AUTO_INJECTED_TOKEN.remove();
     }
 }

@@ -23,6 +23,12 @@ public class AtengDubboTrafficProperties {
      */
     private String headerName = "X-Traffic-Tag";
 
+    /**
+     * 当前服务提供者实例自身归属的灰度标签（如 {@code canary-v2}），自动同步注入至 {@code ProviderConfig.setTag(...)}
+     * 以激活 Dubbo 3 原生 {@code TagStateRouter} 静态标签路由（不覆写显式原生 {@code dubbo.provider.tag}）
+     */
+    private String providerTag;
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -45,5 +51,13 @@ public class AtengDubboTrafficProperties {
 
     public void setHeaderName(String headerName) {
         this.headerName = headerName;
+    }
+
+    public String getProviderTag() {
+        return providerTag;
+    }
+
+    public void setProviderTag(String providerTag) {
+        this.providerTag = providerTag;
     }
 }

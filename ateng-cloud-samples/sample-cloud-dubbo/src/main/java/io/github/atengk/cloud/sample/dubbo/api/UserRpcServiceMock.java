@@ -12,6 +12,7 @@ import org.apache.dubbo.common.stream.StreamObserver;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * 用户 RPC 服务原生客户端降级契约实现 (对齐 Dubbo 3 原生 Mock 同包约定)
@@ -113,5 +114,15 @@ public class UserRpcServiceMock implements UserRpcService {
     @Override
     public List<UserVO> batchCreateUsersArray(UserCreateRequest[] requests) {
         return Collections.emptyList();
+    }
+
+    @Override
+    public String findAccountByScalar(Long accountId, String bizCode) {
+        return MOCK_TAG + " account:" + accountId + ":" + bizCode;
+    }
+
+    @Override
+    public Optional<UserVO> findOptionalUser(Long id) {
+        return Optional.empty();
     }
 }

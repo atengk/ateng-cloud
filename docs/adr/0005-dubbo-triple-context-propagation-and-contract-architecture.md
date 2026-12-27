@@ -4,69 +4,75 @@
 
 在分布式微服务架构中，对于高并发、低延迟、大吞吐以及流式通信的核心计算链路，微服务间需要具备比 HTTP/REST 更轻量、高效的 RPC 传输底座。基于 Apache Dubbo 3.3 的微服务通信体系在生产落地面临以下典型架构挑战：
 
-1. **统一契约与 RPC 接口共享矛盾**：框架推行 `Result<T>` 显式统一返回契约，但 Dubbo 倡导共享 Java 接口（在 `*-api` 中声明）。若强制要求接口方法返回 `Result<T>`，客户端可能遗漏 `isSuccess()` 检查导致脏数据逻辑穿透；若直接返回业务对象 `T`，又需要与 HTTP Feign 的显式统一契约规范保持架构自洽。
+1. **统一契约与 RPC 接口共享矛盾**：框架推行 `Result<T>` 显式统一返回契约，但 Dubbo 倡导共享 Java 接口（在 `*-api` 中声明）。若强制要求接口方法返回 `Result<T>`，客户端可能遗漏 `isSuccess()` 检查导致脏数据逻辑穿透；若直接返回业务对象 `T` 或 `Optional<T>`，又需要防卫基本类型拆箱与空返回 NPE，并与 HTTP Feign 契约体系保持自洽。
 2. **读超时重试风暴与资损风险**：Dubbo 默认配置对所有方法开启 `retries: 2`（总共调用 3 次），默认 `timeout: 1000ms`。在非幂等写接口（下单、支付、扣库）发生网络慢调用时，默认重试会导致下游重复落库，引发数据库锁死与全链路雪崩，直接触犯“写请求绝对禁止重试不变量”。
-3. **四维上下文断链与内网穿透隐患**：RPC 跨进程通信若未能穿透 MDC traceId、userId、tenantId、ignoreTenant 及流量染色标记（`X-Traffic-Tag`），会导致调用链断裂与多租户数据泄露；绕过网关直连内部 Dubbo 暴露端口时若缺乏零信任校验，会带来内网穿透安全漏洞。
+3. **跨进程上下文断链、线程池污染与内网穿透隐患**：RPC 跨进程通信若未能穿透 MDC `traceId`、`userId`、`tenantId`、`ignoreTenant`、`Locale`、`X-Origin-Service`、Seata `XID` 及流量染色标记（`X-Traffic-Tag`），会导致调用链断裂与多租户数据泄露；而在本地直调或嵌套调用场景下若盲目全清 `ThreadLocal` 又会破坏外层调用栈上下文；绕过网关直连内部 Dubbo 端口时缺乏零信任校验更会带来内网穿透漏洞。
 4. **异常因果链抹平与反序列化崩溃**：Dubbo 原生 `ExceptionFilter` 会将未在接口 `throws` 中声明的自定义业务异常强制包装为裸 `RuntimeException`，导致客户端丢失错误码；而直接放行所有底层未知异常又容易因客户端类路径缺失引发 `ClassNotFoundException` 反序列化灾难。
-5. **深水区生产治理缺失**：包含线程池打满过载保护、应用级服务发现（避免 Nacos 注册表膨胀）、金丝雀灰度平滑降级（Tag Router）、流式传输报文防爆以及无损上下线状态机协同。
+5. **真实注册中心与高并发深水区治理挑战**：
+   - 节点级 `Filter` 在 `TagStateRouter` 之后执行，若不在集群层前置注入标签附件，真实 Nacos 集群下静态/动态标签路由无法生效；
+   - Dubbo 原生 `validation=true` 与自定义校验 Filter 并存会引发双重校验与 Javassist 额外开销，且缺乏大集合遍历 DoS 上限与方法签名标量校验；
+   - 经典 `dubbo` 协议要求拒绝处理器抛出 `RejectedExecutionException` 触发 `AllChannelHandler#sendFeedback`，而 Triple HTTP/2 传输层 `NettyHttp2FrameHandler.exceptionCaught` 仅识别 `HttpStatusException` 状态码（其余异常默认发送 `RST_STREAM errorCode=500`），且默认磁盘 jstack 落盘在容器只读根目录易引发 I/O 抖动；
+   - 启动期缺乏全维度 Micrometer 延迟分布/实时线程池水位观测、有界脱敏访问日志与只读运维自省端点。
 
 ## Decision
 
 确立 `ateng-cloud-dubbo` 核心架构机制与生产防线：
 
-1. **双核通信协议基线与二进制序列化安全 (Triple, Fastjson2 & Dynamic Allowlist)**：
-   - 默认主推云原生 **Triple 协议**（`tri`，默认端口 `50051`），基于 HTTP/2 协议栈与 gRPC 规范，原生支持 POJO 与流式通信；
-   - 序列化默认采用高性能且类型安全的 **`fastjson2`**（JSONB 二进制模式），天然支持 JDK 17 Records、多态对象与异常堆栈，杜绝反序列化 RCE 风险；同时支持经典 `hessian2` 备选；
-   - **动态序列化白名单支持**：除了预设 `io.github.atengk.` 框架白名单外，提供 `ateng.cloud.dubbo.security.serialize.allow-packages` 强类型配置通道，启动时平滑合并至 Dubbo 官方序列化安全校验器，彻底解决业务 DTO 反序列化阻断风险；
-   - 保持对经典高性能 TCP `dubbo` 协议（端口 `20880`）的无缝兼容与多协议共存支持。
+1. **双核多协议端口隔离、QoS 关停与反序列化纵深安全**：
+   - 默认主推云原生 **Triple 协议**（`tri`，默认端口 `50051`）与 **Fastjson2 JSONB** 二进制序列化，同时支持与经典 TCP `dubbo` 协议共存；`AtengDubboConfigBeanCustomizer` 仅当 `ProtocolConfig` 协议名未指定或匹配主协议名时才注入默认端口，杜绝多协议共存端口冲突；
+   - 生产基线默认关闭 Dubbo 内置 QoS 端口（`ateng.cloud.dubbo.application.qos-enable=false`），同时尊重用户显式配置的原生 `dubbo.application.qos-enable`；
+   - **反序列化纵深白/黑名单治理**：通过 `ateng.cloud.dubbo.security.serialize.*` 统一纳管 `check-status`（`STRICT` / `WARN` / `DISABLE`）、`allow-packages`、`disallow-packages`、`auto-trust-serialize-class` 与 `trust-serialize-class-level`；对包路径条目自动补全尾随点号（如 `com.foo.dto` → `com.foo.dto.`）以防宽前缀误放行同前缀兄弟包，精确类名（末段首字母大写）按原样保留。
 
 2. **双模契约与结果守卫机制 (Dual-Mode RPC Contract)**：
-   - **模式 1（原生强类型实体返回与防拆箱 NPE 守卫）**：RPC 接口直接声明返回强类型业务对象 `T` 或 Java 基本类型。业务正常直接返回数据；若基本类型（非 `void`）接口返回 `null`，Consumer Filter 在动态代理拆箱前 Fail-Fast 拦截并转译为受管 `BusinessException`，彻底杜绝消费端裸 `NullPointerException`；
-   - **模式 2（显式 Result<T> 强契约与空壳守卫）**：当 RPC 接口声明返回 `Result<T>` 时，Consumer 端 Filter 自动后置拦截出参：若 `!result.isSuccess()` 或响应体为 `null`（由 `contract.assert-non-null-result` 控制），自动剥壳转译为 `BusinessException(code, message)` 抛出，彻底消除漏判隐患。
+   - **原生强类型实体与防拆箱 NPE 守卫**：基本类型（非 `void`）返回 `null` 时，`DubboContractAssertFilter`（`order = 1000`）在动态代理拆箱前 Fail-Fast 转译为受管 `BusinessException`；
+   - **显式 `Result<T>` 强契约与空壳守卫**：非 200 响应码或空壳 `null`（`assert-non-null-result=true`）自动转译为 `BusinessException(code, message)` 并回填 `traceId`；
+   - **`Optional<T>` 空返回归一化与接口豁免**：开启 `normalize-null-optional=true`（默认）时，声明返回 `Optional<T>` 的契约若收到 `null` 自动归一化为 `Optional.empty()`（生产建议 RPC 契约优先返回 POJO 或 `Result<T>`，避免 `java.util.Optional` 非 `Serializable` 触发 Dubbo 3 严格序列化校验）；支持 `contract.exclude-interfaces` 通配白名单与方法返回类型缓存。
 
-3. **全链路四维上下文透传、Seata 事务与零信任防穿透 (4D Context, Seata XID & Same-Token Guard)**：
-   - 实现 `DubboContextPropagationFilter`（双向出入栈拦截）：
-     - **Consumer 出站**：从当前线程提取 `X-Trace-Id`、`X-User-Id`、`X-Tenant-Id`、`X-Ignore-Tenant` 及 `X-Traffic-Tag`，压入 `RpcContext.getClientAttachment()`；当 `ateng.cloud.dubbo.context.propagate-locale=true`（默认开启）且当前线程绑定了有效 `LocaleContextHolder` 语种时，同步写出标准 BCP-47 `Accept-Language`（未绑定或为 `"und"` 时对齐清理残留）；平滑探测 Seata `RootContext`，若存在活跃 XID 则自动注入 `TX_XID`；
-     - **Provider 入站**：从 `RpcContext.getServerAttachment()` 还原至 MDC、`UserContextHolder`、`TenantContextHolder`、`TrafficContextHolder` 与可选 `LocaleContextHolder`（兼容单标签及多权重 `Accept-Language` 解析，忽略畸形/空值/`und`）；若存在 `TX_XID` 则执行 `RootContext.bind(xid)`；
-     - **确定性生命周期清理**：在 `finally` 块中强制执行 `clear()`，对 `LocaleContextHolder` 按入站前线程快照精准还原（无前值则 `resetLocaleContext()`，且不在 `onResponse`/`onError` 回调中二次抹除），并在且仅在入站执行过 bind 时执行 `RootContext.unbind()`，杜绝 Netty 线程池脏读与事务悬挂；
-   - **零信任内网防穿透**：平滑条件探测 Sa-Token。当微服务开启 `same-token.check=true` 时，Consumer 自动附加 `Same-Token`，Provider 强制执行合法性校验，缺失或无效凭据直接 Fail-Fast 401 阻断；支持 `injvm` 本地短路调用豁免与 `same-token.exclude-interfaces` 接口白名单精确/通配豁免。
+3. **七维上下文非破坏性还原、三态租户门控与可插拔零信任 `Same-Token` SPI**：
+   - **零信任 `Same-Token` 防线（`DubboSameTokenFilter`，`order = -10100`，优先于上下文还原执行）**：
+     - 抽象 `DubboSameTokenProvider` SPI，默认由 `SaTokenDubboSameTokenProvider` 条件桥接 Sa-Token，允许业务通过自定义 Bean 替换；
+     - 兼容 `Same-Token` / `SA-SAME-TOKEN` / `SAME_TOKEN` 三标头，采用凭据轮转安全的 `LAST_AUTO_INJECTED_TOKEN` 机制（仅当出站附件仍等于框架自动注入值时才在出口清理，绝不误删业务显式透传或新轮转凭据）；
+     - 独立支持入站豁免 `exclude-interfaces` 与出站防外泄 `exclude-outbound-interfaces`，提供 `fail-closed-on-missing-provider` 开关控制缺失提供器时的降级/强拒策略，验真通过后向当前调用写入 `SAME_TOKEN_VERIFIED_ATTR` 供下游上下文过滤器协同判定。
+   - **全链路上下文透传（`DubboContextPropagationFilter`，`order = -10000`）**：
+     - 双向透传 `X-Trace-Id`（入站支持 64 字符清洗与 W3C `traceparent` 兜底提取）、`X-User-Id`、`X-Tenant-Id`（入站严格校验非法空白/超长/控制字符并 400 Fail-Fast）、`X-Ignore-Tenant`（三态门控 `allow-inbound-ignore-tenant`：`null` 零信任门控仅放行经 `Same-Token` 验真请求、`true` 显式放行、`false` 绝对拒绝）、`Accept-Language`（`LocaleContextHolder`）、`X-Origin-Service`（上游 `spring.application.name`）、Seata `TX_XID`（基于 `BindSnapshot` 精准还原/解绑）、`TrafficContext` 泳道元数据及受内置安全键与 `dubbo.*` 硬黑名单保护的自定义 `passthrough-attachments`（支持反射隔离的 Servlet 请求头桥接）；
+     - 支持 `context.exclude-interfaces` 防向外部第三方 RPC 泄露内部上下文；
+     - Provider 出口 `finally` 按入站前七维完整快照执行**非破坏性还原**（绝不在 `onResponse`/`onError` 二次抹除），确保 Netty 线程零污染且兼容 `injvm` 嵌套调用。
 
-4. **因果异常保真、TraceId 回传与反序列化安全防御 (Causal Exception Defense)**：
-   - 实现定制 `AtengDubboExceptionFilter`（接管 Dubbo 原生 ExceptionFilter）：
-     - 对 `BusinessException`、JSR-303 参数校验异常及 JDK 标准异常实施白名单放行，按配置（`sanitize-untrusted-cause`，默认 `true`）递归校验整个 `cause` 与 `suppressed` 异常链是否全部命中安全包前缀（内置 `java.`、`javax.`、`jakarta.`、`io.github.atengk.` 及可选扩展 `trusted-cause-packages`）；
-     - 若异常链中混入非白名单第三方/私有异常类（即使挂接在受管 `BusinessException.cause` 下），在 Provider 端记录完整现场堆栈后安全剥离不可信 `cause` 并在消息尾部追加 `[cause=<SimpleName>]` 诊断标记（未知非白名单异常同时转译为受管 `BusinessException(500, ...)`），彻底防御 Consumer 端因缺少驱动/三方依赖类触发的反序列化 `ClassNotFoundException`；
-     - 自动将远端 `traceId`（来自 `Result.traceId`、Dubbo 隐式附件或 Provider/Consumer 当前 MDC）精确回填至 `BusinessException.traceId`，并在 `DubboContractAssertFilter` 断言非 200 `Result<?>` 失败时同步透传 `result.getTraceId()`（回退 MDC `traceId`），保障跨进程失败响应与日志 `traceId` 1:1 可观测追溯；
-   - **消费端底层 `RpcException` 按需因果转译**：提供 `DubboConsumerExceptionClusterFilter`（`exception.translate-consumer-rpc-exception=true` 时生效且主动让路已配置原生 `mock` 的调用），将超时、网络断连/无可用提供者等底层 `RpcException` 安全转译为保留原始 `cause` 的受管 `BusinessException`（504/503/500）。
+4. **集群层前置流量染色路由与金丝雀灰度平滑降级 (`DubboTrafficTagClusterFilter` + `DubboTrafficTagFilter`)**：
+   - 引入集群层过滤器 `DubboTrafficTagClusterFilter`（`ClusterFilter`，`order = -9800`），在 Dubbo 3 `TagStateRouter` 执行**之前**从 `TrafficContextHolder` / MDC 提取染色标签并写入 `CommonConstants.TAG_KEY` 与 `Constants.FORCE_USE_TAG`，通过 `CLUSTER_INJECTED_ROUTE_ATTR` 与节点层 `DubboTrafficTagFilter`（`order = -8500`）协同防重复覆盖并在出口精确清理；
+   - 支持 `ateng.cloud.dubbo.traffic.provider-tag` 声明当前 Provider 灰度标签并同步至 `ProviderConfig.setTag(...)`，同时动态对齐 `ateng.cloud.traffic.*` 配置键名；默认 `tag-force=false` 保障灰度实例全部下线时弹性回退基线实例。
 
-5. **防重试雪崩安全生产基线 (Retry Storm Defense)**：
-   - 遵循“写请求绝对禁止重试不变量”，全局配置基线默认强制收敛为 `dubbo.consumer.retries=0`、`dubbo.provider.retries=0`；
-   - 默认超时放宽至高并发生产合理的 `dubbo.consumer.timeout=5000`（5秒）；
-   - 仅对纯读幂等接口，允许开发者在方法级显式声明 `@DubboReference(retries = 1)`。
+5. **单引擎 Jakarta Validation 3.0 标量与有界容器防卫 (`DubboValidationFilter`)**：
+   - `AtengDubboAutoConfiguration` 不再向 `ProviderConfig` 注入原生 `validation="true"`，彻底消除双重校验与 Javassist 代理开销；
+   - `DubboValidationFilter`（`@Activate(group = {PROVIDER, CONSUMER}, order = -9000)`）统一通过 Jakarta Validation 3.0 `ExecutableValidator.validateParameters` 执行方法签名标量/跨参校验，并结合有界递归容器校验器覆盖单体 Bean 与 `Collection`/`Map`/数组级联元素；
+   - 内置 `max-container-elements`（默认 `1000`）防超大批量请求 CPU DoS 护栏，支持按需开启 `validate-on-consumer=true` 消费端前置拦截及 `exclude-interfaces` 白名单；跨网传输时遵循 `sanitize-untrusted-cause` 剥离不可序列化的 `ConstraintViolationException` `cause`。
 
-6. **全链路流量染色与金丝雀灰度平滑降级 (Tag Router Gray Fallback)**：
-   - Consumer Filter 自动将上下文中的 `X-Traffic-Tag` 压入 `CommonConstants.TAG_KEY`，激活 Dubbo 3 原生 `TagRouter`；
-   - 默认配置 `dubbo.tagforce=false`，若灰度实例全部下线，自动弹性平滑降级至基线（无标签）实例，杜绝全网 503 故障。
+6. **协议感知毫秒级 429 过载保护与 JDK 21+ 有界虚拟线程池**：
+   - `AtengDubboConfigBeanCustomizer` 将 `overload` / `virtual-overload` 与 `threads` / `queues` 同步注入 `ProviderConfig` 与 `ProtocolConfig`，保障 Triple 协议先行打开端口时同样受过载保护约束；
+   - `DubboOverloadHandler` 默认关闭磁盘 jstack 落盘（`dump-jstack=false`，开启后以 10 分钟限频异步转储至临时目录），向 `ThreadPoolExhaustedListener` 派发事件并经单一记账兜底保证同一次拒绝仅累加 1 次：
+     - **经典 `dubbo` 协议**：抛出 `DubboThreadPoolExhaustedException`（`RejectedExecutionException` 子类），触发 `AllChannelHandler#sendFeedback` 毫秒级回传；
+     - **Triple (`tri`) 协议**：包装为 HTTP 429 `HttpStatusException`（保留 `DubboThreadPoolExhaustedException` 作为 `cause`），确保 `NettyHttp2FrameHandler.exceptionCaught` 发送 HTTP/2 `RST_STREAM(errorCode=429)` 而非回落为 `500`；
+   - `DubboOverloadFilter` 与 `DubboConsumerExceptionClusterFilter` 在捕获同步异常与 `AsyncRpcResult.hasException()` 异常时统一识别过载信号并毫秒级转译为 429 `BusinessException`（消费端配置有效原生 `mock` 时无条件让路）；
+   - 新增 `DubboVirtualOverloadThreadPool`（SPI `virtual-overload`，`ateng.cloud.dubbo.overload.virtual-threads=true`）：通过反射调用 JDK 21 `Thread.ofVirtual()` 保持 JDK 17 字节码 100% 兼容，借助有界 `Semaphore`（默认 `virtual-max-concurrency=500`）限制并发许可防击穿下游连接池，JDK 17 运行时平滑回退至定长 `DubboOverloadThreadPool`。
 
-7. **服务端线程池过载保护与参数校验统一转译 (Overload Protection & Validation Guard)**：
-   - 默认装配 `overload` 线程池（默认 `threads=200`、`queues=0`，零队列快速失败，可由 `ateng.cloud.dubbo.overload.threads/queues` 调整），定制拒绝执行处理器 `DubboOverloadHandler`，线程池打满时记录关键过载日志并优雅抛出 `BusinessException(CommonResultCode.TOO_MANY_REQUESTS)`；联动 Micrometer 采集 `dubbo.threadpool.reject` 与线程池指标；
-   - 整合定制 `DubboValidationFilter`，支持单体 Bean 与集合/`Map`/对象数组容器级联元素的 JSR-303 递归校验，并格式化输出含 `[index]` / `[key]` 路径前缀的结构化 `BusinessException(CommonResultCode.BAD_REQUEST, ...)`。
+7. **因果异常保真、Sentinel 零依赖转译与消费端精细状态码映射**：
+   - `AtengDubboExceptionFilter` 修复接口 `throws` 声明异常优先级（优先于通用受检异常检查直接放行），零依赖按类名层次探测 Sentinel `BlockException`（→ 429）与 `AuthorityException`（→ 403），剥离非白名单三方 `cause` 时 100% 保留原始 `BusinessException` 的 `resultCode` / `messageKey` / `args` / `traceId`；
+   - `DubboConsumerExceptionClusterFilter`（`translate-consumer-rpc-exception=true` 且无有效 `mock` 时生效）按因果精细映射：过载/`LIMIT_EXCEEDED` → 429、载荷超限 → 413、鉴权拒绝 → 403、方法不存在 → 404、超时 → 504、网络/无可用提供者 → 503、其他未知 → 500，100% 保留原始 `RpcException` 作为 `cause` 并回填 `traceId`。
 
-8. **应用级服务发现与优雅停机联动 (Application Discovery & Zero-Downtime)**：
-   - 默认推行纯应用级服务发现（`dubbo.application.register-mode=instance`），与 Nacos 1:1 对齐并彻底消灭注册表膨胀；
-   - **原生配置协同与同名共存启动诊断 (`DubboNacosCoexistenceDiagnostics`)**：坚持由 HTTP 侧 Spring Cloud LoadBalancer 承担协议剥离防线并保留 `register-mode=instance` 默认基线；`AtengDubboConfigBeanCustomizer` 协同对齐 `ApplicationConfig#registerMode`、`ApplicationConfig#protocol` 与 `RegistryConfig#registerMode` 时严格遵守“原生显式 `dubbo.application.register-mode` / `dubbo.protocol.name` 优先于框架默认值”原则，绝不覆写用户显式配置；同时装配启动诊断校验，仅当 Spring Cloud Nacos Discovery 启用、Dubbo 注册中心非 `N/A` 且非显式其他协议、双方应用名非空且一致、生效注册模式为 `instance`/`all` 且非 HTTP Dubbo 过滤防线未激活时输出明确 `WARN` 引导修复（离线 `N/A` 与异名场景零误报）；
-   - 停机时协同 `ateng-cloud-nacos` 无损下线状态机，先注销注册表 -> 排空在途请求（`dubbo.application.shut-down.wait=15000`）-> 释放物理资源。
+8. **启动 Fail-Fast 校验、全维度观测、脱敏访问日志与 `/actuator/dubboServices` 诊断**：
+   - `AtengDubboAutoConfiguration` 启动期 Fail-Fast 校验 `timeout`、`retries`、`payload`、`port`、`register-mode`、`shut-wait`、`max-container-elements`、`virtual-max-concurrency` 与 `serialize.check-status`；在 `ApplicationReadyEvent` 阶段补绑延迟创建的 Dubbo 线程池并审计显式声明 `retries > 0` 的 `@DubboReference`；
+   - 统一类隔离 `DubboMetricsManager`（零顶层 Micrometer 硬依赖），实时登记 `DubboOverloadThreadPool` / `DubboVirtualOverloadThreadPool` 并扫描 `ApplicationModel` DataStore，导出 `dubbo.rpc.calls`（Timer）、`dubbo.rpc.slow.calls`、`dubbo.threadpool.*`、`dubbo.rpc.same_token.rejected`、`dubbo.rpc.validation.rejected`、`dubbo.rpc.contract.assert.failures`、`dubbo.rpc.exception.translated`；
+   - 新增 `DubboAccessLogFilter`（`order = -9150`），提供 `OFF` / `SUMMARY` / `FULL` / `ON_ERROR_OR_SLOW` 四态模式、内置敏感字段脱敏与载荷长度硬截断（默认 `4KB`），自动跳过 `injvm` / `StreamObserver` / `byte[]`；
+   - 新增只读端点 `/actuator/dubboServices`（`AtengDubboActuatorAutoConfiguration` 条件装配），聚合导出全局摘要（`summary`）、已导出服务（`exportedServices`）、已引用服务（`referredServices`）、实时线程池水位（`threadPools`）、反序列化告警（`serializeSecurity`）、Nacos 共存诊断报告（`nacosCoexistence`）与 6 大治理计数器（`governanceCounters`），零敏感凭据泄露；
+   - `AtengDubboEnvironmentPostProcessor` 在 `ateng.cloud.dubbo.enabled=false` 时完整短路并置位禁用态，启用时以最低优先级注入 `dubbo.service.shutdown.wait`、`dubbo.application.shut-down.wait` 与 `dubbo.application.qos-enable=false`；同步配合 `AtengDubboPropertiesSyncConfiguration` 在容器启动最早期无条件同步 `Environment` 与 `enabled=false` 禁用态至 `DubboPropertiesHolder`，防止非 Spring 托管 SPI Filter 逃逸执行。
 
-9. **RPC 慢调用主动监测与可观测性 (Slow Call Detection)**：
-   - 实现双向 `DubboSlowCallFilter`（`order = -9200`），通过 `ateng.cloud.dubbo.slow-call.*`（默认 `enabled=true`、`threshold=3000ms`、`include-consumer=true`、`include-provider=true`）精准统计单次 Unary RPC 同步与异步耗时；
-   - 自动豁免 `injvm` 本地短路调用与 `StreamObserver` 长连接流式通信；单次耗时达到或超过阈值时输出含 `side`、`service`、`method`、`elapsedMs`、`thresholdMs`、`traceId` 的结构化 `WARN` 日志，并经由 `DubboSlowCallMetrics` 累加 Micrometer 计数器 `dubbo.rpc.slow.calls`。
-
-10. **100% 离线自洽白盒单测与 1:1 场景工程矩阵 (Hermetic Unit Tests & Sample Alignment)**：
-    - 在 `ateng-cloud-dubbo/src/test` 建立全维离线自洽白盒单测（包括自动装配条件测试、Filter 链顺序与隔离对抗测试、Slow Call / Overload / Validation / SameToken / Contract / Exception 等边界测试），保障 `mvn test -pl ateng-cloud-dubbo` 秒级极速准出；
-    - 在 `ateng-cloud-samples/sample-cloud-dubbo` 配套专属沙箱，声明 `dubbo.registry.address=N/A` 点对点直连，全真覆盖 Triple 协议、双模契约、四维上下文透传、Seata XID 跨进程穿透、Traffic 泳道元数据联动、Same-Token 拦截、级联参数校验、慢调用监测、异常保真与流式通信。
+9. **全自洽离线白盒单测与双模 1:1 沙箱工程**：
+   - 在 `ateng-cloud-dubbo/src/test` 维护高覆盖离线白盒单测矩阵（自动装配、边界校验、SPI 凭据、过滤器链顺序、集群灰度、单引擎校验、双协议过载与虚拟线程池、指标与端点）；
+   - 在 `ateng-cloud-samples/sample-cloud-dubbo` 配套双模沙箱：默认 `dubbo.registry.address=N/A` 100% 离线跑通全部场景（含真实物理 `threads=1, queues=0` Triple 与经典 `dubbo` 过载 429 压测），激活 `-Dspring.profiles.active=local` 后直连真实 Nacos 集群端到端验证应用级发现、`TagStateRouter` 灰度路由与 `/actuator/dubboServices` 脱敏输出。
 
 ## Consequences
 
-1. **高性能与双模兼备**：企业级高并发链路获得 HTTP/2 Triple 与 Fastjson2 二进制 RPC 极致吞吐，同时完美兼容 `Result<T>` 统一契约与原生 POJO 返回。
-2. **资损重试与雪崩免疫**：彻底根除 Dubbo 默认重试导致的非幂等接口多次落库资损隐患。
-3. **零信任与链路治理闭环**：实现 Dubbo RPC 与 HTTP Feign 完全对称的四维上下文穿透、灰度染色路由与内网防穿透保护。
-4. **CI 门禁离线自洽全绿**：脱网单测与 Sample 均可在无物理 Nacos 下秒级自验通过。
+1. **真实集群灰度与多协议并存可靠落地**：集群层前置染色打通了真实 Nacos 下 `TagStateRouter` 路由闭环，多协议端口隔离消除了 `tri` + `dubbo` 共存端口冲突。
+2. **双协议毫秒级过载免疫与虚拟线程演进就绪**：经典 TCP 与 Triple HTTP/2 均具备确定性 429 快速失败防挂起能力，且可按需切换 JDK 21+ 有界虚拟线程池同时保持 JDK 17 兼容。
+3. **零信任与单引擎校验纵深加固**：可插拔 `DubboSameTokenProvider` SPI、三态租户防卫、七维非破坏性快照还原与单引擎 Jakarta 3.0 校验在降低运行时开销的同时消除了上下文污染与越权隐患。
+4. **生产级可观测与双模验证闭环**：统一 Micrometer 指标、四态脱敏访问日志与 `/actuator/dubboServices` 端点提供了全链路排障抓手，离线与 `local` 真实 Nacos 双模回归确保演进安全。

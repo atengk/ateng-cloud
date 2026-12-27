@@ -54,3 +54,9 @@ ateng:
       same-token:
         enabled: true
         check: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,dubboServices

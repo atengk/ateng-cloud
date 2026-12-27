@@ -1,1 +1,3 @@
+io.github.atengk.cloud.dubbo.autoconfigure.AtengDubboPropertiesSyncConfiguration
 io.github.atengk.cloud.dubbo.autoconfigure.AtengDubboAutoConfiguration
+io.github.atengk.cloud.dubbo.autoconfigure.AtengDubboActuatorAutoConfiguration

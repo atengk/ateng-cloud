@@ -1,2 +1,3 @@
 overload=io.github.atengk.cloud.dubbo.overload.DubboOverloadThreadPool
 atengFixed=io.github.atengk.cloud.dubbo.overload.DubboOverloadThreadPool
+virtual-overload=io.github.atengk.cloud.dubbo.overload.DubboVirtualOverloadThreadPool

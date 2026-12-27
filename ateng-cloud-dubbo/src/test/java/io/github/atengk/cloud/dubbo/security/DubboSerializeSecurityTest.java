@@ -2,9 +2,9 @@ package io.github.atengk.cloud.dubbo.security;
 
 import io.github.atengk.cloud.dubbo.autoconfigure.AtengDubboAutoConfiguration;
 import io.github.atengk.cloud.dubbo.properties.AtengDubboProperties;
-import io.github.atengk.cloud.dubbo.properties.AtengDubboSecurityProperties;
 import io.github.atengk.cloud.dubbo.properties.AtengDubboSerializeProperties;
 import io.github.atengk.cloud.dubbo.support.DubboPropertiesHolder;
+import org.apache.dubbo.common.utils.SerializeCheckStatus;
 import org.apache.dubbo.common.utils.SerializeSecurityManager;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.junit.jupiter.api.AfterEach;
@@ -18,7 +18,7 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Dubbo 序列化安全防护与自定义白名单扩展单元测试
+ * Dubbo 序列化安全防护、尾随点规范化与黑白名单扩展单元测试
  *
  * @author Ateng
  * @since 2026-10-31
@@ -31,7 +31,7 @@ class DubboSerializeSecurityTest {
     }
 
     @Test
-    @DisplayName("验证配置属性正确承载自定义白名单包列表")
+    @DisplayName("验证配置属性正确承载自定义白名单/黑名单包与检查级别")
     void testSerializePropertiesBinding() {
         AtengDubboProperties properties = new AtengDubboProperties();
         assertThat(properties.getSecurity()).isNotNull();
@@ -39,21 +39,36 @@ class DubboSerializeSecurityTest {
 
         AtengDubboSerializeProperties serializeProps = properties.getSecurity().getSerialize();
         serializeProps.setAllowPackages(List.of("com.company.biz.dto", "com.company.biz.vo"));
+        serializeProps.setDisallowPackages(List.of("com.unsafe.gadget"));
+        serializeProps.setCheckStatus("STRICT");
 
         assertThat(serializeProps.getAllowPackages())
                 .containsExactly("com.company.biz.dto", "com.company.biz.vo");
+        assertThat(serializeProps.getDisallowPackages()).containsExactly("com.unsafe.gadget");
+        assertThat(serializeProps.getCheckStatus()).isEqualTo("STRICT");
     }
 
     @Test
-    @DisplayName("验证自动装配将框架基线包与自定义包前缀成功合并注册至 SerializeSecurityManager")
-    void testSerializeSecurityManagerRegistration() throws Exception {
+    @DisplayName("验证包前缀自动补全尾随 '.' 防同前缀兄弟包误放行，同时保留精确类名，并同步注册黑名单与 checkStatus")
+    void testSerializeSecurityManagerRegistrationAndNormalization() throws Exception {
+        assertThat(AtengDubboAutoConfiguration.normalizeSerializePackageOrClass("com.company.order.dto"))
+                .isEqualTo("com.company.order.dto.");
+        assertThat(AtengDubboAutoConfiguration.normalizeSerializePackageOrClass("com.company.order.dto."))
+                .isEqualTo("com.company.order.dto.");
+        assertThat(AtengDubboAutoConfiguration.normalizeSerializePackageOrClass("com.company.order.OrderDTO"))
+                .isEqualTo("com.company.order.OrderDTO");
+
         AtengDubboProperties properties = new AtengDubboProperties();
         properties.getSecurity().getSerialize().setAllowPackages(List.of(
                 "com.company.order.dto",
-                "com.company.payment.vo"
+                "com.company.payment.vo",
+                "com.company.exact.OrderDTO"
         ));
+        properties.getSecurity().getSerialize().setDisallowPackages(List.of(
+                "com.evil.exploit"
+        ));
+        properties.getSecurity().getSerialize().setCheckStatus("WARN");
 
-        // 触发定制器执行反序列化白名单安全合并注册
         AtengDubboAutoConfiguration autoConfig = new AtengDubboAutoConfiguration(properties);
         autoConfig.atengDubboApplicationConfigCustomizer(properties).afterSingletonsInstantiated();
 
@@ -62,14 +77,27 @@ class DubboSerializeSecurityTest {
                 .getBean(SerializeSecurityManager.class);
         assertThat(securityManager).isNotNull();
 
-        // 验证 allowedPrefix 包含框架基线包与注册的自定义业务包
-        Method method = SerializeSecurityManager.class.getDeclaredMethod("getAllowedPrefix");
-        method.setAccessible(true);
+        Method allowedMethod = SerializeSecurityManager.class.getDeclaredMethod("getAllowedPrefix");
+        allowedMethod.setAccessible(true);
         @SuppressWarnings("unchecked")
-        Set<String> allowedPrefixes = (Set<String>) method.invoke(securityManager);
+        Set<String> allowedPrefixes = (Set<String>) allowedMethod.invoke(securityManager);
 
-        assertThat(allowedPrefixes)
-                .contains("io.github.atengk.", "com.company.order.dto", "com.company.payment.vo");
+        assertThat(allowedPrefixes).contains(
+                "io.github.atengk.",
+                "com.company.order.dto.",
+                "com.company.payment.vo.",
+                "com.company.exact.OrderDTO"
+        );
+
+        Method disAllowedMethod = SerializeSecurityManager.class.getDeclaredMethod("getDisAllowedPrefix");
+        disAllowedMethod.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Set<String> disAllowedPrefixes = (Set<String>) disAllowedMethod.invoke(securityManager);
+        assertThat(disAllowedPrefixes).contains("com.evil.exploit.");
+
+        Method checkStatusMethod = SerializeSecurityManager.class.getDeclaredMethod("getCheckStatus");
+        checkStatusMethod.setAccessible(true);
+        assertThat(checkStatusMethod.invoke(securityManager)).isEqualTo(SerializeCheckStatus.WARN);
     }
 
     @Test
@@ -77,8 +105,8 @@ class DubboSerializeSecurityTest {
     void testSerializeSecurityWithEmptyConfig() throws Exception {
         AtengDubboProperties properties = new AtengDubboProperties();
         properties.getSecurity().getSerialize().setAllowPackages(null);
+        properties.getSecurity().getSerialize().setDisallowPackages(null);
 
-        // 验证防御性逻辑不抛出 NPE 或异常，并确保基线包已注册
         AtengDubboAutoConfiguration autoConfig = new AtengDubboAutoConfiguration(properties);
         autoConfig.atengDubboApplicationConfigCustomizer(properties).afterSingletonsInstantiated();
 

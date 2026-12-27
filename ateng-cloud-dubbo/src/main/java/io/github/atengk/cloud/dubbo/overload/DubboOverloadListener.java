@@ -1,5 +1,6 @@
 package io.github.atengk.cloud.dubbo.overload;
 
+import io.github.atengk.cloud.dubbo.metrics.DubboMetricsManager;
 import org.apache.dubbo.common.extension.Activate;
 import org.apache.dubbo.common.threadpool.event.ThreadPoolExhaustedEvent;
 import org.apache.dubbo.common.threadpool.event.ThreadPoolExhaustedListener;
@@ -11,11 +12,12 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Dubbo 服务端线程池过载耗尽监听器 (Dubbo SPI)
  * <p>
- * 当 Dubbo 线程池耗尽触发拒绝策略时，Dubbo 框架底层通过 SPI 派发 {@link ThreadPoolExhaustedEvent}。
+ * 当 Dubbo 线程池耗尽触发拒绝策略时，框架底层通过 SPI 派发 {@link ThreadPoolExhaustedEvent}。
  * 本监听器捕获事件并执行：
  * 1. 打印详细过载诊断日志；
- * 2. 递增全局拒绝计数器，供 Micrometer 监控采集与告警大盘展示；
+ * 2. 递增全局拒绝计数器并联动 {@link DubboMetricsManager}，供 Micrometer 监控与 {@code /actuator/dubboServices} 展示；
  * 3. 记录最近一次过载时间戳，辅助故障排查定位。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-28
@@ -31,20 +33,24 @@ public class DubboOverloadListener implements ThreadPoolExhaustedListener {
 
     @Override
     public void onEvent(ThreadPoolExhaustedEvent event) {
-        long currentCount = REJECTED_COUNT.incrementAndGet();
-        lastExhaustedTimestamp = System.currentTimeMillis();
+        long currentCount = incrementRejectCount();
         String msg = event != null ? event.getMsg() : "Unknown thread pool exhaustion";
         log.error("[DUBBO-OVERLOAD] Provider 线程池过载耗尽告警 (总拒绝次数={}): {}", currentCount, msg);
     }
 
     /**
-     * 递增全局拒绝计数
+     * 递增全局拒绝计数并同步通知活跃指标管理器
      *
      * @return 递增后的总数
      */
     public static long incrementRejectCount() {
         lastExhaustedTimestamp = System.currentTimeMillis();
-        return REJECTED_COUNT.incrementAndGet();
+        long count = REJECTED_COUNT.incrementAndGet();
+        DubboMetricsManager manager = DubboMetricsManager.getActiveInstance();
+        if (manager != null) {
+            manager.recordOverloadReject();
+        }
+        return count;
     }
 
     /**

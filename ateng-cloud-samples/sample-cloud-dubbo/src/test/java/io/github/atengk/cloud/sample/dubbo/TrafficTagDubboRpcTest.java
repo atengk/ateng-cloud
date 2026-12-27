@@ -41,6 +41,7 @@ public class TrafficTagDubboRpcTest {
 
     @AfterEach
     void tearDown() {
+        io.github.atengk.cloud.traffic.context.TrafficContextHolder.clear();
         MDC.clear();
         RpcContext.removeClientAttachment();
     }

@@ -1,6 +1,7 @@
 package io.github.atengk.cloud.dubbo.properties;
 
 import java.time.Duration;
+import java.util.List;
 
 /**
  * Dubbo RPC 慢调用监测与告警配置属性
@@ -29,6 +30,11 @@ public class AtengDubboSlowCallProperties {
      * 是否在 Provider 端开启慢调用监测，默认 true
      */
     private boolean includeProvider = true;
+
+    /**
+     * 豁免慢调用告警与计数的 RPC 接口全限定名或通配符列表（例如长任务离线导入接口）
+     */
+    private List<String> excludeInterfaces = List.of();
 
     public boolean isEnabled() {
         return enabled;
@@ -60,5 +66,13 @@ public class AtengDubboSlowCallProperties {
 
     public void setIncludeProvider(boolean includeProvider) {
         this.includeProvider = includeProvider;
+    }
+
+    public List<String> getExcludeInterfaces() {
+        return excludeInterfaces;
+    }
+
+    public void setExcludeInterfaces(List<String> excludeInterfaces) {
+        this.excludeInterfaces = AtengDubboLoggingProperties.normalizeList(excludeInterfaces);
     }
 }

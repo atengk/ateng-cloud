@@ -94,66 +94,119 @@ public class DubboNacosCoexistenceDiagnostics implements SmartInitializingSingle
     }
 
     /**
-     * 执行同名应用共存风险诊断校验
+     * 执行同名应用共存风险诊断校验并按需输出 {@code WARN} 告警
      *
      * @return 若检测到高风险且打印了 {@code WARN} 告警返回 true，否则返回 false
      */
     public boolean diagnose() {
-        if (properties != null && !properties.isEnabled()) {
+        CoexistenceReport report = evaluate();
+        if (!report.riskDetected()) {
             return false;
         }
-
-        // 1. 判定 Spring Cloud Nacos Discovery 是否处于启用态
-        if (!isSpringCloudNacosDiscoveryActive()) {
-            return false;
-        }
-
-        // 2. 判定 Dubbo 注册中心是否启用且兼容 Nacos（排除 N/A 与显式其他注册中心）
-        List<RegistryConfig> activeNacosRegistries = resolveActiveNacosRegistries();
-        boolean hasRegistryBeans = registryConfigProvider != null
-                && registryConfigProvider.orderedStream().anyMatch(Objects::nonNull);
-        if (hasRegistryBeans) {
-            if (activeNacosRegistries.isEmpty()) {
-                return false;
-            }
-        } else if (!isEnvironmentRegistryNacosCompatible()) {
-            return false;
-        }
-
-        // 3. 判定 Spring 应用名与 Dubbo 应用名是否一致
-        String springAppName = getEnvProperty("spring.application.name");
-        if (!StringUtils.hasText(springAppName)) {
-            return false;
-        }
-        ApplicationConfig appConfig = applicationConfigProvider != null
-                ? applicationConfigProvider.getIfAvailable()
-                : null;
-        String dubboAppName = resolveDubboApplicationName(appConfig);
-        if (!StringUtils.hasText(dubboAppName)
-                || DEFAULT_DUBBO_APP_NAME.equalsIgnoreCase(dubboAppName)
-                || !springAppName.trim().equals(dubboAppName)) {
-            return false;
-        }
-
-        // 4. 判定生效注册模式是否包含 instance（instance 或 all）
-        String effectiveRegisterMode = resolveEffectiveRegisterMode(activeNacosRegistries, appConfig);
-        if (!isInstanceLevelMode(effectiveRegisterMode)) {
-            return false;
-        }
-
-        // 5. 判定非 HTTP Dubbo 实例过滤防线是否缺失或被显式关闭
-        String guardDisabledReason = resolveGuardDisabledReason();
-        if (guardDisabledReason == null) {
-            return false;
-        }
-
         log.warn("[DUBBO-NACOS-DIAG] [同名服务混淆风险告警] 检测到当前应用 '{}' 同时启用了 Spring Cloud Nacos Discovery 与 Dubbo，且生效注册模式为 '{}'（{}）。"
                         + "若网关或 Feign/RestClient 同名调用 'lb://{}'，可能因路由池混入纯 Dubbo RPC 实例而引发 404 或协议异常。"
                         + "建议：① 开启 ateng.cloud.nacos.loadbalancer.exclude-non-http-dubbo-instances=true（并确保引入 ateng-cloud-nacos）；"
                         + "② 或将 dubbo.application.register-mode 切换为 interface；"
                         + "③ 或拆分独立应用名避免同名注册。",
-                springAppName.trim(), effectiveRegisterMode, guardDisabledReason, springAppName.trim());
+                report.applicationName(), report.effectiveRegisterMode(), report.reason(), report.applicationName());
         return true;
+    }
+
+    /**
+     * 评估同名应用共存风险并返回只读结构化报告（供 {@code /actuator/dubboServices} 与启动期自检复用）
+     *
+     * @return 结构化共存诊断报告
+     */
+    public CoexistenceReport evaluate() {
+        String springAppName = getEnvProperty("spring.application.name");
+        ApplicationConfig appConfig = applicationConfigProvider != null
+                ? applicationConfigProvider.getIfAvailable()
+                : null;
+        String dubboAppName = resolveDubboApplicationName(appConfig);
+        List<RegistryConfig> activeNacosRegistries = resolveActiveNacosRegistries();
+        List<String> sanitizedRegistries = collectSanitizedRegistryAddresses(activeNacosRegistries);
+        String effectiveRegisterMode = resolveEffectiveRegisterMode(activeNacosRegistries, appConfig);
+        String guardDisabledReason = resolveGuardDisabledReason();
+        boolean guardActive = guardDisabledReason == null;
+
+        if (properties != null && !properties.isEnabled()) {
+            return new CoexistenceReport(false, springAppName, dubboAppName, effectiveRegisterMode,
+                    guardActive, "ateng.cloud.dubbo.enabled=false", sanitizedRegistries);
+        }
+
+        if (!isSpringCloudNacosDiscoveryActive()) {
+            return new CoexistenceReport(false, springAppName, dubboAppName, effectiveRegisterMode,
+                    guardActive, "Spring Cloud Nacos Discovery 未启用", sanitizedRegistries);
+        }
+
+        boolean hasRegistryBeans = registryConfigProvider != null
+                && registryConfigProvider.orderedStream().anyMatch(Objects::nonNull);
+        if (hasRegistryBeans) {
+            if (activeNacosRegistries.isEmpty()) {
+                return new CoexistenceReport(false, springAppName, dubboAppName, effectiveRegisterMode,
+                        guardActive, "无活跃 Nacos Dubbo 注册中心", sanitizedRegistries);
+            }
+        } else if (!isEnvironmentRegistryNacosCompatible()) {
+            return new CoexistenceReport(false, springAppName, dubboAppName, effectiveRegisterMode,
+                    guardActive, "Dubbo 注册中心为离线 N/A 或非 Nacos 协议", sanitizedRegistries);
+        }
+
+        if (!StringUtils.hasText(springAppName)
+                || !StringUtils.hasText(dubboAppName)
+                || DEFAULT_DUBBO_APP_NAME.equalsIgnoreCase(dubboAppName)
+                || !springAppName.trim().equals(dubboAppName)) {
+            return new CoexistenceReport(false, springAppName, dubboAppName, effectiveRegisterMode,
+                    guardActive, "Spring 与 Dubbo 应用名不同或未启用同名注册", sanitizedRegistries);
+        }
+
+        if (!isInstanceLevelMode(effectiveRegisterMode)) {
+            return new CoexistenceReport(false, springAppName.trim(), dubboAppName, effectiveRegisterMode,
+                    guardActive, "当前为接口级注册模式，无同名 HTTP 实例混淆风险", sanitizedRegistries);
+        }
+
+        if (guardDisabledReason == null) {
+            return new CoexistenceReport(false, springAppName.trim(), dubboAppName, effectiveRegisterMode,
+                    true, "NonHttpDubboInstanceGuard 过滤防线已激活", sanitizedRegistries);
+        }
+
+        return new CoexistenceReport(true, springAppName.trim(), dubboAppName, effectiveRegisterMode,
+                false, guardDisabledReason, sanitizedRegistries);
+    }
+
+    private List<String> collectSanitizedRegistryAddresses(List<RegistryConfig> activeNacosRegistries) {
+        if (!activeNacosRegistries.isEmpty()) {
+            return activeNacosRegistries.stream()
+                    .map(reg -> StringUtils.hasText(reg.getAddress())
+                            ? DubboMaskingSupport.sanitizeUrl(reg.getAddress())
+                            : DubboMaskingSupport.sanitizeUrl(getEnvProperty("dubbo.registry.address")))
+                    .filter(StringUtils::hasText)
+                    .distinct()
+                    .toList();
+        }
+        String envAddr = getEnvProperty("dubbo.registry.address");
+        return StringUtils.hasText(envAddr) ? List.of(DubboMaskingSupport.sanitizeUrl(envAddr)) : List.of();
+    }
+
+    /**
+     * Dubbo 与 Spring Cloud Nacos 同名共存只读结构化诊断报告
+     *
+     * @param riskDetected          是否存在同名 HTTP 误投风险
+     * @param applicationName       Spring 应用名称
+     * @param dubboApplicationName  Dubbo 应用名称
+     * @param effectiveRegisterMode 生效的 Dubbo 注册模式
+     * @param guardActive           非 HTTP 纯 Dubbo 实例过滤防线是否生效
+     * @param reason                诊断结论与原因说明
+     * @param activeRegistries      脱敏后的活跃注册中心地址列表
+     */
+    public record CoexistenceReport(
+            boolean riskDetected,
+            @Nullable String applicationName,
+            @Nullable String dubboApplicationName,
+            @Nullable String effectiveRegisterMode,
+            boolean guardActive,
+            String reason,
+            List<String> activeRegistries
+    ) {
     }
 
     private boolean isSpringCloudNacosDiscoveryActive() {

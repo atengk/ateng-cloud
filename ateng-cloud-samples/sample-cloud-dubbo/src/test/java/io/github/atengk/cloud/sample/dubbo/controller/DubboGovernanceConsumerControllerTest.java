@@ -317,6 +317,40 @@ public class DubboGovernanceConsumerControllerTest {
         }
     }
 
+    @Test
+    @DisplayName("验证 GET /validation/scalar 单引擎标量校验与 GET /optional-user 空返回归一化及 /actuator/dubboServices")
+    void testScalarValidationOptionalNormalizationAndActuatorEndpoint() throws Exception {
+        // 1. 标量校验通过与 400 快速失败
+        mockMvc.perform(get("/sample/cloud/dubbo/governance/validation/scalar")
+                        .param("accountId", "88")
+                        .param("bizCode", "PAY"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.data", is("account:88:PAY")));
+
+        mockMvc.perform(get("/sample/cloud/dubbo/governance/validation/scalar")
+                        .param("accountId", "0")
+                        .param("bizCode", ""))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(400)))
+                .andExpect(jsonPath("$.msg", containsString("参数校验失败")));
+
+        // 2. Optional 返回 null 自动归一化为 Optional.empty()（返回 200 且 data=null，绝不 NPE）
+        mockMvc.perform(get("/sample/cloud/dubbo/governance/optional-user")
+                        .param("id", "0"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)));
+
+        // 3. Actuator 只读全景诊断端点 /actuator/dubboServices
+        mockMvc.perform(get("/actuator/dubboServices"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.summary.enabled", is(true)))
+                .andExpect(jsonPath("$.summary.qosEnable", is(false)))
+                .andExpect(jsonPath("$.exportedServices").isArray())
+                .andExpect(jsonPath("$.threadPools").isArray())
+                .andExpect(jsonPath("$.governanceCounters.validationRejected").exists());
+    }
+
     private double getSlowEchoCount() {
         if (meterRegistry == null) {
             return 0.0d;

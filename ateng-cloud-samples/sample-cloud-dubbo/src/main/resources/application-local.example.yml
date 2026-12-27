@@ -18,8 +18,8 @@ spring:
 
 dubbo:
   application:
-    # 双注册双发现模式：兼容现代应用级服务发现与传统接口级服务发现
-    register-mode: all
+    # 推荐应用级服务发现注册模式（若需兼容旧接口级消费端可切换为 all）
+    register-mode: instance
   registry:
     # 级联复用 spring.cloud.nacos 配置，自动连接真实 Nacos 注册中心
     address: nacos://${spring.cloud.nacos.server-addr}

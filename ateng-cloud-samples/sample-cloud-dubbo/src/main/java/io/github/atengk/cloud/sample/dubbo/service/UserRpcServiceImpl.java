@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * 用户 RPC 服务实现
@@ -72,6 +73,7 @@ public class UserRpcServiceImpl implements UserRpcService {
         map.put("tenantId", io.github.atengk.boot.core.context.TenantContextHolder.getTenantId());
         map.put("ignoreTenant", String.valueOf(io.github.atengk.boot.core.context.TenantContextHolder.isIgnoreTenant()));
         map.put("trafficTag", org.slf4j.MDC.get("X-Traffic-Tag"));
+        map.put("originService", org.slf4j.MDC.get(DubboContextPropagationFilter.ORIGIN_SERVICE));
         map.put("xid", io.github.atengk.cloud.dubbo.support.DubboSeataPropagationSupport.getXID());
         LocaleContext localeContext = LocaleContextHolder.getLocaleContext();
         if (localeContext != null && localeContext.getLocale() != null) {
@@ -182,5 +184,18 @@ public class UserRpcServiceImpl implements UserRpcService {
             return Collections.emptyList();
         }
         return batchCreateUsers(Arrays.asList(requests));
+    }
+
+    @Override
+    public String findAccountByScalar(Long accountId, String bizCode) {
+        return "account:" + accountId + ":" + bizCode;
+    }
+
+    @Override
+    public Optional<UserVO> findOptionalUser(Long id) {
+        if (id == null || id <= 0L) {
+            return null;
+        }
+        return Optional.of(new UserVO(id, "opt_" + id, "opt_" + id + "@example.com"));
     }
 }

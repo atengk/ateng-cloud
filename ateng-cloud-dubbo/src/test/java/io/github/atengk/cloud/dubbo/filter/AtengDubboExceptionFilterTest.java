@@ -96,7 +96,16 @@ class AtengDubboExceptionFilterTest {
         BusinessException be = (BusinessException) response.getException();
         assertThat(be.getCode()).isEqualTo(CommonResultCode.BAD_REQUEST.getCode());
         assertThat(be.getMessage()).contains("username 不能为空");
-        assertThat(be.getCause()).isSameAs(cve);
+        // 默认开启 sanitizeUntrustedCause 时主动剥离 ConstraintViolationException 防止 Hibernate 实现类 Fastjson2 序列化崩溃
+        assertThat(be.getCause()).isNull();
+
+        // 显式关闭 sanitizeUntrustedCause=false 时保留原始 cve
+        AtengDubboProperties rawProps = new AtengDubboProperties();
+        rawProps.getException().setSanitizeUntrustedCause(false);
+        DubboPropertiesHolder.set(rawProps);
+        AppResponse rawResp = new AppResponse(cve);
+        filter.onResponse(rawResp, invoker, invocation);
+        assertThat(rawResp.getException().getCause()).isSameAs(cve);
     }
 
     @Test
@@ -339,10 +348,71 @@ class AtengDubboExceptionFilterTest {
         assertThat(response3.getException().getCause()).isSameAs(vendorEx);
     }
 
+    @Test
+    @DisplayName("方法 throws 声明的第三方非白名单受检异常优先按 nestedOnly=true 放行，且剥离不可信 cause 时保留 messageKey/args")
+    void testDeclaredThirdPartyCheckedExceptionAndMetadataPreservation() {
+        MDC.put("traceId", "trace-checked-777");
+        Invoker<?> invoker = mock(Invoker.class);
+        when(invoker.getInterface()).thenReturn((Class) SampleService.class);
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setMethodName("callWithVendorChecked");
+        invocation.setParameterTypes(new Class<?>[0]);
+
+        // 1. 方法签名显式 throws com.thirdparty.mock.VendorCheckedException，即使不在白名单包也应直接放行（修复旧版被通用受检分支误杀的 Bug）
+        com.thirdparty.mock.VendorCheckedException declaredChecked = new com.thirdparty.mock.VendorCheckedException("partner protocol error");
+        AppResponse resp1 = new AppResponse(declaredChecked);
+        filter.onResponse(resp1, invoker, invocation);
+        assertThat(resp1.getException()).isSameAs(declaredChecked);
+
+        // 2. BusinessException 剥离不可信 cause 时 100% 完整保留 resultCode / messageKey / args / traceId
+        BusinessException i18nBiz = new BusinessException(CommonResultCode.CONFLICT, "库存不足", new VendorDriverException("lock timeout"))
+                .withMessageKey("order.stock.insufficient", "SKU-99", 5);
+        AppResponse resp2 = new AppResponse(i18nBiz);
+        filter.onResponse(resp2, invoker, invocation);
+        BusinessException sanitized = (BusinessException) resp2.getException();
+        assertThat(sanitized.getCause()).isNull();
+        assertThat(sanitized.getResultCode()).isEqualTo(CommonResultCode.CONFLICT);
+        assertThat(sanitized.getMessageKey()).isEqualTo("order.stock.insufficient");
+        assertThat(sanitized.getArgs()).containsExactly("SKU-99", 5);
+        assertThat(sanitized.getTraceId()).isEqualTo("trace-checked-777");
+    }
+
+    @Test
+    @DisplayName("零依赖识别 Sentinel BlockException -> 429 与 AuthorityException -> 403，剥离 Sentinel 异常类并回填 traceId")
+    void testSentinelBlockExceptionTranslation() {
+        MDC.put("traceId", "trace-sentinel-888");
+        Invoker<?> invoker = mock(Invoker.class);
+        when(invoker.getInterface()).thenReturn((Class) SampleService.class);
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setMethodName("query");
+
+        // 1. 普通 BlockException -> 429 TOO_MANY_REQUESTS 且无 cause 泄露
+        com.alibaba.csp.sentinel.slots.block.BlockException flowEx =
+                new com.alibaba.csp.sentinel.slots.block.BlockException("flow limit");
+        AppResponse resp1 = new AppResponse(new RuntimeException("wrapped", flowEx));
+        filter.onResponse(resp1, invoker, invocation);
+        BusinessException be1 = (BusinessException) resp1.getException();
+        assertThat(be1.getCode()).isEqualTo(CommonResultCode.TOO_MANY_REQUESTS.getCode());
+        assertThat(be1.getCause()).isNull();
+        assertThat(be1.getTraceId()).isEqualTo("trace-sentinel-888");
+
+        // 2. AuthorityException -> 403 FORBIDDEN 且无 cause 泄露
+        com.alibaba.csp.sentinel.slots.block.authority.AuthorityException authEx =
+                new com.alibaba.csp.sentinel.slots.block.authority.AuthorityException("origin denied");
+        AppResponse resp2 = new AppResponse(authEx);
+        filter.onResponse(resp2, invoker, invocation);
+        BusinessException be2 = (BusinessException) resp2.getException();
+        assertThat(be2.getCode()).isEqualTo(CommonResultCode.FORBIDDEN.getCode());
+        assertThat(be2.getCause()).isNull();
+        assertThat(be2.getTraceId()).isEqualTo("trace-sentinel-888");
+    }
+
     interface SampleService {
         void query();
 
         void callWithChecked() throws IOException, SampleCustomCheckedException;
+
+        void callWithVendorChecked() throws com.thirdparty.mock.VendorCheckedException;
     }
 
     static class SampleCustomCheckedException extends Exception {

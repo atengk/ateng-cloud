@@ -15,7 +15,7 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Dubbo SPI 过滤器责任链激活顺序契约测试
+ * Dubbo SPI 过滤器与集群过滤器责任链激活顺序契约测试
  *
  * @author Ateng
  * @since 2026-11-12
@@ -23,37 +23,40 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DubboFilterChainOrderTest {
 
     @Test
-    @DisplayName("Provider 端入站过滤器链顺序: Context -> SameToken -> Overload -> SlowCall -> Validation")
+    @DisplayName("Provider 端入站过滤器链顺序: SameToken(-10100) -> Context(-10000) -> Overload(-9500) -> SlowCall(-9200) -> AccessLog(-9150) -> Validation(-9000)")
     void testProviderFilterChainOrder() {
         List<Class<?>> activeFilterClasses = getActiveFilterClasses(CommonConstants.PROVIDER);
 
         assertThat(activeFilterClasses).containsSubsequence(
-                DubboContextPropagationFilter.class,
                 DubboSameTokenFilter.class,
+                DubboContextPropagationFilter.class,
                 DubboOverloadFilter.class,
                 DubboSlowCallFilter.class,
+                DubboAccessLogFilter.class,
                 DubboValidationFilter.class
         );
     }
 
     @Test
-    @DisplayName("Consumer 端出站过滤器链顺序: Context -> SameToken -> Overload -> SlowCall -> TrafficTag -> ContractAssert")
+    @DisplayName("Consumer 端出站过滤器链顺序: SameToken -> Context -> Overload -> SlowCall -> AccessLog -> Validation -> TrafficTag -> ContractAssert")
     void testConsumerFilterChainOrder() {
         List<Class<?>> activeFilterClasses = getActiveFilterClasses(CommonConstants.CONSUMER);
 
         assertThat(activeFilterClasses).containsSubsequence(
-                DubboContextPropagationFilter.class,
                 DubboSameTokenFilter.class,
+                DubboContextPropagationFilter.class,
                 DubboOverloadFilter.class,
                 DubboSlowCallFilter.class,
+                DubboAccessLogFilter.class,
+                DubboValidationFilter.class,
                 DubboTrafficTagFilter.class,
                 DubboContractAssertFilter.class
         );
     }
 
     @Test
-    @DisplayName("Consumer 端 ClusterFilter 激活 DubboConsumerExceptionClusterFilter")
-    void testConsumerClusterFilterActivation() {
+    @DisplayName("Consumer 端 ClusterFilter 激活顺序: DubboTrafficTagClusterFilter(-9800) -> DubboConsumerExceptionClusterFilter(-9500)")
+    void testConsumerClusterFilterActivationAndOrder() {
         ExtensionLoader<ClusterFilter> loader = ApplicationModel.defaultModel()
                 .getDefaultModule()
                 .getExtensionLoader(ClusterFilter.class);
@@ -63,7 +66,10 @@ class DubboFilterChainOrderTest {
                 .<Class<?>>map(ClusterFilter::getClass)
                 .toList();
 
-        assertThat(activeClusterFilters).contains(DubboConsumerExceptionClusterFilter.class);
+        assertThat(activeClusterFilters).containsSubsequence(
+                DubboTrafficTagClusterFilter.class,
+                DubboConsumerExceptionClusterFilter.class
+        );
     }
 
     private static List<Class<?>> getActiveFilterClasses(String group) {

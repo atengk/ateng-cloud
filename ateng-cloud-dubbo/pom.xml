@@ -52,6 +52,13 @@
             <optional>true</optional>
         </dependency>
 
+        <!-- Spring Boot Actuator 只读诊断端点可选适配 (未引入 Actuator 时自动装配静默跳过) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- Dubbo Nacos 注册中心可选驱动适配 -->
         <dependency>
             <groupId>org.apache.dubbo</groupId>

@@ -6,9 +6,13 @@ import io.github.atengk.cloud.sample.dubbo.model.UserLogStreamRequest;
 import io.github.atengk.cloud.sample.dubbo.model.UserLogVO;
 import io.github.atengk.cloud.sample.dubbo.model.UserVO;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import org.apache.dubbo.common.stream.StreamObserver;
 
 import java.util.List;
+import java.util.Optional;
 
 /**
  * 用户 RPC 服务契约接口
@@ -135,5 +139,25 @@ public interface UserRpcService {
      * @return 批量创建的用户视图列表
      */
     List<UserVO> batchCreateUsersArray(UserCreateRequest[] requests);
+
+    /**
+     * 按标量参数查询账户信息（验证单引擎 Jakarta Validation 3.0 对方法签名标量注解 @NotNull/@Min/@NotBlank 的零 Javassist 校验）
+     *
+     * @param accountId 账户主键（必须大于 0）
+     * @param bizCode   业务编码（不可为空白）
+     * @return 账户摘要标识
+     */
+    String findAccountByScalar(
+            @NotNull(message = "账号ID不能为空") @Min(value = 1, message = "账号ID必须大于0") Long accountId,
+            @NotBlank(message = "业务编码不能为空") String bizCode);
+
+    /**
+     * 查询可选用户信息（当 id &lt;= 0 时刻意返回 {@code null}，验证消费端 {@code DubboContractAssertFilter}
+     * 自动将其归一化为 {@link Optional#empty()} 防空指针）
+     *
+     * @param id 用户主键
+     * @return 用户 Optional 视图
+     */
+    Optional<UserVO> findOptionalUser(Long id);
 }
 

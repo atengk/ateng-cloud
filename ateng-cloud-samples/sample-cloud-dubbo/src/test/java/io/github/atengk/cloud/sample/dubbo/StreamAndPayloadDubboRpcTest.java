@@ -70,6 +70,7 @@ public class StreamAndPayloadDubboRpcTest {
 
     @AfterEach
     void tearDown() {
+        io.github.atengk.cloud.traffic.context.TrafficContextHolder.clear();
         UserContextHolder.clear();
         TenantContextHolder.clear();
         MDC.clear();

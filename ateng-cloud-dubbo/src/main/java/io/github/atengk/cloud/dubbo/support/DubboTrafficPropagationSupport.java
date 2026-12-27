@@ -1,20 +1,28 @@
 package io.github.atengk.cloud.dubbo.support;
 
+import io.github.atengk.cloud.dubbo.properties.AtengDubboTrafficProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.core.env.Environment;
+import org.springframework.lang.Nullable;
 import org.springframework.util.ClassUtils;
 import org.springframework.util.StringUtils;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
- * Dubbo 与全域流量治理底座 TrafficContextHolder 泳道元数据双向联动适配桥梁
+ * Dubbo 与全域流量治理底座 {@code TrafficContextHolder} 泳道元数据双向联动适配桥梁
  * <p>
- * 基于反射与 ClassUtils 条件探测，提供对 TrafficContextHolder 流量标签与泳道上下文的解耦支持：
- * 1. 零强依赖：类路径缺失 ateng-cloud-traffic 时自动短路并平滑回退至 MDC 模式，不抛出 ClassNotFoundException；
- * 2. 强类型穿透：消费端出站自动提取 TrafficContext 标签、泳道名与匹配规则，注入 RPC Attachment 并激活 Dubbo 标签路由；
- * 3. 确定性生命周期治理：服务端入站还原完整 TrafficContext，出口 finally 块中无条件幂等执行 clear()，杜绝多跳 RPC 线程池污染。
+ * 1. 零强依赖：类路径缺失 {@code ateng-cloud-traffic} 时自动短路并平滑回退至 MDC 模式；
+ * 2. 跨模块配置对齐：自动尊重 {@code ateng.cloud.traffic.enabled}、{@code lane-continuity} 与 {@code header-name}；
+ * 3. 无损对称还原：入站前捕获 {@link InboundTrafficSnapshot}（包含原始 {@code TrafficContext} 与 metadata 及全部关联 MDC 键），
+ *    出口 {@code finally} 块 100% 精准恢复，杜绝多跳 RPC 线程池污染与外层上下文破坏。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-31
@@ -38,14 +46,26 @@ public final class DubboTrafficPropagationSupport {
      */
     public static final String TRAFFIC_RULE = "X-Traffic-Rule";
 
+    private static final List<String> ALL_TRAFFIC_MDC_KEYS = List.of(
+            TRAFFIC_TAG,
+            "trafficTag",
+            "traffic-tag",
+            TRAFFIC_LANE,
+            "trafficLane",
+            TRAFFIC_RULE,
+            "trafficRule"
+    );
+
     private static final boolean TRAFFIC_AVAILABLE;
     private static final Method GET_CONTEXT_METHOD;
     private static final Method SET_CONTEXT_METHOD;
     private static final Method CLEAR_METHOD;
     private static final Method TRAFFIC_CONTEXT_OF_METHOD;
+    private static final Constructor<?> TRAFFIC_CONTEXT_FULL_CTOR;
     private static final Method GET_TAG_METHOD;
     private static final Method GET_LANE_NAME_METHOD;
     private static final Method GET_MATCHED_RULE_METHOD;
+    private static final Method GET_METADATA_METHOD;
 
     static {
         boolean available = false;
@@ -53,9 +73,11 @@ public final class DubboTrafficPropagationSupport {
         Method setContext = null;
         Method clear = null;
         Method of = null;
+        Constructor<?> fullCtor = null;
         Method getTag = null;
         Method getLaneName = null;
         Method getMatchedRule = null;
+        Method getMetadata = null;
 
         ClassLoader classLoader = DubboTrafficPropagationSupport.class.getClassLoader();
         String holderClassName = "io.github.atengk.cloud.traffic.context.TrafficContextHolder";
@@ -71,6 +93,12 @@ public final class DubboTrafficPropagationSupport {
                 clear = holderClass.getMethod("clear");
 
                 of = contextClass.getMethod("of", String.class, String.class, String.class);
+                try {
+                    fullCtor = contextClass.getConstructor(String.class, String.class, String.class, Map.class);
+                    getMetadata = contextClass.getMethod("getMetadata");
+                } catch (NoSuchMethodException ignored) {
+                    // 低版本或精简结构仅保留三参工厂方法时平滑兼容
+                }
                 getTag = contextClass.getMethod("getTag");
                 getLaneName = contextClass.getMethod("getLaneName");
                 getMatchedRule = contextClass.getMethod("getMatchedRule");
@@ -86,9 +114,11 @@ public final class DubboTrafficPropagationSupport {
         SET_CONTEXT_METHOD = setContext;
         CLEAR_METHOD = clear;
         TRAFFIC_CONTEXT_OF_METHOD = of;
+        TRAFFIC_CONTEXT_FULL_CTOR = fullCtor;
         GET_TAG_METHOD = getTag;
         GET_LANE_NAME_METHOD = getLaneName;
         GET_MATCHED_RULE_METHOD = getMatchedRule;
+        GET_METADATA_METHOD = getMetadata;
     }
 
     private DubboTrafficPropagationSupport() {
@@ -104,27 +134,94 @@ public final class DubboTrafficPropagationSupport {
     }
 
     /**
-     * 提取当前线程的流量染色与泳道元数据快照
-     * <p>
-     * 优先读取 TrafficContextHolder；若不可用或为空则平滑回退探测 MDC。
+     * 解析与 {@code ateng-cloud-traffic} 对齐的生效流量染色标头键名：
+     * 优先使用 {@code ateng.cloud.dubbo.traffic.header-name}（非默认时），否则读取 {@code ateng.cloud.traffic.header-name}，
+     * 最终回落默认 {@code X-Traffic-Tag}
      *
-     * @return 流量快照对象，若无流量标签则返回 null
+     * @param environment Spring 环境对象（可空）
+     * @param trafficProps Dubbo 流量配置属性（可空）
+     * @return 生效的流量标签键名
      */
+    public static String resolveTrafficHeaderName(@Nullable Environment environment,
+                                                  @Nullable AtengDubboTrafficProperties trafficProps) {
+        if (trafficProps != null) {
+            String dubboHeader = DubboContextHeaderSupport.normalizeBounded(
+                    trafficProps.getHeaderName(), DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+            if (dubboHeader != null && !TRAFFIC_TAG.equals(dubboHeader)) {
+                return dubboHeader;
+            }
+        }
+        if (environment != null) {
+            String globalHeader = DubboContextHeaderSupport.normalizeBounded(
+                    environment.getProperty("ateng.cloud.traffic.header-name"),
+                    DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+            if (globalHeader != null) {
+                return globalHeader;
+            }
+        }
+        if (trafficProps != null) {
+            String dubboHeader = DubboContextHeaderSupport.normalizeBounded(
+                    trafficProps.getHeaderName(), DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+            if (dubboHeader != null) {
+                return dubboHeader;
+            }
+        }
+        return TRAFFIC_TAG;
+    }
+
+    /**
+     * 判断是否允许跨进程透传灰度流量染色标头（与 {@code ateng.cloud.traffic.enabled} 及 {@code lane-continuity} 对齐）
+     *
+     * @param environment Spring 环境对象（可空）
+     * @return true 表示允许透传
+     */
+    public static boolean isTrafficPropagationEnabled(@Nullable Environment environment) {
+        if (environment == null) {
+            return true;
+        }
+        boolean trafficEnabled = environment.getProperty("ateng.cloud.traffic.enabled", Boolean.class, Boolean.TRUE);
+        boolean laneContinuity = environment.getProperty("ateng.cloud.traffic.lane-continuity", Boolean.class, Boolean.TRUE);
+        return trafficEnabled && laneContinuity;
+    }
+
+    /**
+     * 提取当前线程的流量染色与泳道元数据快照（优先 {@code TrafficContextHolder}，回退探测 MDC）
+     *
+     * @return 流量快照对象，无有效信息则返回 null
+     */
+    @Nullable
     public static TrafficSnapshot getSnapshot() {
-        if (TRAFFIC_AVAILABLE && GET_CONTEXT_METHOD != null) {
+        return getSnapshot(TRAFFIC_TAG);
+    }
+
+    /**
+     * 提取当前线程的流量染色与泳道元数据快照（支持指定自定义标头 MDC 键名）
+     *
+     * @param customHeaderName 自定义流量染色键名（可空）
+     * @return 流量快照对象，无有效信息则返回 null
+     */
+    @Nullable
+    public static TrafficSnapshot getSnapshot(@Nullable String customHeaderName) {
+        Object contextObj = readCurrentRawContext();
+        if (contextObj != null) {
             try {
-                Object contextObj = GET_CONTEXT_METHOD.invoke(null);
-                if (contextObj != null) {
-                    String tag = GET_TAG_METHOD != null ? (String) GET_TAG_METHOD.invoke(contextObj) : null;
-                    String laneName = GET_LANE_NAME_METHOD != null ? (String) GET_LANE_NAME_METHOD.invoke(contextObj) : null;
-                    String matchedRule = GET_MATCHED_RULE_METHOD != null ? (String) GET_MATCHED_RULE_METHOD.invoke(contextObj) : null;
-                    if (StringUtils.hasText(tag) || StringUtils.hasText(laneName)) {
-                        return new TrafficSnapshot(
-                                StringUtils.hasText(tag) ? tag.trim() : null,
-                                StringUtils.hasText(laneName) ? laneName.trim() : null,
-                                StringUtils.hasText(matchedRule) ? matchedRule.trim() : null
-                        );
-                    }
+                String tag = DubboContextHeaderSupport.normalizeBounded(
+                        GET_TAG_METHOD != null ? (String) GET_TAG_METHOD.invoke(contextObj) : null,
+                        DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+                String laneName = DubboContextHeaderSupport.normalizeBounded(
+                        GET_LANE_NAME_METHOD != null ? (String) GET_LANE_NAME_METHOD.invoke(contextObj) : null,
+                        DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+                String matchedRule = DubboContextHeaderSupport.normalizeBounded(
+                        GET_MATCHED_RULE_METHOD != null ? (String) GET_MATCHED_RULE_METHOD.invoke(contextObj) : null,
+                        DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+                if (laneName == null) {
+                    laneName = resolveMdcLane();
+                }
+                if (matchedRule == null) {
+                    matchedRule = resolveMdcRule();
+                }
+                if (tag != null || laneName != null) {
+                    return new TrafficSnapshot(tag, laneName, matchedRule);
                 }
             } catch (Throwable t) {
                 log.debug("[DUBBO-TRAFFIC] 从 TrafficContextHolder 提取流量上下文异常: {}", t.getMessage());
@@ -132,24 +229,60 @@ public final class DubboTrafficPropagationSupport {
         }
 
         // 平滑回退从 MDC 提取
-        String tag = MDC.get(TRAFFIC_TAG);
-        if (!StringUtils.hasText(tag)) {
-            tag = MDC.get("trafficTag");
+        String tag = resolveMdcTag(customHeaderName);
+        String laneName = resolveMdcLane();
+        String matchedRule = resolveMdcRule();
+        if (tag != null || laneName != null) {
+            return new TrafficSnapshot(tag, laneName, matchedRule);
         }
-        if (!StringUtils.hasText(tag)) {
-            tag = MDC.get("traffic-tag");
-        }
-        String laneName = MDC.get(TRAFFIC_LANE);
-        String matchedRule = MDC.get(TRAFFIC_RULE);
-        if (StringUtils.hasText(tag) || StringUtils.hasText(laneName)) {
-            return new TrafficSnapshot(
-                    StringUtils.hasText(tag) ? tag.trim() : null,
-                    StringUtils.hasText(laneName) ? laneName.trim() : null,
-                    StringUtils.hasText(matchedRule) ? matchedRule.trim() : null
-            );
-        }
-
         return null;
+    }
+
+    /**
+     * 捕获入站前精确线程流量快照（包含原始 {@code TrafficContext} 引用及全部关联 MDC 键）
+     *
+     * @param customHeaderName 自定义流量标头键名（可空）
+     * @return 入站前快照，用于 {@code finally} 块无损恢复
+     */
+    public static InboundTrafficSnapshot captureInboundSnapshot(@Nullable String customHeaderName) {
+        Object rawContext = readCurrentRawContext();
+        Map<String, String> previousMdc = new LinkedHashMap<>(ALL_TRAFFIC_MDC_KEYS.size() + 1);
+        for (String key : ALL_TRAFFIC_MDC_KEYS) {
+            previousMdc.put(key, MDC.get(key));
+        }
+        if (StringUtils.hasText(customHeaderName) && !previousMdc.containsKey(customHeaderName.trim())) {
+            String trimmedKey = customHeaderName.trim();
+            previousMdc.put(trimmedKey, MDC.get(trimmedKey));
+        }
+        return new InboundTrafficSnapshot(rawContext, previousMdc);
+    }
+
+    /**
+     * 按入站前快照无损还原线程流量上下文与全部关联 MDC 键
+     *
+     * @param previous 入站前捕获的快照
+     */
+    public static void restoreInboundSnapshot(@Nullable InboundTrafficSnapshot previous) {
+        clear();
+        if (previous == null) {
+            return;
+        }
+        if (previous.rawContext() != null && TRAFFIC_AVAILABLE && SET_CONTEXT_METHOD != null) {
+            try {
+                SET_CONTEXT_METHOD.invoke(null, previous.rawContext());
+            } catch (Throwable t) {
+                log.debug("[DUBBO-TRAFFIC] 还原原始 TrafficContext 实例异常: {}", t.getMessage());
+            }
+        }
+        if (previous.previousMdc() != null) {
+            for (Map.Entry<String, String> entry : previous.previousMdc().entrySet()) {
+                if (entry.getValue() != null) {
+                    MDC.put(entry.getKey(), entry.getValue());
+                } else {
+                    MDC.remove(entry.getKey());
+                }
+            }
+        }
     }
 
     /**
@@ -159,13 +292,28 @@ public final class DubboTrafficPropagationSupport {
      * @param laneName    所属泳道名称
      * @param matchedRule 命中的动态分流规则标识
      */
-    public static void restore(String tag, String laneName, String matchedRule) {
-        String trimmedTag = StringUtils.hasText(tag) && !"null".equalsIgnoreCase(tag.trim())
-                ? tag.trim() : null;
-        String trimmedLane = StringUtils.hasText(laneName) && !"null".equalsIgnoreCase(laneName.trim())
-                ? laneName.trim() : null;
-        String trimmedRule = StringUtils.hasText(matchedRule) && !"null".equalsIgnoreCase(matchedRule.trim())
-                ? matchedRule.trim() : null;
+    public static void restore(@Nullable String tag, @Nullable String laneName, @Nullable String matchedRule) {
+        restore(tag, laneName, matchedRule, TRAFFIC_TAG);
+    }
+
+    /**
+     * 服务端入站还原流量染色与泳道上下文至当前线程（支持自定义标头 MDC 同步并保留既有 metadata）
+     *
+     * @param tag              流量染色标签
+     * @param laneName         所属泳道名称
+     * @param matchedRule      命中的动态分流规则标识
+     * @param customHeaderName 自定义流量染色标头名
+     */
+    public static void restore(@Nullable String tag,
+                               @Nullable String laneName,
+                               @Nullable String matchedRule,
+                               @Nullable String customHeaderName) {
+        String trimmedTag = DubboContextHeaderSupport.normalizeBounded(
+                tag, DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+        String trimmedLane = DubboContextHeaderSupport.normalizeBounded(
+                laneName, DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+        String trimmedRule = DubboContextHeaderSupport.normalizeBounded(
+                matchedRule, DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
 
         if (trimmedTag == null && trimmedLane == null && trimmedRule == null) {
             return;
@@ -173,7 +321,10 @@ public final class DubboTrafficPropagationSupport {
 
         if (trimmedTag != null && TRAFFIC_AVAILABLE && SET_CONTEXT_METHOD != null && TRAFFIC_CONTEXT_OF_METHOD != null) {
             try {
-                Object contextObj = TRAFFIC_CONTEXT_OF_METHOD.invoke(null, trimmedTag, trimmedLane, trimmedRule);
+                Object existingMetadata = readCurrentMetadata();
+                Object contextObj = (TRAFFIC_CONTEXT_FULL_CTOR != null && existingMetadata != null)
+                        ? TRAFFIC_CONTEXT_FULL_CTOR.newInstance(trimmedTag, trimmedLane, trimmedRule, existingMetadata)
+                        : TRAFFIC_CONTEXT_OF_METHOD.invoke(null, trimmedTag, trimmedLane, trimmedRule);
                 SET_CONTEXT_METHOD.invoke(null, contextObj);
                 if (log.isDebugEnabled()) {
                     log.debug("[DUBBO-TRAFFIC] 成功还原入站 TrafficContext: tag={}, lane={}, rule={}",
@@ -184,10 +335,12 @@ public final class DubboTrafficPropagationSupport {
             }
         }
 
-        // 双向同步写入 MDC 确保日志全链路贯通
         if (trimmedTag != null) {
             MDC.put(TRAFFIC_TAG, trimmedTag);
             MDC.put("trafficTag", trimmedTag);
+            if (StringUtils.hasText(customHeaderName) && !TRAFFIC_TAG.equals(customHeaderName.trim())) {
+                MDC.put(customHeaderName.trim(), trimmedTag);
+            }
         }
         if (trimmedLane != null) {
             MDC.put(TRAFFIC_LANE, trimmedLane);
@@ -208,13 +361,67 @@ public final class DubboTrafficPropagationSupport {
                 log.debug("[DUBBO-TRAFFIC] 清理 TrafficContextHolder 上下文异常: {}", t.getMessage());
             }
         }
-        MDC.remove(TRAFFIC_TAG);
-        MDC.remove("trafficTag");
-        MDC.remove("traffic-tag");
-        MDC.remove(TRAFFIC_LANE);
-        MDC.remove("trafficLane");
-        MDC.remove(TRAFFIC_RULE);
-        MDC.remove("trafficRule");
+        for (String key : ALL_TRAFFIC_MDC_KEYS) {
+            MDC.remove(key);
+        }
+    }
+
+    @Nullable
+    private static Object readCurrentRawContext() {
+        if (!TRAFFIC_AVAILABLE || GET_CONTEXT_METHOD == null) {
+            return null;
+        }
+        try {
+            return GET_CONTEXT_METHOD.invoke(null);
+        } catch (Throwable t) {
+            log.debug("[DUBBO-TRAFFIC] 读取 TrafficContextHolder 异常: {}", t.getMessage());
+            return null;
+        }
+    }
+
+    @Nullable
+    private static Object readCurrentMetadata() {
+        if (GET_METADATA_METHOD == null) {
+            return null;
+        }
+        Object current = readCurrentRawContext();
+        if (current == null) {
+            return null;
+        }
+        try {
+            return GET_METADATA_METHOD.invoke(current);
+        } catch (Throwable t) {
+            log.debug("[DUBBO-TRAFFIC] 读取 TrafficContext metadata 异常: {}", t.getMessage());
+            return null;
+        }
+    }
+
+    @Nullable
+    private static String resolveMdcTag(@Nullable String customHeaderName) {
+        if (StringUtils.hasText(customHeaderName) && !TRAFFIC_TAG.equals(customHeaderName.trim())) {
+            String customVal = DubboContextHeaderSupport.normalizeBounded(
+                    MDC.get(customHeaderName.trim()), DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+            if (customVal != null) {
+                return customVal;
+            }
+        }
+        return DubboContextHeaderSupport.normalizeBounded(
+                DubboContextHeaderSupport.firstValidMdcValue(TRAFFIC_TAG, "trafficTag", "traffic-tag"),
+                DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+    }
+
+    @Nullable
+    private static String resolveMdcLane() {
+        return DubboContextHeaderSupport.normalizeBounded(
+                DubboContextHeaderSupport.firstValidMdcValue(TRAFFIC_LANE, "trafficLane"),
+                DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+    }
+
+    @Nullable
+    private static String resolveMdcRule() {
+        return DubboContextHeaderSupport.normalizeBounded(
+                DubboContextHeaderSupport.firstValidMdcValue(TRAFFIC_RULE, "trafficRule"),
+                DubboContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
     }
 
     /**
@@ -224,7 +431,7 @@ public final class DubboTrafficPropagationSupport {
      * @param laneName    所属泳道名称 (可选)
      * @param matchedRule 命中的动态分流规则标识 (可选)
      */
-    public record TrafficSnapshot(String tag, String laneName, String matchedRule) {
+    public record TrafficSnapshot(@Nullable String tag, @Nullable String laneName, @Nullable String matchedRule) {
 
         public boolean hasTag() {
             return StringUtils.hasText(tag);
@@ -237,5 +444,14 @@ public final class DubboTrafficPropagationSupport {
         public boolean isValid() {
             return hasTag() || hasLane();
         }
+    }
+
+    /**
+     * 入站前精确线程流量状态快照（用于 {@code finally} 块无损对称恢复）
+     *
+     * @param rawContext  原始 {@code TrafficContext} 引用（可空）
+     * @param previousMdc 入站前各流量 MDC 键原始映射
+     */
+    public record InboundTrafficSnapshot(@Nullable Object rawContext, Map<String, String> previousMdc) {
     }
 }

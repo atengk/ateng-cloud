@@ -176,13 +176,49 @@ public final class DubboAttachmentSupport {
     }
 
     /**
-     * 判断附件值或上下文值是否有效（非空白且非字面量 {@code "null"}）
+     * 判断附件值或上下文值是否有效（非空白、不含控制字符且非字面量 {@code "null"}）
      *
      * @param value 待校验值
-     * @return true 表示有效，false 表示为空、空白或 {@code "null"}
+     * @return true 表示有效，false 表示为空、空白、含控制字符或 {@code "null"}
      */
     public static boolean isValidAttachmentValue(String value) {
-        return StringUtils.hasText(value) && !"null".equalsIgnoreCase(value.trim());
+        return DubboContextHeaderSupport.normalize(value) != null;
+    }
+
+    /**
+     * 从 {@link Invocation} 或 {@link RpcContext#getServerAttachment()} 大小写容错提取入站附件值
+     *
+     * @param invocation 当前 RPC 调用元数据
+     * @param key        附件键名
+     * @return 原始附件文本或 {@code null}
+     */
+    public static String getInboundAttachment(Invocation invocation, String key) {
+        if (!StringUtils.hasText(key)) {
+            return null;
+        }
+        String lowerKey = key.toLowerCase(Locale.ROOT);
+        if (invocation != null) {
+            String value = invocation.getAttachment(key);
+            if (StringUtils.hasText(value)) {
+                return value;
+            }
+            value = invocation.getAttachment(lowerKey);
+            if (StringUtils.hasText(value)) {
+                return value;
+            }
+        }
+        var serverAttachment = RpcContext.getServerAttachment();
+        if (serverAttachment != null) {
+            String value = serverAttachment.getAttachment(key);
+            if (StringUtils.hasText(value)) {
+                return value;
+            }
+            value = serverAttachment.getAttachment(lowerKey);
+            if (StringUtils.hasText(value)) {
+                return value;
+            }
+        }
+        return null;
     }
 
     /**

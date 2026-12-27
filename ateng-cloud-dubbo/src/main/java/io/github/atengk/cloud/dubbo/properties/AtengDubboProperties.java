@@ -101,6 +101,18 @@ public class AtengDubboProperties {
     @NestedConfigurationProperty
     private AtengDubboSlowCallProperties slowCall = new AtengDubboSlowCallProperties();
 
+    /**
+     * Dubbo 全维度 Micrometer 指标采集配置
+     */
+    @NestedConfigurationProperty
+    private AtengDubboMetricsProperties metrics = new AtengDubboMetricsProperties();
+
+    /**
+     * Dubbo 有界脱敏访问日志配置
+     */
+    @NestedConfigurationProperty
+    private AtengDubboLoggingProperties logging = new AtengDubboLoggingProperties();
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -219,5 +231,21 @@ public class AtengDubboProperties {
 
     public void setSlowCall(AtengDubboSlowCallProperties slowCall) {
         this.slowCall = slowCall;
+    }
+
+    public AtengDubboMetricsProperties getMetrics() {
+        return metrics;
+    }
+
+    public void setMetrics(AtengDubboMetricsProperties metrics) {
+        this.metrics = metrics;
+    }
+
+    public AtengDubboLoggingProperties getLogging() {
+        return logging;
+    }
+
+    public void setLogging(AtengDubboLoggingProperties logging) {
+        this.logging = logging;
     }
 }

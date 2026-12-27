@@ -18,6 +18,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Optional;
 
 /**
  * 微服务生产治理容灾 Web 接入消费控制器
@@ -159,5 +160,32 @@ public class DubboGovernanceConsumerController {
     public Result<String> testSlowCall(@RequestParam(defaultValue = "3200") long sleepMillis) {
         long boundedSleepMillis = Math.max(0L, Math.min(sleepMillis, 10_000L));
         return Result.success(userRpcService.slowEcho(boundedSleepMillis));
+    }
+
+    /**
+     * 单引擎 Jakarta Validation 3.0 方法签名标量参数校验演示（绕过 Web 层直达 Provider 边界由 DubboValidationFilter 校验）
+     *
+     * @param accountId 账户主键（传入 &lt;= 0 触发 @Min(1) 400 拦截）
+     * @param bizCode   业务编码（传入空白触发 @NotBlank 400 拦截）
+     * @return 账户摘要标识
+     */
+    @GetMapping("/validation/scalar")
+    public Result<String> testScalarValidation(
+            @RequestParam(required = false) Long accountId,
+            @RequestParam(required = false) String bizCode) {
+        return Result.success(userRpcService.findAccountByScalar(accountId, bizCode));
+    }
+
+    /**
+     * 双模契约 Optional 空返回自动归一化演示（当 id &lt;= 0 时 Provider 刻意返回 null，
+     * 消费端 DubboContractAssertFilter 自动兜底归一化为 Optional.empty() 杜绝 NPE）
+     *
+     * @param id 用户主键（&lt;= 0 返回空用户视图）
+     * @return 用户详情或 null
+     */
+    @GetMapping("/optional-user")
+    public Result<UserVO> testOptionalUser(@RequestParam(defaultValue = "0") Long id) {
+        Optional<UserVO> optional = userRpcService.findOptionalUser(id);
+        return Result.success(optional.orElse(null));
     }
 }

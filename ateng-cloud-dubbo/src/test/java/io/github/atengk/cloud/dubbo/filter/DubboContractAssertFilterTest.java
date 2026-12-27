@@ -288,8 +288,46 @@ class DubboContractAssertFilterTest {
         assertThat(failResultResponse.getValue()).isInstanceOf(Result.class);
     }
 
+    @Test
+    @DisplayName("Optional<T> 返回 null 默认归一化为 Optional.empty()；关闭开关后保留 null；命中 excludeInterfaces 时豁免")
+    void testOptionalNullNormalizationAndExcludeInterfaces() {
+        Invoker<?> invoker = Mockito.mock(Invoker.class);
+        when(invoker.getInterface()).thenReturn((Class) TestService.class);
+        when(invoker.getUrl()).thenReturn(URL.valueOf("tri://127.0.0.1:50051/" + TestService.class.getName() + "?side=consumer"));
+
+        RpcInvocation optInvocation = new RpcInvocation();
+        optInvocation.setMethodName("findOptional");
+        optInvocation.setParameterTypes(new Class<?>[0]);
+
+        // 1. 默认 normalizeNullOptional=true -> 归一化为 Optional.empty()
+        AppResponse nullOptResp = new AppResponse((Object) null);
+        filter.onResponse(nullOptResp, invoker, optInvocation);
+        assertThat(nullOptResp.hasException()).isFalse();
+        assertThat(nullOptResp.getValue()).isEqualTo(java.util.Optional.empty());
+
+        // 2. 显式关闭 normalizeNullOptional=false -> 保持 null
+        AtengDubboProperties props = new AtengDubboProperties();
+        props.getContract().setNormalizeNullOptional(false);
+        DubboPropertiesHolder.set(props);
+        AppResponse rawNullOptResp = new AppResponse((Object) null);
+        filter.onResponse(rawNullOptResp, invoker, optInvocation);
+        assertThat(rawNullOptResp.hasException()).isFalse();
+        assertThat(rawNullOptResp.getValue()).isNull();
+
+        // 3. 命中 contract.exclude-interfaces 时豁免非 200 Result 拦截
+        props.getContract().setExcludeInterfaces(java.util.List.of("*TestService"));
+        RpcInvocation resultInv = new RpcInvocation();
+        resultInv.setMethodName("queryUser");
+        AppResponse excludedResp = new AppResponse(Result.fail(4005, "excluded fail"));
+        filter.onResponse(excludedResp, invoker, resultInv);
+        assertThat(excludedResp.hasException()).isFalse();
+        assertThat(excludedResp.getValue()).isInstanceOf(Result.class);
+    }
+
     interface TestService {
         Result<String> queryUser();
+
+        java.util.Optional<String> findOptional();
 
         long countLong();
 

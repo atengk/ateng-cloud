@@ -4,5 +4,6 @@ contextPropagation=io.github.atengk.cloud.dubbo.filter.DubboContextPropagationFi
 sameToken=io.github.atengk.cloud.dubbo.filter.DubboSameTokenFilter
 trafficTag=io.github.atengk.cloud.dubbo.filter.DubboTrafficTagFilter
 slowCall=io.github.atengk.cloud.dubbo.filter.DubboSlowCallFilter
+accessLog=io.github.atengk.cloud.dubbo.filter.DubboAccessLogFilter
 dubboValidation=io.github.atengk.cloud.dubbo.filter.DubboValidationFilter
 overload=io.github.atengk.cloud.dubbo.overload.DubboOverloadFilter
