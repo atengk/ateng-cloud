@@ -3,6 +3,7 @@ package io.github.atengk.cloud.nacos.event;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 
@@ -47,13 +48,23 @@ class SafeConfigRefreshEventTest {
         assertThat(event.getChange("sample.datasource.url")).isEqualTo(item1);
         assertThat(event.getChange("non.existent")).isNull();
 
-        // 前缀匹配
+        // 前缀匹配（严格段边界语义）
         assertThat(event.containsPrefix("sample.datasource")).isTrue();
+        assertThat(event.containsPrefix("sample.datasource.")).isTrue();
+        assertThat(event.containsPrefix("sample.datasource.url")).isTrue();
         assertThat(event.containsPrefix("sample.feature")).isTrue();
         assertThat(event.containsPrefix("sample.legacy")).isTrue();
+        assertThat(event.containsPrefix("sample.data")).isFalse();
         assertThat(event.containsPrefix("sample.other")).isFalse();
         assertThat(event.containsPrefix("")).isTrue();
         assertThat(event.containsPrefix(null)).isTrue();
+
+        SafeConfigRefreshEvent arrayEvent = new SafeConfigRefreshEvent(
+                this, "arr.yml", "DEFAULT_GROUP",
+                Set.of("order.items[0].sku", "order.pay-v2.timeout"), Collections.emptyMap(), "trace-arr");
+        assertThat(arrayEvent.containsPrefix("order.items")).isTrue();
+        assertThat(arrayEvent.containsPrefix("order.pay")).isFalse();
+        assertThat(arrayEvent.containsPrefix("order.pay-v2")).isTrue();
 
         // 验证不可变集合保护
         assertThat(event.getChangedKeys()).isUnmodifiable();

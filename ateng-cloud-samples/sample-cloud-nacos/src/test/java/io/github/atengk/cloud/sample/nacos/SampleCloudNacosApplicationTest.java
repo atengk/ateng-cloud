@@ -1,7 +1,9 @@
 package io.github.atengk.cloud.sample.nacos;
 
 import io.github.atengk.cloud.nacos.event.NacosConnectionEvent;
+import io.github.atengk.cloud.nacos.template.ConfigSnapshot;
 import io.github.atengk.cloud.nacos.template.NacosTemplate;
+import io.github.atengk.cloud.sample.nacos.model.TradeRuleConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -17,6 +19,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.env.Profiles;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import reactor.core.publisher.Flux;
@@ -25,6 +28,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.emptyOrNullString;
 import static org.hamcrest.Matchers.is;
@@ -70,6 +80,11 @@ class SampleCloudNacosApplicationTest {
 
     @Autowired
     private org.springframework.core.env.ConfigurableEnvironment environment;
+
+    /**
+     * 登记本次测试在真实 Nacos 配置中心创建的临时 Data ID，供 @AfterEach 兜底清理，确保零残留
+     */
+    private final Set<String> createdTempDataIds = ConcurrentHashMap.newKeySet();
 
     /**
      * 离线 Mock/环境守卫测试配置
@@ -148,14 +163,22 @@ class SampleCloudNacosApplicationTest {
 
     @AfterEach
     void tearDown() {
-        // 确定性清理测试残留状态，确保实例恢复为上线状态并移除临时元数据
+        // 确定性清理测试残留状态，确保实例恢复为上线状态、移除临时元数据并删除真实集群临时测试配置
         if (nacosTemplate != null) {
             try {
-                nacosTemplate.removeMetadata("canary-group");
+                nacosTemplate.removeMetadata(List.of("canary-group", "batch-k1", "batch-k2"));
                 nacosTemplate.markOnline();
             } catch (Exception ignored) {
                 // 离线环境或网络抖动保护
             }
+            for (String dataId : createdTempDataIds) {
+                try {
+                    nacosTemplate.removeConfig(dataId);
+                } catch (Exception ignored) {
+                    // 清理容错
+                }
+            }
+            createdTempDataIds.clear();
         }
     }
 
@@ -503,24 +526,26 @@ class SampleCloudNacosApplicationTest {
             }
         }
 
-        // 2. 模拟连续多次负载均衡调用，验证加权预热平滑调度 (已预热实例权重 > 预热中实例)
-        java.util.Map<String, Integer> ipCounts = new java.util.HashMap<>();
-        for (int i = 0; i < 20; i++) {
-            String content = mockMvc.perform(get("/sample/cloud/nacos/loadbalancer/choose?serviceName=order-service")
-                            .accept(MediaType.APPLICATION_JSON))
-                    .andExpect(status().isOk())
-                    .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
-            if (content.contains("10.0.1.10")) {
-                ipCounts.merge("10.0.1.10", 1, Integer::sum);
-            } else if (content.contains("10.0.1.11")) {
-                ipCounts.merge("10.0.1.11", 1, Integer::sum);
+        // 2. 离线模拟集群模式下连续多次负载均衡调用，验证加权预热平滑调度 (已预热实例权重 > 预热中实例)
+        if (!environment.acceptsProfiles(Profiles.of("local"))) {
+            java.util.Map<String, Integer> ipCounts = new java.util.HashMap<>();
+            for (int i = 0; i < 20; i++) {
+                String content = mockMvc.perform(get("/sample/cloud/nacos/loadbalancer/choose?serviceName=order-service")
+                                .accept(MediaType.APPLICATION_JSON))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+                if (content.contains("10.0.1.10")) {
+                    ipCounts.merge("10.0.1.10", 1, Integer::sum);
+                } else if (content.contains("10.0.1.11")) {
+                    ipCounts.merge("10.0.1.11", 1, Integer::sum);
+                }
             }
-        }
-        if (ipCounts.containsKey("10.0.1.11") && ipCounts.containsKey("10.0.1.10")) {
-            org.junit.jupiter.api.Assertions.assertTrue(
-                    ipCounts.get("10.0.1.11") >= ipCounts.get("10.0.1.10"),
-                    "已预热完毕实例调度次数应高于或等于冷启动预热中实例"
-            );
+            if (ipCounts.containsKey("10.0.1.11") && ipCounts.containsKey("10.0.1.10")) {
+                org.junit.jupiter.api.Assertions.assertTrue(
+                        ipCounts.get("10.0.1.11") >= ipCounts.get("10.0.1.10"),
+                        "已预热完毕实例调度次数应高于或等于冷启动预热中实例"
+                );
+            }
         }
     }
 
@@ -709,6 +734,13 @@ class SampleCloudNacosApplicationTest {
                     .andExpect(jsonPath("$.lastRefresh.success", is(false)))
                     .andExpect(jsonPath("$.lastRefresh.errorMessage",
                             org.hamcrest.Matchers.containsString("JSR-303 validation failed")));
+
+            // 4. 验证 Last-Known Good 原子回滚：OrderConfigProperties 单例未被非法值污染，仍保留合法基线值
+            mockMvc.perform(get("/sample/cloud/nacos/config/current")
+                            .accept(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.freightRate", is(10.0)))
+                    .andExpect(jsonPath("$.data.maxItemsPerOrder", is(50)));
         } finally {
             // 确定性清除临时属性源并重绑恢复 OrderConfigProperties 合法值
             environment.getPropertySources().remove(tempSourceName);
@@ -719,6 +751,224 @@ class SampleCloudNacosApplicationTest {
                         "DEFAULT_GROUP"
                 );
             }
+        }
+    }
+
+    @Test
+    @DisplayName("双模端到端：批量元数据、NacosHealthIndicator 探针、增强诊断端点与对称实例注册注销")
+    void testBatchMetadataHealthIndicatorAndDiagnosticEndpoint() throws Exception {
+        // 1. 批量元数据注册与移除端到端
+        mockMvc.perform(post("/sample/cloud/nacos/discovery/metadata/batch")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"batch-k1\":\"v1\",\"batch-k2\":\"v2\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)));
+
+        mockMvc.perform(delete("/sample/cloud/nacos/discovery/metadata/batch")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("[\"batch-k1\",\"batch-k2\"]"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)));
+
+        // 2. 验证 /actuator/health 暴露 NacosHealthIndicator 且不误报 DOWN
+        mockMvc.perform(get("/actuator/health")
+                        .accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.components.nacos.status", is("UP")))
+                .andExpect(jsonPath("$.components.nacos.details.lifecycleState", is("UP")));
+
+        // 3. 验证 /actuator/nacosService 增强诊断字段（serverStatus / snapshotWritable / network / grpc / activeSubscriptions）
+        mockMvc.perform(get("/actuator/nacosService")
+                        .accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.serverStatus", notNullValue()))
+                .andExpect(jsonPath("$.snapshotWritable", is(true)))
+                .andExpect(jsonPath("$.network.ip", not(emptyOrNullString())))
+                .andExpect(jsonPath("$.grpc", notNullValue()))
+                .andExpect(jsonPath("$.activeSubscriptions", notNullValue()));
+
+        // 4. 验证新增 Micrometer 指标标尺已注册
+        if (meterRegistry != null) {
+            org.junit.jupiter.api.Assertions.assertNotNull(
+                    meterRegistry.find("nacos.subscriptions.active").gauge(),
+                    "nacos.subscriptions.active 指标标尺应注册"
+            );
+            org.junit.jupiter.api.Assertions.assertNotNull(
+                    meterRegistry.find("nacos.config.refresh.duration").timer(),
+                    "nacos.config.refresh.duration 耗时计时器应注册"
+            );
+        }
+
+        // 5. 对称编程式注册与注销边缘临时实例（离线安全空转，在线真实注册并在 finally 立即注销）
+        String ephemeralService = "sample-nacos-ephemeral-" + UUID.randomUUID().toString().substring(0, 8);
+        try {
+            mockMvc.perform(post("/sample/cloud/nacos/discovery/instance/register")
+                            .param("serviceName", ephemeralService)
+                            .param("ip", "127.0.0.1")
+                            .param("port", "18089")
+                            .accept(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code", is(200)));
+        } finally {
+            mockMvc.perform(delete("/sample/cloud/nacos/discovery/instance/register")
+                            .param("serviceName", ephemeralService)
+                            .param("ip", "127.0.0.1")
+                            .param("port", "18089")
+                            .accept(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code", is(200)));
+        }
+    }
+
+    @Test
+    @DisplayName("双模端到端：ConfigSnapshot 原子快照、CAS 乐观锁、getConfigOrDefault 与 subscribeConfigOptional 删除感知")
+    void testConfigSnapshotCasAndOptionalSubscriptionEndToEnd() throws Exception {
+        String tempDataId = "sample-nacos-e2e-" + UUID.randomUUID().toString().substring(0, 8) + ".json";
+
+        // 1. 缺省兜底查询：不存在或离线时安全返回缺省值
+        mockMvc.perform(get("/sample/cloud/nacos/config/or-default")
+                        .param("dataId", tempDataId)
+                        .param("defaultValue", "fallback-val")
+                        .accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.data", is("fallback-val")));
+
+        // 2. CAS 参数校验防卫：casMd5 为空时 Fail-Fast 拦截返回 400
+        mockMvc.perform(post("/sample/cloud/nacos/config/cas")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"dataId\":\"" + tempDataId + "\",\"content\":\"{}\",\"casMd5\":\"\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(400)))
+                .andExpect(jsonPath("$.success", is(false)));
+
+        // 3. 离线模式快照与 CAS 降级验证；若真实 Nacos 配置中心已启用，则跑完整集群真机闭环
+        if (nacosTemplate == null || !nacosTemplate.isConfigAvailable()) {
+            mockMvc.perform(get("/sample/cloud/nacos/config/snapshot")
+                            .param("dataId", tempDataId)
+                            .accept(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code", is(200)))
+                    .andExpect(jsonPath("$.data.present", is(false)))
+                    .andExpect(jsonPath("$.data.md5", is("")));
+
+            mockMvc.perform(post("/sample/cloud/nacos/config/cas")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"dataId\":\"" + tempDataId + "\",\"content\":\"{\\\"ruleName\\\":\\\"offline\\\",\\\"maxLimit\\\":10,\\\"enabled\\\":true}\",\"casMd5\":\"00000000000000000000000000000000\",\"type\":\"json\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code", is(200)))
+                    .andExpect(jsonPath("$.data", is(false)));
+            return;
+        }
+
+        // === 本地真实 Nacos 配置中心全链路闭环（创建 -> 快照 -> CAS 冲突/成功 -> subscribeConfigOptional 变更与删除 -> 清理） ===
+        createdTempDataIds.add(tempDataId);
+        AutoCloseable optionalSub = null;
+        try {
+            String initialJson = "{\"ruleName\":\"e2e-v1\",\"maxLimit\":1000,\"enabled\":true}";
+            org.junit.jupiter.api.Assertions.assertTrue(
+                    nacosTemplate.publishConfig(tempDataId, initialJson),
+                    "真实 Nacos 配置中心发布临时测试配置应成功"
+            );
+
+            // 等待远端快照可见（应对服务端异步刷盘/同步）
+            ConfigSnapshot snapshot = null;
+            long deadline = System.currentTimeMillis() + 5000L;
+            while (System.currentTimeMillis() < deadline) {
+                snapshot = nacosTemplate.getConfigSnapshot(tempDataId);
+                if (snapshot.isPresent()) {
+                    break;
+                }
+                Thread.sleep(200L);
+            }
+            org.junit.jupiter.api.Assertions.assertNotNull(snapshot);
+            org.junit.jupiter.api.Assertions.assertTrue(snapshot.isPresent(), "发布的临时配置应立即可查询");
+            String expectedMd5 = nacosTemplate.computeConfigMd5(snapshot.content());
+
+            // 3.1 通过 Controller 查询快照并校验 MD5 一致性
+            mockMvc.perform(get("/sample/cloud/nacos/config/snapshot")
+                            .param("dataId", tempDataId)
+                            .accept(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code", is(200)))
+                    .andExpect(jsonPath("$.data.present", is(true)))
+                    .andExpect(jsonPath("$.data.md5", is(expectedMd5)));
+
+            // 3.2 携带过期/错误 MD5 执行 CAS -> 乐观锁必须拒绝并返回 false
+            String v2Json = "{\"ruleName\":\"e2e-v2\",\"maxLimit\":2000,\"enabled\":true}";
+            String staleCasBody = io.github.atengk.boot.core.util.JsonUtil.toJsonString(Map.of(
+                    "dataId", tempDataId,
+                    "content", v2Json,
+                    "casMd5", "00000000000000000000000000000000",
+                    "type", "json"
+            ));
+            mockMvc.perform(post("/sample/cloud/nacos/config/cas")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(staleCasBody))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code", is(200)))
+                    .andExpect(jsonPath("$.data", is(false)));
+
+            // 3.3 携带准确快照 MD5 执行 CAS -> 必须更新成功
+            String validCasBody = io.github.atengk.boot.core.util.JsonUtil.toJsonString(Map.of(
+                    "dataId", tempDataId,
+                    "content", v2Json,
+                    "casMd5", expectedMd5,
+                    "type", "json"
+            ));
+            mockMvc.perform(post("/sample/cloud/nacos/config/cas")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(validCasBody))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code", is(200)))
+                    .andExpect(jsonPath("$.data", is(true)));
+
+            // 3.4 订阅 subscribeConfigOptional 并验证首帧命中、增量推送与删除清空感知 Optional.empty()
+            CountDownLatch initialLatch = new CountDownLatch(1);
+            CountDownLatch v3Latch = new CountDownLatch(1);
+            CountDownLatch deletedLatch = new CountDownLatch(1);
+            AtomicReference<TradeRuleConfig> latestRule = new AtomicReference<>();
+
+            optionalSub = nacosTemplate.subscribeConfigOptional(tempDataId, TradeRuleConfig.class, opt -> {
+                if (opt.isPresent()) {
+                    latestRule.set(opt.get());
+                    if ("e2e-v2".equals(opt.get().getRuleName())) {
+                        initialLatch.countDown();
+                    } else if ("e2e-v3".equals(opt.get().getRuleName())) {
+                        v3Latch.countDown();
+                    }
+                } else if (v3Latch.getCount() == 0) {
+                    deletedLatch.countDown();
+                }
+            });
+
+            org.junit.jupiter.api.Assertions.assertTrue(
+                    initialLatch.await(5, TimeUnit.SECONDS),
+                    "subscribeConfigOptional 首帧应收到 e2e-v2"
+            );
+
+            // 推送 v3 并验证增量通知
+            String v3Json = "{\"ruleName\":\"e2e-v3\",\"maxLimit\":3000,\"enabled\":false}";
+            org.junit.jupiter.api.Assertions.assertTrue(nacosTemplate.publishConfig(tempDataId, v3Json));
+            org.junit.jupiter.api.Assertions.assertTrue(
+                    v3Latch.await(10, TimeUnit.SECONDS),
+                    "subscribeConfigOptional 应实时收到 v3 变更推送"
+            );
+            org.junit.jupiter.api.Assertions.assertEquals(3000, latestRule.get().getMaxLimit());
+
+            // 删除远端配置并验证 Optional.empty() 回调
+            org.junit.jupiter.api.Assertions.assertTrue(nacosTemplate.removeConfig(tempDataId));
+            org.junit.jupiter.api.Assertions.assertTrue(
+                    deletedLatch.await(10, TimeUnit.SECONDS),
+                    "远端配置删除后 subscribeConfigOptional 应回调 Optional.empty()"
+            );
+            createdTempDataIds.remove(tempDataId);
+        } finally {
+            if (optionalSub != null) {
+                optionalSub.close();
+            }
+            nacosTemplate.removeConfig(tempDataId);
+            createdTempDataIds.remove(tempDataId);
         }
     }
 }

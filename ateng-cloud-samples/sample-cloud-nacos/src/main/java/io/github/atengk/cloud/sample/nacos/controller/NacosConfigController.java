@@ -6,12 +6,15 @@ import io.github.atengk.boot.core.validation.ValidList;
 import io.github.atengk.cloud.nacos.event.SafeConfigRefreshEvent;
 import io.github.atengk.cloud.nacos.event.SafeConfigRefreshFailureEvent;
 import io.github.atengk.cloud.nacos.mask.ConfigMasker;
+import io.github.atengk.cloud.nacos.template.ConfigSnapshot;
 import io.github.atengk.cloud.nacos.template.NacosTemplate;
 import io.github.atengk.cloud.sample.nacos.config.DemoNacosConfigChangeListener;
 import io.github.atengk.cloud.sample.nacos.config.DemoSafeRefreshEventListener;
 import io.github.atengk.cloud.sample.nacos.config.DemoTypedSubscriptionService;
 import io.github.atengk.cloud.sample.nacos.config.OrderConfigProperties;
 import io.github.atengk.cloud.sample.nacos.event.DemoConfigRefreshFailureEventListener;
+import io.github.atengk.cloud.sample.nacos.model.ConfigCasPublishRequest;
+import io.github.atengk.cloud.sample.nacos.model.ConfigSnapshotVO;
 import io.github.atengk.cloud.sample.nacos.model.ListenerStatusVO;
 import io.github.atengk.cloud.sample.nacos.model.OrderConfigVO;
 import io.github.atengk.cloud.sample.nacos.model.RefreshFailureStatusVO;
@@ -25,6 +28,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.ArrayList;
@@ -208,5 +212,54 @@ public class NacosConfigController {
         String rawJson = JsonUtil.toJsonString(new ArrayList<>(rules));
         typedSubscriptionService.simulateRulesConfigPush(rawJson);
         return getTradeRules();
+    }
+
+    /**
+     * 读取指定配置的原子快照（包含正文与 32 位小写 UTF-8 MD5 摘要，供 CAS 乐观锁发布衔接）
+     *
+     * @param dataId    配置集唯一标识
+     * @param groupName 配置分组名（可选）
+     * @return 配置原子快照视图
+     */
+    @GetMapping("/snapshot")
+    public Result<ConfigSnapshotVO> getConfigSnapshot(
+            @RequestParam String dataId,
+            @RequestParam(required = false) String groupName) {
+        ConfigSnapshot snapshot = nacosTemplate.getConfigSnapshot(dataId, groupName);
+        return Result.success(ConfigSnapshotVO.fromSnapshot(snapshot));
+    }
+
+    /**
+     * 基于原 MD5 摘要执行 CAS 乐观锁配置发布（并发冲突时返回 false，语法非法时 Fail-Fast 拦截）
+     *
+     * @param request CAS 发布请求参数
+     * @return 是否更新成功
+     */
+    @PostMapping("/cas")
+    public Result<Boolean> publishConfigCas(@RequestBody @Valid ConfigCasPublishRequest request) {
+        boolean updated = nacosTemplate.publishConfigCas(
+                request.getDataId(),
+                request.getGroupName(),
+                request.getContent(),
+                request.getCasMd5(),
+                request.getType()
+        );
+        return Result.success(updated);
+    }
+
+    /**
+     * 读取配置正文，不存在、空白或离线时安全返回缺省兜底值
+     *
+     * @param dataId       配置集唯一标识
+     * @param groupName    配置分组名（可选）
+     * @param defaultValue 缺省兜底值
+     * @return 远端配置内容或缺省值
+     */
+    @GetMapping("/or-default")
+    public Result<String> getConfigOrDefault(
+            @RequestParam String dataId,
+            @RequestParam(required = false) String groupName,
+            @RequestParam(defaultValue = "default-fallback") String defaultValue) {
+        return Result.success(nacosTemplate.getConfigOrDefault(dataId, groupName, defaultValue));
     }
 }

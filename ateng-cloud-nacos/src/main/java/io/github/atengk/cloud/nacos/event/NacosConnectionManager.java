@@ -13,15 +13,19 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.ApplicationListener;
 
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Nacos gRPC 长连接监听器注册与生命周期管理器
  *
- * <p>在单例 Bean 实例化完成后及应用完全就绪时，扫描并向 Nacos 客户端工厂（{@link RpcClientFactory}）中
- * 注册长连接事件监听器，实现全域 RPC 通信断连与重连感知；在容器销毁时安全阻断事件广播与释放资源。</p>
+ * <p>在单例 Bean 实例化完成后、应用完全就绪时及运行期懒初始化触发重扫时，
+ * 扫描并向 Nacos 客户端工厂（{@link RpcClientFactory}）中注册长连接事件监听器，
+ * 实现全域 RPC 通信断连与重连感知；在容器销毁时先置位 {@code destroyed} 防线阻断二次注册，
+ * 再安全关闭监听器并释放资源。</p>
  *
  * @author Ateng
  * @since 2026-10-28
@@ -33,6 +37,7 @@ public class NacosConnectionManager implements SmartInitializingSingleton, Dispo
     private final ApplicationEventPublisher eventPublisher;
     private final ObjectProvider<NacosMetricsManager> metricsManagerProvider;
     private final Map<String, NacosConnectionEventListener> registeredListeners = new ConcurrentHashMap<>();
+    private final AtomicBoolean destroyed = new AtomicBoolean(false);
 
     public NacosConnectionManager(ApplicationEventPublisher eventPublisher,
                                   ObjectProvider<NacosMetricsManager> metricsManagerProvider) {
@@ -55,16 +60,22 @@ public class NacosConnectionManager implements SmartInitializingSingleton, Dispo
     }
 
     /**
-     * 扫描并向所有既有及新发现的 RpcClient 注册连接监听器
+     * 扫描并向所有既有及新发现的 RpcClient 注册连接监听器（销毁后安全短路返回 0）
      *
      * @return 成功注册的新客户端数量
      */
     public int registerListeners() {
+        if (destroyed.get()) {
+            return 0;
+        }
         int count = 0;
         try {
             Set<Map.Entry<String, RpcClient>> entries = RpcClientFactory.getAllClientEntries();
             if (entries != null) {
                 for (Map.Entry<String, RpcClient> entry : entries) {
+                    if (destroyed.get()) {
+                        break;
+                    }
                     if (entry != null && entry.getValue() != null) {
                         String name = entry.getKey();
                         if (name != null && !registeredListeners.containsKey(name)) {
@@ -83,23 +94,31 @@ public class NacosConnectionManager implements SmartInitializingSingleton, Dispo
     }
 
     /**
-     * 手动向指定的 RpcClient 注册连接监听器
+     * 手动向指定的 RpcClient 注册连接监听器（销毁后阻断注册）
      *
      * @param client 目标 RPC 客户端
-     * @return 是否注册成功（已注册过则返回 false）
+     * @return 是否注册成功（已销毁或已注册过则返回 false）
      */
     public boolean registerToClient(RpcClient client) {
-        if (client == null) {
+        if (client == null || destroyed.get()) {
             return false;
         }
         String name = client.getName();
         if (name != null && !registeredListeners.containsKey(name)) {
             NacosMetricsManager metricsManager = metricsManagerProvider.getIfAvailable();
-            NacosConnectionEventListener listener = new NacosConnectionEventListener(name, eventPublisher, metricsManager);
+            NacosConnectionEvent.ModuleType moduleType = NacosConnectionEventListener.resolveModuleTypeFromClient(client);
+            NacosConnectionEventListener listener = new NacosConnectionEventListener(
+                    name, moduleType, eventPublisher, metricsManager);
             NacosConnectionEventListener existing = registeredListeners.putIfAbsent(name, listener);
             if (existing == null) {
+                if (destroyed.get()) {
+                    registeredListeners.remove(name, listener);
+                    listener.close();
+                    return false;
+                }
                 client.registerConnectionListener(listener);
-                log.debug("[ateng-cloud-nacos] Registered NacosConnectionEventListener to RpcClient '{}'", name);
+                log.debug("[ateng-cloud-nacos] Registered NacosConnectionEventListener to RpcClient '{}' (module={})",
+                        name, moduleType);
                 return true;
             }
         }
@@ -127,6 +146,7 @@ public class NacosConnectionManager implements SmartInitializingSingleton, Dispo
 
     @Override
     public void destroy() {
+        destroyed.set(true);
         for (Map.Entry<String, NacosConnectionEventListener> entry : registeredListeners.entrySet()) {
             try {
                 entry.getValue().close();
@@ -138,7 +158,23 @@ public class NacosConnectionManager implements SmartInitializingSingleton, Dispo
         log.info("[ateng-cloud-nacos] NacosConnectionManager destroyed and all registered listeners closed.");
     }
 
+    public boolean isDestroyed() {
+        return destroyed.get();
+    }
+
     public Set<String> getRegisteredClients() {
         return Collections.unmodifiableSet(registeredListeners.keySet());
+    }
+
+    /**
+     * 获取已纳管 RPC 客户端及其解析后的模块类型只读快照（供运维端点诊断展示）
+     */
+    public Map<String, NacosConnectionEvent.ModuleType> getRegisteredClientModules() {
+        if (registeredListeners.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<String, NacosConnectionEvent.ModuleType> result = new LinkedHashMap<>();
+        registeredListeners.forEach((name, listener) -> result.put(name, listener.getModuleType()));
+        return Collections.unmodifiableMap(result);
     }
 }

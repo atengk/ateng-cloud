@@ -4,15 +4,17 @@ import com.alibaba.nacos.api.naming.pojo.Instance;
 import io.github.atengk.cloud.nacos.template.NacosTemplate;
 import io.github.atengk.cloud.sample.nacos.model.InstanceSubscriptionStatusVO;
 import io.github.atengk.cloud.sample.nacos.model.InstanceVO;
-import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -37,14 +39,21 @@ public class DemoInstanceSubscriptionService {
     private final AtomicInteger notificationCount = new AtomicInteger(0);
     private final AtomicReference<List<Instance>> currentInstances = new AtomicReference<>(Collections.emptyList());
     private final AtomicReference<String> lastTraceId = new AtomicReference<>("");
-    private AutoCloseable subscriptionHandle;
+    private final AtomicBoolean initialized = new AtomicBoolean(false);
+    private volatile AutoCloseable subscriptionHandle;
 
     public DemoInstanceSubscriptionService(NacosTemplate nacosTemplate) {
         this.nacosTemplate = nacosTemplate;
     }
 
-    @PostConstruct
+    /**
+     * 延迟至 ApplicationReadyEvent 挂接实例订阅，避免在 Bean 初始化阶段阻塞容器启动并触发慢 Bean 告警
+     */
+    @EventListener(ApplicationReadyEvent.class)
     public void init() {
+        if (!initialized.compareAndSet(false, true)) {
+            return;
+        }
         // 编程式订阅 sample-cloud-nacos 实例拓扑变更，自动挂载 MDC traceId 穿透与异常屏障
         try {
             this.subscriptionHandle = nacosTemplate.subscribeInstances(

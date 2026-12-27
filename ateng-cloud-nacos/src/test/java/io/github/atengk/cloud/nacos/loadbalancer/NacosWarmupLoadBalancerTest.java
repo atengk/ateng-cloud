@@ -414,6 +414,66 @@ class NacosWarmupLoadBalancerTest {
         assertThat(eqCounts.get("inst-eq-2")).isEqualTo(10);
     }
 
+    @Test
+    @DisplayName("全零权重 Fail-Closed 与单实例零权重拦截：fallbackOnAllZeroWeight=false 时返回 EmptyResponse")
+    void testAllZeroWeightFailClosedWhenFallbackDisabled() {
+        AtengNacosProperties properties = new AtengNacosProperties();
+        properties.getLoadbalancer().setFallbackOnAllZeroWeight(false);
+        NacosWarmupLoadBalancer lb = new NacosWarmupLoadBalancer("order-service",
+                new SimpleObjectProvider<>(new StubSupplier(Collections.emptyList())), properties);
+
+        long now = System.currentTimeMillis();
+        ServiceInstance drainedSingle = createInstance("inst-zero-1", "192.168.1.10", 8080, now - 100_000L, "60s", 0.0);
+        ServiceInstance drainedSecond = createInstance("inst-zero-2", "192.168.1.20", 8080, now - 100_000L, "60s", 0.0);
+
+        // 单实例零权重：不绕过直接返回 EmptyResponse
+        assertThat(lb.processInstanceResponse(List.of(drainedSingle))).isInstanceOf(EmptyResponse.class);
+        // 多实例全零权重：返回 EmptyResponse 彻底隔离摘流节点
+        assertThat(lb.processInstanceResponse(List.of(drainedSingle, drainedSecond))).isInstanceOf(EmptyResponse.class);
+    }
+
+    @Test
+    @DisplayName("底噪比例越界钳制与多线程并发 SWRR 稳定性测试")
+    void testFloorRatioClampingAndConcurrentSwrrSafety() throws Exception {
+        AtengNacosProperties properties = new AtengNacosProperties();
+        NacosWarmupLoadBalancer lb = new NacosWarmupLoadBalancer("order-service",
+                new SimpleObjectProvider<>(new StubSupplier(Collections.emptyList())), properties);
+
+        long now = System.currentTimeMillis();
+        ServiceInstance cold = createInstance("inst-cold", "192.168.1.10", 8080, now, "60s", 1.0);
+        // 越界 floorRatio (-0.5 / 2.5) 自动钳制在 [0.0, 1.0]
+        assertThat(lb.calculateEffectiveWeight(cold, now, -0.5)).isEqualTo(0.0);
+        assertThat(lb.calculateEffectiveWeight(cold, now, 2.5)).isEqualTo(1.0);
+
+        // 8 线程并发 1600 次选路，验证 ReentrantLock 保护下无竞态异常且严格按权重分布
+        ServiceInstance warm = createInstance("inst-warm", "192.168.1.20", 8080, now - 120_000L, "60s", 1.0);
+        List<ServiceInstance> instances = List.of(warm, cold);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> hits = new java.util.concurrent.ConcurrentHashMap<>();
+        try {
+            List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+            for (int t = 0; t < 8; t++) {
+                futures.add(pool.submit(() -> {
+                    for (int i = 0; i < 200; i++) {
+                        Response<ServiceInstance> resp = lb.processInstanceResponse(instances);
+                        assertThat(resp.hasServer()).isTrue();
+                        hits.computeIfAbsent(resp.getServer().getInstanceId(), k -> new java.util.concurrent.atomic.AtomicInteger())
+                                .incrementAndGet();
+                    }
+                }));
+            }
+            for (java.util.concurrent.Future<?> f : futures) {
+                f.get();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        int warmCount = hits.getOrDefault("inst-warm", new java.util.concurrent.atomic.AtomicInteger()).get();
+        int coldCount = hits.getOrDefault("inst-cold", new java.util.concurrent.atomic.AtomicInteger()).get();
+        assertThat(warmCount + coldCount).isEqualTo(1600);
+        assertThat(warmCount).isGreaterThan(coldCount * 5);
+    }
+
     private ServiceInstance createInstanceWithLoad(String id, String host, int port, String cpuUsage) {
         Map<String, String> metadata = new HashMap<>();
         metadata.put("cpu-usage", cpuUsage);

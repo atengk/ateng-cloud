@@ -1,10 +1,14 @@
 package io.github.atengk.cloud.nacos.metadata;
 
 import io.github.atengk.cloud.nacos.properties.AtengNacosProperties;
+import org.springframework.boot.convert.DurationStyle;
 import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 
 import java.lang.management.ManagementFactory;
+import java.time.Duration;
+import java.time.temporal.ChronoUnit;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -80,24 +84,31 @@ public final class NacosWarmupHelper {
     }
 
     /**
-     * 将预热时长字符串解析为秒数
+     * 将预热时长字符串解析为秒数（兼容 Spring {@link DurationStyle}：{@code 60s}、{@code 2m}、{@code 500ms}、
+     * ISO-8601 {@code PT60S} 以及纯数字秒数）
      *
-     * @param durationStr    格式如 "60s" 或 "60" 的时长字符串
-     * @param defaultSeconds 解析失败时的保底秒数
-     * @return 解析得到的有效秒数
+     * @param durationStr    时长字符串
+     * @param defaultSeconds 解析失败或为负值时的保底秒数
+     * @return 解析得到的有效非负秒数
      */
     public static long parseDurationToSeconds(@Nullable String durationStr, long defaultSeconds) {
         if (!StringUtils.hasText(durationStr)) {
             return defaultSeconds;
         }
-        String cleanDurationStr = durationStr.trim().toLowerCase();
-        if (cleanDurationStr.endsWith("s")) {
-            cleanDurationStr = cleanDurationStr.substring(0, cleanDurationStr.length() - 1);
-        }
+        String trimmed = durationStr.trim();
         try {
-            long sec = Long.parseLong(cleanDurationStr);
-            return sec >= 0 ? sec : defaultSeconds;
-        } catch (NumberFormatException e) {
+            // ISO-8601 形式（如 PT60S / PT2M）统一大写，简单单位形式（如 120S / 2M / 500MS）统一小写
+            String normalized = (trimmed.startsWith("P") || trimmed.startsWith("p")
+                    || trimmed.startsWith("-P") || trimmed.startsWith("-p")
+                    || trimmed.startsWith("+P") || trimmed.startsWith("+p"))
+                    ? trimmed.toUpperCase(Locale.ROOT)
+                    : trimmed.toLowerCase(Locale.ROOT);
+            Duration parsed = DurationStyle.detectAndParse(normalized, ChronoUnit.SECONDS);
+            if (parsed == null || parsed.isNegative()) {
+                return defaultSeconds;
+            }
+            return parsed.getSeconds();
+        } catch (Exception ex) {
             return defaultSeconds;
         }
     }

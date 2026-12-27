@@ -45,8 +45,12 @@ _Avoid_: 睡眠等待, 延迟停机, 悬挂
 _Avoid_: 热身, 慢启动, 启动延迟
 
 **Safe Hot-Reload**:
-恪守单例 Bean 不可变性铁律（严禁 `@RefreshScope` 物理重建），仅对纯属性 POJO 实施增量绑定并受控发布刷新事件的配置热更模型。
+恪守单例 Bean 不可变性铁律（严禁 `@RefreshScope` 物理重建），通过受控串行化与影子预绑验证对 `@ConfigurationProperties` 纯属性 POJO 实施增量绑定，并在校验失败时原子回滚至 Last-Known Good 基线快照的安全热更模型。
 _Avoid_: 动态刷新, 重构Bean, 动态重载
+
+**Shadow Pre-Bind & Atomic Rollback**:
+在配置热更正式生效前，先对受影响的 `@ConfigurationProperties` 影子副本执行 `Binder` 预绑定与 JSR-303 全量约束校验；任一违规即全量拒绝（All-or-Nothing），并将已被原生重绑器改写的线上单例原子回滚至 Last-Known Good 基线值且保持快照指针不前移的容灾防线。
+_Avoid_: 试运行校验, 软回退, 脏值覆盖
 
 **Instance Metadata**:
 附加于微服务注册节点上的多维描述键值字典（涵盖版本、环境、启动时间戳、流量染色与机房拓扑）。
@@ -73,11 +77,11 @@ _Avoid_: 本地双跑测试, 离线测试分离, 双套测试
 _Avoid_: 静默加载, 隐式配置, 容错导入
 
 **Bean Immutability Guard**:
-在容器启动阶段扫描拦截标注 `@RefreshScope` 的 `@Service`/`@Repository` 业务单例，强行杜绝物理销毁导致在途事务断裂与锁悬挂的架构防卫机制。
+在容器启动阶段扫描拦截通过直接注解、元注解或 `@Bean` 工厂方法将 `@RefreshScope` 挂载于 `@Service`/`@Repository`/`@RestController`/`@ConfigurationProperties` 等受管单例的非法声明，强行杜绝物理销毁导致在途事务断裂与锁悬挂的架构防卫机制。
 _Avoid_: 作用域拦截器, 刷新检查器
 
 **Sensitive Desensitization Barrier**:
-在审计日志、`toString` 打印与监控导出边界对命中敏感特征（`password`, `secret`, `token`, `key` 等）的值自动实施星号掩码，且在业务内存中 100% 保留真实明文的防御屏障。
+在审计日志、异常消息、`toString` 打印、Actuator 诊断输出与监控导出边界对命中内置及自定义敏感特征键（`password`、`secret`、`token`、`api_key`、`private_key`、`authorization`、`cert`、`pem` 等）及校验回显值自动实施星号掩码，且在业务内存中 100% 保留真实明文的防御屏障。
 _Avoid_: 日志脱敏器, 敏感字段擦除
 
 **Connection Event Bus**:
@@ -97,19 +101,35 @@ _Avoid_: 动态权重, 动态限流, 资源调度
 _Avoid_: Dubbo过滤开关, 协议拦截器, 端口黑名单
 
 **Typed Config Subscription**:
-基于强类型 `Class<T>` 与复杂泛型 `TypeReference<T>`（集合/字典）自动反序列化、三元上下文快照隔离屏障与生命周期受管注销的动态配置编程式订阅机制。
+基于强类型 `Class<T>` 与复杂泛型 `TypeReference<T>`（集合/字典）自动反序列化、原子拉取挂接（`getConfigAndSignListener`）、删除清空感知（`subscribeConfigOptional`）、基于 `AsyncContext` 的上下文隔离屏障、受管线程池单订阅串行最新优先派发（Serialized Latest-Wins）与生命周期受管注销的动态配置编程式订阅机制。
 _Avoid_: 动态监听器, 原始回调, 字符串钩子
 
 **Instance Change Subscription**:
-基于受管生命周期、自动注销句柄（AutoCloseable）与三元上下文快照隔离屏障的服务实例拓扑（支持按服务、分组与集群列表三维坐标）动态变更编程式订阅机制。
+基于受管生命周期、自动注销句柄（`AutoCloseable`）、首帧与增量推送口径一致（`healthyOnly` 可选）及单订阅串行最新优先派发的服务实例拓扑（支持按服务、分组与集群列表三维坐标）动态变更编程式订阅机制。
 _Avoid_: 节点监听, 实例回调钩子, 原始监听器
+
+**Serialized Latest-Wins Subscription**:
+将 Nacos SDK 回调卸载至受管线程池并保证同一订阅句柄任意时刻至多单线程串行执行、高频突刺推送自动折叠保留最新一帧且关闭句柄即刻熔断在途交付的异步派发调度模型（`NacosSubscriptionDispatcher`）。
+_Avoid_: 异步线程池回调, 无序广播, 队列堆积
+
+**Config Snapshot & CAS**:
+将 Nacos 配置正文与其同口径 UTF-8 32 位小写十六进制 MD5 摘要封装为不可变原子快照（`ConfigSnapshot`），协同 `publishConfigCas` 构成并发乐观锁更新闭环的读写模型。
+_Avoid_: 配置版本对象, 哈希缓存
+
+**Topology Resolution**:
+由 `NacosTopologyResolver` 统管单一真源的可用区（Zone）与集群（Cluster）优先级消解策略，确保元数据注入、`NacosTemplate`、负载均衡器、健康探针与运维端点拓扑口径 100% 一致。
+_Avoid_: 机房兜底读取, 环境变量硬取
+
+**Degraded-Safe Health Indicator**:
+遵循 Kubernetes 生产防雪崩语义的 Spring Boot Actuator 健康探针（`NacosHealthIndicator`）：优雅下线期返回 `OUT_OF_SERVICE`，双关离线返回 `UP`，注册中心瞬断默认保持 `UP` 并标注 `degraded=true` 防级联重启雪崩（支持显式开启 `down-on-disconnected=true` 转报 `DOWN`）。
+_Avoid_: 强失败探针, Nacos心跳接口
 
 **Safe Config Refresh Failure Event**:
 在配置动态热更流程中，当配置属性增量重绑、JSR-303 数据校验未通过或受管监听器处理过程抛出未捕获异常时触发派发的强类型 Spring 领域事件，携带错误描述、根因链、受影响键集及 MDC 链路追踪上下文。
 _Avoid_: 刷新错误监听器, 热更异常回调, 报错日志
 
 **Network Address Detection**:
-自动遍历宿主网卡、清洗虚拟/桥接网络并绑定首选私有内网 IP 与物理网卡的侦测机制，附带 127.0.0.1 回环高危安全告警预警。
+自动遍历宿主网卡、清洗虚拟/桥接/VPN 网卡，支持 CIDR/通配符/前缀首选网段筛选与 OS 内核 UDP 路由首选网卡探测并绑定私网 IP 的侦测机制，附带全网段回环（`127.x` / `::1`）高危告警与缺失显式网卡 Fail-Fast 守卫。
 _Avoid_: 本地IP获取, 网卡轮询, 自动抓取IP
 
 **Order Config**:

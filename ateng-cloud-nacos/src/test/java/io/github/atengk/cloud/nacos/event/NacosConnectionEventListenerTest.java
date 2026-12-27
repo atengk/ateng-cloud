@@ -1,14 +1,23 @@
 package io.github.atengk.cloud.nacos.event;
 
 import com.alibaba.nacos.common.remote.client.Connection;
+import com.alibaba.nacos.common.remote.client.RpcClient;
+import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
+import io.github.atengk.cloud.nacos.context.NacosContextBarrier;
 import io.github.atengk.cloud.nacos.metrics.NacosMetricsManager;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.mock.env.MockEnvironment;
+
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
@@ -131,5 +140,73 @@ class NacosConnectionEventListenerTest {
 
         // 已关闭，绝不发布任何事件
         verify(eventPublisher, never()).publishEvent(any());
+    }
+
+    @AfterEach
+    void tearDown() {
+        MDC.clear();
+        UserContextHolder.clear();
+        TenantContextHolder.clear();
+    }
+
+    @Test
+    @DisplayName("基于 RpcClient.getLabels 精准识别 UUID 客户端模块类型，优先提取 Connection.serverInfo 服务端地址并执行上下文隔离")
+    void testResolveModuleByRpcLabelsServerInfoAndContextIsolation() {
+        RpcClient uuidNamingClient = mock(RpcClient.class);
+        when(uuidNamingClient.getName()).thenReturn("f47ac10b-58cc-4372-a567-0e02b2c3d479");
+        when(uuidNamingClient.getLabels()).thenReturn(Map.of("module", "naming", "source", "sdk"));
+        assertThat(NacosConnectionEventListener.resolveModuleTypeFromClient(uuidNamingClient))
+                .isEqualTo(NacosConnectionEvent.ModuleType.NAMING);
+
+        RpcClient uuidConfigClient = mock(RpcClient.class);
+        when(uuidConfigClient.getName()).thenReturn("a1b2c3d4-e5f6-7890-abcd-ef1234567890");
+        when(uuidConfigClient.getLabels()).thenReturn(Map.of("module", "config"));
+        assertThat(NacosConnectionEventListener.resolveModuleTypeFromClient(uuidConfigClient))
+                .isEqualTo(NacosConnectionEvent.ModuleType.CONFIG);
+
+        // Connection 真实子类携带 protected serverInfo
+        Connection realStyleConn = new Connection(new RpcClient.ServerInfo("10.10.0.8", 8848)) {
+            @Override
+            public com.alibaba.nacos.api.remote.response.Response request(
+                    com.alibaba.nacos.api.remote.request.Request request, long timeouts) {
+                return null;
+            }
+
+            @Override
+            public com.alibaba.nacos.api.remote.RequestFuture requestFuture(
+                    com.alibaba.nacos.api.remote.request.Request request) {
+                return null;
+            }
+
+            @Override
+            public void asyncRequest(com.alibaba.nacos.api.remote.request.Request request,
+                                     com.alibaba.nacos.api.remote.RequestCallBack requestCallBack) {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        realStyleConn.setConnectionId("1710000000000_192.168.1.2_51234");
+        assertThat(NacosConnectionEventListener.resolveServerAddress(realStyleConn)).isEqualTo("10.10.0.8:8848");
+
+        // 验证回调执行期间的异步上下文洁净隔离与出口还原
+        UserContextHolder.setUserId("thread-user");
+        TenantContextHolder.setTenantId("thread-tenant");
+        AtomicReference<String> insideUser = new AtomicReference<>("unset");
+        AtomicReference<String> insideTrace = new AtomicReference<>();
+
+        ApplicationEventPublisher publisher = event -> {
+            insideUser.set(UserContextHolder.getUserId());
+            insideTrace.set(MDC.get(NacosContextBarrier.MDC_TRACE_ID_KEY));
+        };
+        NacosConnectionEventListener listener = new NacosConnectionEventListener(
+                "uuid-1", NacosConnectionEvent.ModuleType.CONFIG, publisher, null);
+        listener.onConnected(realStyleConn);
+
+        assertThat(insideUser.get()).isNull();
+        assertThat(insideTrace.get()).isNotBlank();
+        assertThat(UserContextHolder.getUserId()).isEqualTo("thread-user");
+        assertThat(TenantContextHolder.getTenantId()).isEqualTo("thread-tenant");
     }
 }

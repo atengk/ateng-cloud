@@ -35,16 +35,22 @@ public class AtengNacosLoadBalancerClientConfiguration {
     public ServiceInstanceListSupplier nacosServiceInstanceListSupplier(
             ConfigurableApplicationContext context,
             AtengNacosProperties properties) {
+        Environment environment = context.getEnvironment();
         ServiceInstanceListSupplierBuilder builder = ServiceInstanceListSupplier.builder();
         if (hasReactiveDiscoveryClient(context)) {
             builder.withDiscoveryClient();
         } else {
             builder.withBlockingDiscoveryClient();
         }
-        ServiceInstanceListSupplier baseSupplier = builder
-                .withCaching()
-                .build(context);
-        return new ZonePreferenceServiceInstanceListSupplier(baseSupplier, properties, context.getEnvironment());
+        boolean cacheEnabled = environment.getProperty("spring.cloud.loadbalancer.cache.enabled", Boolean.class, true);
+        if (cacheEnabled) {
+            builder.withCaching();
+        }
+        ServiceInstanceListSupplier baseSupplier = builder.build(context);
+        // 显式编排责任链：Discovery -> [Caching] -> NonHttpDubboServiceInstanceListSupplier -> ZonePreferenceServiceInstanceListSupplier
+        ServiceInstanceListSupplier httpOnlySupplier =
+                new NonHttpDubboServiceInstanceListSupplier(baseSupplier, properties, environment);
+        return new ZonePreferenceServiceInstanceListSupplier(httpOnlySupplier, properties, environment);
     }
 
     private boolean hasReactiveDiscoveryClient(ConfigurableApplicationContext context) {

@@ -107,4 +107,69 @@ class NacosMetadataProviderTest {
         assertThat(map).containsEntry("framework", "ateng-cloud");
         assertThat(map).containsEntry("service-type", "internal");
     }
+
+    @Test
+    @DisplayName("测试 warmup-duration=0s 精确保留、null 键值防 NPE、统一拓扑优先级与运行期同步")
+    void testZeroWarmupNullSafetyTopologyPriorityAndRuntimeSync() {
+        AtengNacosProperties properties = new AtengNacosProperties();
+        properties.getMetadata().setWarmupDuration(Duration.ZERO);
+        Map<String, String> dirtyCustom = new HashMap<>();
+        dirtyCustom.put("valid-key", "ok");
+        dirtyCustom.put("null-val-key", null);
+        dirtyCustom.put(null, "null-key-val");
+        properties.getMetadata().setCustom(dirtyCustom);
+
+        MockEnvironment env = new MockEnvironment();
+        env.setProperty("spring.cloud.loadbalancer.zone", "shanghai-az3");
+        env.setProperty("ZONE", "fallback-zone");
+        env.setProperty("spring.cloud.nacos.discovery.cluster-name", "env-cluster");
+
+        NacosMetadataCustomizer nullInjectingCustomizer = meta -> {
+            meta.put("spi-null", null);
+            meta.put("spi-ok", "yes");
+        };
+
+        DefaultNacosMetadataProvider provider = new DefaultNacosMetadataProvider(
+                properties, env, List.of(nullInjectingCustomizer));
+
+        Map<String, String> metadata = provider.getMetadata();
+        assertThat(metadata).containsEntry("warmup-duration", "0s");
+        assertThat(metadata).containsEntry("zone", "shanghai-az3");
+        assertThat(metadata).containsEntry("cluster", "env-cluster");
+        assertThat(metadata).containsEntry("valid-key", "ok");
+        assertThat(metadata).containsEntry("spi-ok", "yes");
+        assertThat(metadata).doesNotContainKeys("null-val-key", "spi-null");
+
+        // 验证运行期动态同步更新与移除
+        provider.updateMetadata("gray-tag", "canary");
+        assertThat(provider.getMetadata()).containsEntry("gray-tag", "canary");
+        provider.removeMetadata("gray-tag");
+        assertThat(provider.getMetadata()).doesNotContainKey("gray-tag");
+
+        // 验证 NacosDiscoveryPropertiesPostProcessor PriorityOrdered 与覆盖默认 DEFAULT 集群名
+        com.alibaba.cloud.nacos.NacosDiscoveryProperties discoveryProps = new com.alibaba.cloud.nacos.NacosDiscoveryProperties();
+        discoveryProps.setIp("10.0.0.8");
+        discoveryProps.setClusterName("DEFAULT");
+
+        AtengNacosProperties clusterProps = new AtengNacosProperties();
+        clusterProps.setCluster("prod-bj-cluster");
+        org.springframework.beans.factory.support.StaticListableBeanFactory bf =
+                new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        bf.addBean("props", clusterProps);
+        bf.addBean("meta", provider);
+        MockEnvironment cleanEnv = new MockEnvironment();
+        bf.addBean("env", cleanEnv);
+
+        io.github.atengk.cloud.nacos.config.NacosDiscoveryPropertiesPostProcessor postProcessor =
+                new io.github.atengk.cloud.nacos.config.NacosDiscoveryPropertiesPostProcessor(
+                        bf.getBeanProvider(AtengNacosProperties.class),
+                        bf.getBeanProvider(io.github.atengk.cloud.nacos.network.NacosNetworkAddressDetector.class),
+                        bf.getBeanProvider(NacosMetadataProvider.class),
+                        bf.getBeanProvider(org.springframework.core.env.Environment.class));
+        assertThat(postProcessor).isInstanceOf(org.springframework.core.PriorityOrdered.class);
+        assertThat(postProcessor.getOrder()).isEqualTo(org.springframework.core.Ordered.HIGHEST_PRECEDENCE + 200);
+
+        postProcessor.postProcessBeforeInitialization(discoveryProps, "nacosDiscoveryProperties");
+        assertThat(discoveryProps.getClusterName()).isEqualTo("prod-bj-cluster");
+    }
 }

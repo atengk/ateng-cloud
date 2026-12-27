@@ -16,11 +16,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
+import org.mockito.ArgumentCaptor;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.cloud.context.environment.EnvironmentChangeEvent;
 import org.springframework.cloud.context.properties.ConfigurationPropertiesRebinder;
+import org.springframework.context.ApplicationEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.core.Ordered;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
 
@@ -605,5 +608,184 @@ class NacosConfigRefreshEngineTest {
         public void setMaxItemsPerOrder(Integer maxItemsPerOrder) {
             this.maxItemsPerOrder = maxItemsPerOrder;
         }
+    }
+
+    @ConfigurationProperties(prefix = "test.record.quota")
+    record ImmutableQuotaConfig(@Min(1) int maxQps) {
+    }
+
+    @Test
+    @DisplayName("悬空未解析占位符容错：capturePropertySnapshot 与 refreshConfig 不崩溃并回退原始字面量")
+    void testUnresolvedPlaceholderSafety() {
+        StandardEnvironment environment = new StandardEnvironment();
+        Map<String, Object> props = new LinkedHashMap<>();
+        props.put("app.normal", "ok");
+        props.put("app.unresolved", "${MISSING_ENV_VAR_XYZ}");
+        environment.getPropertySources().addFirst(new MapPropertySource("unresolvedSource", props));
+
+        ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+        NacosConfigRefreshEngine engine = new NacosConfigRefreshEngine(
+                environment, publisher, Collections.emptyList(), null, new AtengNacosProperties());
+
+        engine.afterSingletonsInstantiated();
+        assertThat(engine.getPropertySnapshot())
+                .containsEntry("app.normal", "ok")
+                .containsEntry("app.unresolved", "${MISSING_ENV_VAR_XYZ}");
+
+        props.put("app.unresolved", "${ANOTHER_MISSING_VAR}");
+        SafeConfigRefreshEvent event = engine.refreshConfig(Set.of("app.unresolved"), "app.yml", "DEFAULT_GROUP");
+        assertThat(engine.getLastRefreshRecord().isSuccess()).isTrue();
+        assertThat(event.getChange("app.unresolved").getOldValue()).isEqualTo("${MISSING_ENV_VAR_XYZ}");
+        assertThat(event.getChange("app.unresolved").getNewValue()).isEqualTo("${ANOTHER_MISSING_VAR}");
+    }
+
+    @Test
+    @DisplayName("NacosConfigRefreshEvent 数据源上下文单次消费防串染：后续无关 EnvironmentChangeEvent 不沿用陈旧 DataId")
+    void testPendingDataIdGroupConsumedOnce() {
+        StandardEnvironment environment = new StandardEnvironment();
+        ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+        NacosConfigRefreshEngine engine = new NacosConfigRefreshEngine(
+                environment, publisher, Collections.emptyList(), null, new AtengNacosProperties());
+
+        NacosConfigRefreshEvent nacosEvent = mock(NacosConfigRefreshEvent.class);
+        when(nacosEvent.getDataId()).thenReturn("order-service.yaml");
+        when(nacosEvent.getGroup()).thenReturn("ORDER_GROUP");
+        engine.onApplicationEvent(nacosEvent);
+
+        // 第一次 EnvironmentChangeEvent 消费 order-service.yaml / ORDER_GROUP
+        engine.onApplicationEvent(new EnvironmentChangeEvent(Set.of("order.timeout")));
+        // 第二次独立 EnvironmentChangeEvent（无前序 NacosConfigRefreshEvent）必须清空 dataId 并回退 DEFAULT_GROUP
+        engine.onApplicationEvent(new EnvironmentChangeEvent(Set.of("other.flag")));
+
+        ArgumentCaptor<ApplicationEvent> captor = ArgumentCaptor.forClass(ApplicationEvent.class);
+        verify(publisher, times(2)).publishEvent(captor.capture());
+        SafeConfigRefreshEvent first = (SafeConfigRefreshEvent) captor.getAllValues().get(0);
+        SafeConfigRefreshEvent second = (SafeConfigRefreshEvent) captor.getAllValues().get(1);
+        assertThat(first.getDataId()).isEqualTo("order-service.yaml");
+        assertThat(first.getGroup()).isEqualTo("ORDER_GROUP");
+        assertThat(second.getDataId()).isNull();
+        assertThat(second.getGroup()).isEqualTo("DEFAULT_GROUP");
+    }
+
+    @Test
+    @DisplayName("影子预绑定 + 原生 Rebinder 污染后 Last-Known Good 原子回滚与不推进快照防线")
+    void testPreBindValidationAndLastKnownGoodRollback() {
+        StandardEnvironment environment = new StandardEnvironment();
+        Map<String, Object> envMap = new HashMap<>();
+        envMap.put("test.sample.order.freight-rate", "15.0");
+        envMap.put("test.sample.order.max-items-per-order", "5");
+        environment.getPropertySources().addFirst(new MapPropertySource("nacosMock", envMap));
+
+        InvalidOrderConfigProperties liveProps = new InvalidOrderConfigProperties();
+        liveProps.setFreightRate(15.0);
+        liveProps.setMaxItemsPerOrder(5);
+
+        GenericApplicationContext ctx = new GenericApplicationContext();
+        ctx.registerBean("orderProps", InvalidOrderConfigProperties.class, () -> liveProps);
+        ctx.refresh();
+
+        try {
+            ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+            ConfigurationPropertiesRebinder rebinder = mock(ConfigurationPropertiesRebinder.class);
+            NacosConfigRefreshEngine engine = new NacosConfigRefreshEngine(
+                    environment, publisher, Collections.emptyList(), rebinder, new AtengNacosProperties());
+            engine.setApplicationContext(ctx);
+            assertThat(engine.getOrder()).isEqualTo(Ordered.LOWEST_PRECEDENCE);
+
+            // 1. 启动基线采集 Last-Known Good = {15.0, 5}
+            engine.afterSingletonsInstantiated();
+
+            // 2. 模拟 Nacos 推入非法配置，且原生 ConfigurationPropertiesRebinder 已先行把脏值写入活体 Bean
+            envMap.put("test.sample.order.freight-rate", "-9.5");
+            envMap.put("test.sample.order.max-items-per-order", "0");
+            liveProps.setFreightRate(-9.5);
+            liveProps.setMaxItemsPerOrder(0);
+
+            engine.onApplicationEvent(new EnvironmentChangeEvent(
+                    Set.of("test.sample.order.freight-rate", "test.sample.order.max-items-per-order")));
+
+            // 校验失败：绝不调用 rebinder.rebind()，且活体 Bean 已原子回滚至 Last-Known Good
+            verify(rebinder, never()).rebind();
+            assertThat(liveProps.getFreightRate()).isEqualTo(15.0);
+            assertThat(liveProps.getMaxItemsPerOrder()).isEqualTo(5);
+            // 属性快照基线不得推进为脏值
+            assertThat(engine.getPropertySnapshot().get("test.sample.order.freight-rate")).isEqualTo("15.0");
+            assertThat(engine.getPropertySnapshot().get("test.sample.order.max-items-per-order")).isEqualTo("5");
+            assertThat(engine.getLastRefreshRecord().isSuccess()).isFalse();
+
+            ArgumentCaptor<ApplicationEvent> captor = ArgumentCaptor.forClass(ApplicationEvent.class);
+            verify(publisher, times(1)).publishEvent(captor.capture());
+            assertThat(captor.getValue()).isInstanceOf(SafeConfigRefreshFailureEvent.class);
+        } finally {
+            ctx.close();
+        }
+    }
+
+    @Test
+    @DisplayName("不可变 Java Record 配置类预绑定 JSR-303 拦截")
+    void testImmutableRecordPreBindValidation() {
+        StandardEnvironment environment = new StandardEnvironment();
+        Map<String, Object> envMap = new HashMap<>();
+        envMap.put("test.record.quota.max-qps", "0");
+        environment.getPropertySources().addFirst(new MapPropertySource("recordSource", envMap));
+
+        GenericApplicationContext ctx = new GenericApplicationContext();
+        ctx.registerBean("quotaConfig", ImmutableQuotaConfig.class, () -> new ImmutableQuotaConfig(100));
+        ctx.refresh();
+
+        try {
+            ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+            ConfigurationPropertiesRebinder rebinder = mock(ConfigurationPropertiesRebinder.class);
+            NacosConfigRefreshEngine engine = new NacosConfigRefreshEngine(
+                    environment, publisher, Collections.emptyList(), rebinder, new AtengNacosProperties());
+            engine.setApplicationContext(ctx);
+
+            engine.refreshConfig(Set.of("test.record.quota.max-qps"), "quota.yml", "DEFAULT_GROUP");
+
+            verify(rebinder, never()).rebind();
+            assertThat(engine.getLastRefreshRecord().isSuccess()).isFalse();
+            assertThat(engine.getLastRefreshRecord().getError()).contains("JSR-303 validation failed");
+        } finally {
+            ctx.close();
+        }
+    }
+
+    @Test
+    @DisplayName("双错归集不吞并 + 错误消息敏感凭据脱敏")
+    void testDualErrorAggregationAndErrorMasking() {
+        StandardEnvironment environment = new StandardEnvironment();
+        ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+        doAnswer(invocation -> {
+            ApplicationEvent ev = invocation.getArgument(0);
+            if (ev instanceof SafeConfigRefreshEvent) {
+                throw new RuntimeException("Event boom with api_key=sk-secret-999");
+            }
+            return null;
+        }).when(publisher).publishEvent(any(ApplicationEvent.class));
+
+        NacosConfigChangeListener faultyListener = event -> {
+            throw new IllegalStateException("Listener boom with spring.datasource.password=Root@Secret888");
+        };
+
+        NacosConfigRefreshEngine engine = new NacosConfigRefreshEngine(
+                environment, publisher, List.of(faultyListener), null, new AtengNacosProperties());
+
+        engine.refreshConfig(Set.of("spring.datasource.password"), "db.yml", "DEFAULT_GROUP");
+
+        NacosConfigRefreshEngine.RefreshRecord record = engine.getLastRefreshRecord();
+        assertThat(record.isSuccess()).isFalse();
+        assertThat(record.getError())
+                .contains("One or more NacosConfigChangeListener failed")
+                .contains("SafeConfigRefreshEvent publication encountered errors")
+                .doesNotContain("Root@Secret888")
+                .doesNotContain("sk-secret-999")
+                .contains("******");
+
+        ArgumentCaptor<ApplicationEvent> captor = ArgumentCaptor.forClass(ApplicationEvent.class);
+        verify(publisher, times(2)).publishEvent(captor.capture());
+        SafeConfigRefreshFailureEvent failureEvent = (SafeConfigRefreshFailureEvent) captor.getAllValues().get(1);
+        assertThat(failureEvent.getCause()).isNotNull();
+        assertThat(failureEvent.getCause().getSuppressed()).hasSize(1);
+        assertThat(failureEvent.getErrorMessage()).doesNotContain("Root@Secret888").doesNotContain("sk-secret-999");
     }
 }

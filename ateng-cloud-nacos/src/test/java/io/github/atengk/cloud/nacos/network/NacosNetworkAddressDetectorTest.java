@@ -38,11 +38,48 @@ class NacosNetworkAddressDetectorTest {
         assertThat(detector.isIgnoredInterface("VirtualBox Host-Only Ethernet Adapter", Arrays.asList(".*vbox.*", ".*virtualbox.*"))).isTrue();
         assertThat(detector.isIgnoredInterface("vEthernet (FSE HostVnic)", Arrays.asList(".*vethernet.*"))).isTrue();
 
-        // 真实物理网卡绝不能被误伤忽略
+        // 真实物理网卡绝不能被误伤忽略（且严格全串匹配，eth0 不得误匹配 veth0）
         assertThat(detector.isIgnoredInterface("eth0", ignoredPatterns)).isFalse();
         assertThat(detector.isIgnoredInterface("ens33", ignoredPatterns)).isFalse();
         assertThat(detector.isIgnoredInterface("en0", ignoredPatterns)).isFalse();
         assertThat(detector.isIgnoredInterface("wlan0", ignoredPatterns)).isFalse();
+        assertThat(detector.isIgnoredInterface("veth0", Collections.singletonList("eth0"))).isFalse();
+
+        // 默认黑名单覆盖 K8s CNI、VPN 与桌面虚拟网卡
+        AtengNacosProperties.NetworkProperties defaultProps = new AtengNacosProperties.NetworkProperties();
+        assertThat(detector.isIgnoredInterface("cali123456", defaultProps.getIgnoredInterfaces())).isTrue();
+        assertThat(detector.isIgnoredInterface("tailscale0", defaultProps.getIgnoredInterfaces())).isTrue();
+        assertThat(detector.isIgnoredInterface("utun3", defaultProps.getIgnoredInterfaces())).isTrue();
+        assertThat(detector.isIgnoredInterface("clash-meta", defaultProps.getIgnoredInterfaces())).isTrue();
+    }
+
+    @Test
+    @DisplayName("测试首选网段规则兼容 CIDR、通配符与传统前缀，以及全口径回环判定")
+    void testPreferredNetworkAndLoopbackChecks() {
+        assertThat(NacosNetworkAddressDetector.matchesPreferredNetwork("10.20.30.40", "10.0.0.0/8")).isTrue();
+        assertThat(NacosNetworkAddressDetector.matchesPreferredNetwork("192.168.1.55", "192.168.1.0/24")).isTrue();
+        assertThat(NacosNetworkAddressDetector.matchesPreferredNetwork("192.168.2.55", "192.168.1.0/24")).isFalse();
+        assertThat(NacosNetworkAddressDetector.matchesPreferredNetwork("192.168.3.99", "192.168.3.*")).isTrue();
+        assertThat(NacosNetworkAddressDetector.matchesPreferredNetwork("172.16.8.1", "172.16.")).isTrue();
+
+        assertThat(NacosNetworkAddressDetector.isLoopbackAddress("127.0.0.1")).isTrue();
+        assertThat(NacosNetworkAddressDetector.isLoopbackAddress("127.0.1.1")).isTrue();
+        assertThat(NacosNetworkAddressDetector.isLoopbackAddress("::1")).isTrue();
+        assertThat(NacosNetworkAddressDetector.isLoopbackAddress("[::1]")).isTrue();
+        assertThat(NacosNetworkAddressDetector.isLoopbackAddress("localhost")).isTrue();
+        assertThat(NacosNetworkAddressDetector.isLoopbackAddress("10.0.0.1")).isFalse();
+    }
+
+    @Test
+    @DisplayName("测试开启 failOnMissingInterface 时显式指定不存在网卡立即 Fail-Fast 阻断")
+    void testFailFastWhenSpecifiedInterfaceMissing() {
+        AtengNacosProperties.NetworkProperties props = new AtengNacosProperties.NetworkProperties();
+        props.setNetworkInterface("non_existent_interface_xyz_999");
+        props.setFailOnMissingInterface(true);
+
+        assertThatThrownBy(() -> detector.detect(props))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("fail-on-missing-interface is enabled");
     }
 
     @Test

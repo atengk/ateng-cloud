@@ -5,6 +5,7 @@ import io.github.atengk.cloud.nacos.lifecycle.NacosLifecycleStateMachine;
 import io.github.atengk.cloud.nacos.template.NacosTemplate;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -212,6 +213,52 @@ class NacosMetricsManagerTest {
         metricsManager.recordRefreshSuccess(10L, 1);
         metricsManager.recordRefreshFailure(10L, "error");
         assertThat(metricsManager.isEnabled()).isFalse();
+    }
+
+    @Test
+    @DisplayName("增强指标验证：热更耗时 Timer、活跃订阅数 Gauge、DRAINING=0.5 及健康实例短周期单飞缓存")
+    void testEnhancedMetricsTimerSubscriptionsDrainingAndCache() {
+        when(nacosTemplate.isDiscoveryAvailable()).thenReturn(true);
+        when(nacosTemplate.getHealthyInstances("test-service"))
+                .thenReturn(List.of(mock(com.alibaba.nacos.api.naming.pojo.Instance.class)));
+        when(nacosTemplate.getActiveSubscriptionCount()).thenReturn(4);
+        when(stateMachine.getState()).thenReturn(NacosInstanceLifecycleState.DRAINING);
+
+        NacosMetricsManager metricsManager = new NacosMetricsManager(
+                meterRegistry,
+                mockObjectProvider(nacosTemplate),
+                mockObjectProvider(stateMachine),
+                environment
+        );
+
+        // 1. DRAINING 生命周期状态精确反映为 0.5
+        Gauge lifecycleGauge = meterRegistry.find(NacosMetricsManager.METRIC_LIFECYCLE_STATE).gauge();
+        assertThat(lifecycleGauge).isNotNull();
+        assertThat(lifecycleGauge.value()).isEqualTo(0.5);
+
+        // 2. 活跃订阅数 Gauge
+        Gauge subsGauge = meterRegistry.find(NacosMetricsManager.METRIC_SUBSCRIPTIONS_ACTIVE).gauge();
+        assertThat(subsGauge).isNotNull();
+        assertThat(subsGauge.value()).isEqualTo(4.0);
+
+        // 3. 热更耗时 Timer
+        metricsManager.recordRefreshSuccess(18L, 2);
+        metricsManager.recordRefreshFailure(42L, "timeout");
+        Timer durationTimer = meterRegistry.find(NacosMetricsManager.METRIC_CONFIG_REFRESH_DURATION).timer();
+        assertThat(durationTimer).isNotNull();
+        assertThat(durationTimer.count()).isEqualTo(2L);
+        assertThat(durationTimer.totalTime(java.util.concurrent.TimeUnit.MILLISECONDS)).isEqualTo(60.0);
+
+        // 4. 健康实例数短周期单飞缓存：连续抓取 5 次仅触发 1 次底层 NacosTemplate 调用，清缓存后再次触发
+        Gauge healthyGauge = meterRegistry.find(NacosMetricsManager.METRIC_INSTANCES_HEALTHY).gauge();
+        for (int i = 0; i < 5; i++) {
+            assertThat(healthyGauge.value()).isEqualTo(1.0);
+        }
+        verify(nacosTemplate, times(1)).getHealthyInstances("test-service");
+
+        metricsManager.evictHealthyInstancesCache();
+        assertThat(healthyGauge.value()).isEqualTo(1.0);
+        verify(nacosTemplate, times(2)).getHealthyInstances("test-service");
     }
 
     @SuppressWarnings("unchecked")

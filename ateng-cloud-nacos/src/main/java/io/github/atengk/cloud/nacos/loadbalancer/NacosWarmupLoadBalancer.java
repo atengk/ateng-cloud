@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Nacos 静态权重、启动预热与自适应负载平滑加权轮询选择器
@@ -33,7 +34,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 1. <b>静态基准权重常驻</b>：无论是否开启预热或自适应调谐，始终解析实例元数据中的 {@code nacos.weight}；
  * 2. <b>启动预热线性升权</b>：开启预热时按 {@code baseWeight * (floor + (1.0 - floor) * (uptime / warmupDuration))} 计算动态权重；
  * 3. <b>自适应负载调谐</b>：按需叠加 {@link InstanceWeightCalculator} SPI，全集群过载时触发熔断回退均匀轮询；
- * 4. <b>双模极速路径</b>：当所有候选实例有效权重完全相等且大于 0 时退化为无锁均匀轮询，否则执行 Nginx 平滑加权轮询（SWRR）。</p>
+ * 4. <b>无惊群平滑加权轮询</b>：当所有候选实例有效权重完全相等且大于 0 时退化为无锁均匀轮询；
+ *    异权场景通过轻量 {@link ReentrantLock} 原子保护 Nginx SWRR 累加与扣减，杜绝高并发惊群偏移与 JDK 21+ 虚拟线程 Pinning；
+ * 5. <b>全零权重策略可配</b>：支持单实例与多实例零权重校验，可通过 {@code fallback-on-all-zero-weight} 切换兜底轮询或 Fail-Closed 空响应。</p>
  *
  * @author Ateng
  * @since 2026-10-28
@@ -51,7 +54,8 @@ public class NacosWarmupLoadBalancer implements ReactorServiceInstanceLoadBalanc
     private final ObjectProvider<ServiceInstanceListSupplier> serviceInstanceListSupplierProvider;
     private final AtengNacosProperties properties;
     private final AtomicInteger position = new AtomicInteger(ThreadLocalRandom.current().nextInt(1000));
-    private final ConcurrentMap<String, AtomicInteger> currentWeights = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Integer> currentWeights = new ConcurrentHashMap<>();
+    private final ReentrantLock swrrLock = new ReentrantLock();
 
     private final ObjectProvider<InstanceWeightCalculator> weightCalculatorProvider;
 
@@ -88,8 +92,16 @@ public class NacosWarmupLoadBalancer implements ReactorServiceInstanceLoadBalanc
             return new EmptyResponse();
         }
 
+        // 单实例场景同样校验有效权重（若该唯一实例权重 <= 0 且关闭全零权重兜底，则执行 Fail-Closed 返回空响应）
         if (instances.size() == 1) {
-            return new DefaultResponse(instances.get(0));
+            ServiceInstance single = instances.get(0);
+            double effectiveWeight = calculateEffectiveWeight(single, System.currentTimeMillis(), resolveClampedFloorRatio());
+            if ((!Double.isFinite(effectiveWeight) || effectiveWeight <= 0.0) && !isFallbackOnAllZeroWeight()) {
+                log.warn("[ateng-cloud-nacos] Single candidate instance '{}' for service '{}' has non-positive weight and fallback-on-all-zero-weight=false; returning EmptyResponse.",
+                        buildInstanceKey(single), serviceId);
+                return new EmptyResponse();
+            }
+            return new DefaultResponse(single);
         }
 
         // 全集群过载熔断保护：若全体候选节点均处于严重过载状态，安全回退均匀轮询
@@ -119,12 +131,24 @@ public class NacosWarmupLoadBalancer implements ReactorServiceInstanceLoadBalanc
         return false;
     }
 
+    private double resolveClampedFloorRatio() {
+        double raw = (properties != null) ? properties.getWarmupFloorWeightRatio() : 0.10;
+        if (!Double.isFinite(raw) || raw <= 0.0) {
+            return 0.10;
+        }
+        return Math.min(1.0, raw);
+    }
+
+    private boolean isFallbackOnAllZeroWeight() {
+        return properties == null || properties.isFallbackOnAllZeroWeight();
+    }
+
     /**
      * 平滑加权轮询选择
      */
     private Response<ServiceInstance> selectWarmupWeighted(List<ServiceInstance> instances) {
         long now = System.currentTimeMillis();
-        double floorRatio = (properties != null) ? properties.getWarmupFloorWeightRatio() : 0.10;
+        double floorRatio = resolveClampedFloorRatio();
 
         int[] weights = new int[instances.size()];
         boolean allEqual = true;
@@ -147,55 +171,65 @@ public class NacosWarmupLoadBalancer implements ReactorServiceInstanceLoadBalanc
             }
         }
 
-        // 若所有有效权重均相同且大于 0（例如均已预热完毕），直接走极速均匀轮询
+        // 若所有有效权重均相同且大于 0（例如均已预热完毕），直接走无锁均匀轮询极速路径
         if (allEqual && totalWeight > 0L) {
             return selectRoundRobin(instances);
         }
 
-        // 若所有节点权重均为 0（全部被运维隔离/摘流），兜底走均匀轮询避免请求无响应
+        // 若所有节点权重均为 0（全部被运维隔离/摘流），根据 fallback-on-all-zero-weight 决定兜底轮询或 Fail-Closed
         if (totalWeight <= 0L) {
+            if (!isFallbackOnAllZeroWeight()) {
+                log.warn("[ateng-cloud-nacos] All candidate instances for '{}' have non-positive weight and fallback-on-all-zero-weight=false; returning EmptyResponse.", serviceId);
+                return new EmptyResponse();
+            }
             return selectRoundRobin(instances);
         }
 
-        // 采用 Nginx Smooth Weighted Round-Robin 算法
-        int maxCurrentWeight = Integer.MIN_VALUE;
+        // 采用 Nginx Smooth Weighted Round-Robin 算法，轻量 ReentrantLock 保证并发原子性（防惊群与累加漂移）
         ServiceInstance selected = null;
         String selectedKey = null;
+        int maxCurrentWeight = Integer.MIN_VALUE;
 
-        for (int i = 0; i < instances.size(); i++) {
-            int weight = weights[i];
-            if (weight <= 0) {
-                continue; // 彻底跳过摘流/隔离节点，绝不分配流量
+        swrrLock.lock();
+        try {
+            for (int i = 0; i < instances.size(); i++) {
+                int weight = weights[i];
+                if (weight <= 0) {
+                    continue; // 彻底跳过摘流/隔离节点，绝不分配流量
+                }
+                ServiceInstance inst = instances.get(i);
+                String key = buildInstanceKey(inst);
+
+                long updated = (long) currentWeights.getOrDefault(key, 0) + weight;
+                int clampedCurrent = (int) Math.max(Integer.MIN_VALUE / 2, Math.min(Integer.MAX_VALUE / 2, updated));
+                currentWeights.put(key, clampedCurrent);
+
+                if (clampedCurrent > maxCurrentWeight) {
+                    maxCurrentWeight = clampedCurrent;
+                    selected = inst;
+                    selectedKey = key;
+                }
             }
-            ServiceInstance inst = instances.get(i);
-            String key = buildInstanceKey(inst);
 
-            AtomicInteger cur = currentWeights.computeIfAbsent(key, k -> new AtomicInteger(0));
-            int newCurrent = cur.addAndGet(weight);
-            if (newCurrent > maxCurrentWeight) {
-                maxCurrentWeight = newCurrent;
-                selected = inst;
-                selectedKey = key;
+            if (selectedKey != null) {
+                long deducted = (long) currentWeights.getOrDefault(selectedKey, 0) - totalWeight;
+                int clampedDeducted = (int) Math.max(Integer.MIN_VALUE / 2, Math.min(Integer.MAX_VALUE / 2, deducted));
+                currentWeights.put(selectedKey, clampedDeducted);
+            }
+
+            // 定期清理已下线实例的权重状态，自适应防范容器频繁缩容/轮换导致的内存泄露
+            if (currentWeights.size() > Math.max(16, instances.size() * 2)) {
+                cleanStaleWeights(instances);
+            }
+        } finally {
+            if (swrrLock.isHeldByCurrentThread()) {
+                swrrLock.unlock();
             }
         }
 
         if (selected == null) {
-            return selectRoundRobin(instances);
+            return isFallbackOnAllZeroWeight() ? selectRoundRobin(instances) : new EmptyResponse();
         }
-
-        if (selectedKey != null) {
-            AtomicInteger selectedCur = currentWeights.get(selectedKey);
-            if (selectedCur != null) {
-                int deduction = (int) Math.min(Integer.MAX_VALUE, totalWeight);
-                selectedCur.addAndGet(-deduction);
-            }
-        }
-
-        // 定期清理已下线实例的权重状态，自适应防范容器频繁缩容/轮换导致的内存泄露
-        if (currentWeights.size() > Math.max(16, instances.size() * 2)) {
-            cleanStaleWeights(instances);
-        }
-
         return new DefaultResponse(selected);
     }
 

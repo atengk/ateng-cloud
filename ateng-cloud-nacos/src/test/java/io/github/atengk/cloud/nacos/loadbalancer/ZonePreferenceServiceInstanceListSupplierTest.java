@@ -195,6 +195,30 @@ class ZonePreferenceServiceInstanceListSupplierTest {
                 .containsExactlyInAnyOrder("http-sc", "dubbo-tri");
     }
 
+    @Test
+    @DisplayName("非有限权重防线与统一拓扑解析：过滤 NaN/Infinity 权重，优先识别 spring.cloud.loadbalancer.zone")
+    void testNonFiniteWeightFilteringAndUnifiedTopologyZone() {
+        org.springframework.mock.env.MockEnvironment env = new org.springframework.mock.env.MockEnvironment()
+                .withProperty("spring.cloud.loadbalancer.zone", "shenzhen-az1")
+                .withProperty("ZONE", "beijing-az1");
+
+        AtengNacosProperties properties = new AtengNacosProperties();
+        ServiceInstance validInst = createInstance("inst-ok", "10.0.0.1", 8080, "shenzhen-az1", 1.0, true);
+        ServiceInstance nanInst = new DefaultServiceInstance("inst-nan", "order-service", "10.0.0.2", 8080, false,
+                Map.of("zone", "shenzhen-az1", "nacos.weight", "NaN", "nacos.healthy", "true"));
+        ServiceInstance infInst = new DefaultServiceInstance("inst-inf", "order-service", "10.0.0.3", 8080, false,
+                Map.of("zone", "shenzhen-az1", "nacos.weight", "Infinity", "nacos.healthy", "true"));
+
+        ZonePreferenceServiceInstanceListSupplier supplier = new ZonePreferenceServiceInstanceListSupplier(
+                new StubServiceInstanceListSupplier("order-service", List.of(validInst, nanInst, infInst)),
+                properties, env);
+
+        assertThat(supplier.resolveTargetZone()).isEqualTo("shenzhen-az1");
+        assertThat(supplier.filterByZone(List.of(validInst, nanInst, infInst)))
+                .extracting(ServiceInstance::getInstanceId)
+                .containsExactly("inst-ok");
+    }
+
     private ServiceInstance createInstanceWithExtraMeta(String id, String host, int port, String zone,
                                                         double weight, boolean healthy,
                                                         Map<String, String> extraMeta) {

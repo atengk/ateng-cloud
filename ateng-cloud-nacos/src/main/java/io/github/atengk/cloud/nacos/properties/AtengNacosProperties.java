@@ -1,7 +1,9 @@
 package io.github.atengk.cloud.nacos.properties;
 
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
+import org.springframework.util.unit.DataSize;
 
 import java.time.Duration;
 import java.util.*;
@@ -9,13 +11,15 @@ import java.util.*;
 /**
  * Nacos 微服务治理核心配置属性
  *
- * <p>统一遵循强类型时间（{@link Duration}）规范，支持元数据注入、网卡智能过滤与生命周期排空配置。</p>
+ * <p>统一遵循强类型时间（{@link Duration}）与容量（{@link DataSize}）规范，
+ * 支持元数据注入、网卡智能过滤、健康探针、配置安全护栏、负载均衡治理与生命周期排空配置，
+ * 并在容器装配阶段执行启动期 Fail-Fast 边界校验。</p>
  *
  * @author Ateng
  * @since 2026-10-27
  */
 @ConfigurationProperties(prefix = "ateng.cloud.nacos")
-public class AtengNacosProperties {
+public class AtengNacosProperties implements InitializingBean {
 
     /**
      * 是否启用 ateng-cloud Nacos 治理增强
@@ -56,6 +60,12 @@ public class AtengNacosProperties {
     private EndpointProperties endpoint = new EndpointProperties();
 
     /**
+     * 健康探针（Actuator HealthIndicator）治理配置
+     */
+    @NestedConfigurationProperty
+    private HealthProperties health = new HealthProperties();
+
+    /**
      * 动态配置中心治理增强配置
      */
     @NestedConfigurationProperty
@@ -72,6 +82,82 @@ public class AtengNacosProperties {
      */
     @NestedConfigurationProperty
     private LoadBalancerProperties loadbalancer = new LoadBalancerProperties();
+
+    @Override
+    public void afterPropertiesSet() {
+        validate();
+    }
+
+    /**
+     * 启动期与运行期配置边界 Fail-Fast 校验
+     *
+     * <p>防止负值超时、非正容量上限、越界权重比例或反转负载阈值潜伏至运行期引发除零、挂起或流量黑洞。</p>
+     *
+     * @throws IllegalArgumentException 当存在非法配置参数时立即抛出明确诊断信息
+     */
+    public void validate() {
+        if (drainTimeout == null || drainTimeout.isNegative()) {
+            throw new IllegalArgumentException(
+                    "ateng.cloud.nacos.drain-timeout 必须为非负时长，当前值: " + drainTimeout);
+        }
+        if (metadata != null && metadata.getWarmupDuration() != null && metadata.getWarmupDuration().isNegative()) {
+            throw new IllegalArgumentException(
+                    "ateng.cloud.nacos.metadata.warmup-duration 必须为非负时长，当前值: " + metadata.getWarmupDuration());
+        }
+        if (config != null) {
+            Duration timeout = config.getTimeout();
+            if (timeout == null || timeout.isZero() || timeout.isNegative()) {
+                throw new IllegalArgumentException(
+                        "ateng.cloud.nacos.config.timeout 必须为正数时长，当前值: " + timeout);
+            }
+            DataSize maxSize = config.getMaxContentSize();
+            if (maxSize == null || maxSize.toBytes() <= 0) {
+                throw new IllegalArgumentException(
+                        "ateng.cloud.nacos.config.max-content-size 必须大于 0 字节，当前值: " + maxSize);
+            }
+        }
+        if (loadbalancer != null) {
+            double warmupFloor = loadbalancer.getWarmupFloorWeightRatio();
+            if (!Double.isFinite(warmupFloor) || warmupFloor <= 0.0 || warmupFloor > 1.0) {
+                throw new IllegalArgumentException(
+                        "ateng.cloud.nacos.loadbalancer.warmup-floor-weight-ratio 必须在 (0.0, 1.0] 范围内，当前值: " + warmupFloor);
+            }
+            Duration cacheTtl = loadbalancer.getCacheTtl();
+            if (cacheTtl == null || cacheTtl.isNegative()) {
+                throw new IllegalArgumentException(
+                        "ateng.cloud.nacos.loadbalancer.cache-ttl 必须为非负时长，当前值: " + cacheTtl);
+            }
+            AdaptiveWeightProperties adaptive = loadbalancer.getAdaptiveWeight();
+            if (adaptive != null) {
+                double minFloor = adaptive.getMinFloorWeightRatio();
+                if (!Double.isFinite(minFloor) || minFloor <= 0.0 || minFloor > 1.0) {
+                    throw new IllegalArgumentException(
+                            "ateng.cloud.nacos.loadbalancer.adaptive-weight.min-floor-weight-ratio 必须在 (0.0, 1.0] 范围内，当前值: " + minFloor);
+                }
+                double medium = adaptive.getMediumLoadThreshold();
+                double high = adaptive.getHighLoadThreshold();
+                if (!Double.isFinite(medium) || medium < 0.0 || medium >= 1.0) {
+                    throw new IllegalArgumentException(
+                            "ateng.cloud.nacos.loadbalancer.adaptive-weight.medium-load-threshold 必须在 [0.0, 1.0) 范围内，当前值: " + medium);
+                }
+                if (!Double.isFinite(high) || high <= medium || high > 1.0) {
+                    throw new IllegalArgumentException(
+                            "ateng.cloud.nacos.loadbalancer.adaptive-weight.high-load-threshold 必须大于 medium-load-threshold("
+                                    + medium + ") 且不超过 1.0，当前值: " + high);
+                }
+                double damping = adaptive.getDampingRatio();
+                if (!Double.isFinite(damping) || damping < 0.0 || damping > 1.0) {
+                    throw new IllegalArgumentException(
+                            "ateng.cloud.nacos.loadbalancer.adaptive-weight.damping-ratio 必须在 [0.0, 1.0] 范围内，当前值: " + damping);
+                }
+                Duration sampleInterval = adaptive.getSampleInterval();
+                if (sampleInterval == null || sampleInterval.isZero() || sampleInterval.isNegative()) {
+                    throw new IllegalArgumentException(
+                            "ateng.cloud.nacos.loadbalancer.adaptive-weight.sample-interval 必须为正数时长，当前值: " + sampleInterval);
+                }
+            }
+        }
+    }
 
     public boolean isEnabled() {
         return enabled;
@@ -127,6 +213,14 @@ public class AtengNacosProperties {
 
     public void setEndpoint(EndpointProperties endpoint) {
         this.endpoint = endpoint;
+    }
+
+    public HealthProperties getHealth() {
+        return health;
+    }
+
+    public void setHealth(HealthProperties health) {
+        this.health = health;
     }
 
     public ConfigProperties getConfig() {
@@ -189,6 +283,13 @@ public class AtengNacosProperties {
     }
 
     /**
+     * 判断当所有候选实例权重归零时是否兜底降级为普通轮询（false 表示 Fail-Closed 返回空实例）
+     */
+    public boolean isFallbackOnAllZeroWeight() {
+        return loadbalancer == null || loadbalancer.isFallbackOnAllZeroWeight();
+    }
+
+    /**
      * 实例元数据增强属性
      */
     public static class MetadataProperties {
@@ -199,7 +300,7 @@ public class AtengNacosProperties {
         private boolean startupTime = true;
 
         /**
-         * 平滑启动预热窗口时长（默认 60 秒）
+         * 平滑启动预热窗口时长（默认 60 秒；设为 0s 表示禁用预热爬升直接满权重运行）
          */
         private Duration warmupDuration = Duration.ofSeconds(60);
 
@@ -309,22 +410,30 @@ public class AtengNacosProperties {
         private String networkInterface = "";
 
         /**
-         * 首选网络网段前缀列表（按优先级匹配，如 10.、172.16.、192.168.）
+         * 首选网络网段列表（按优先级匹配，支持 CIDR 如 10.0.0.0/8、通配符如 192.168.3.* 以及前缀如 10.）
          */
         private List<String> preferredNetworks = new ArrayList<>();
 
         /**
-         * 忽略的虚拟或桥接网卡名称正则表达式黑名单
+         * 忽略的虚拟或桥接网卡名称正则表达式黑名单（覆盖常见容器、K8s CNI、VPN 与桌面虚拟网卡）
          */
         private List<String> ignoredInterfaces = new ArrayList<>(Arrays.asList(
-                "docker0", "flannel.*", "cni.*", "veth.*", "vmnet.*", "virbr.*", "br-.*",
-                ".*vbox.*", ".*virtualbox.*", ".*vmware.*", ".*hyper-v.*", ".*vethernet.*"
+                "docker0", "flannel.*", "cni.*", "cali.*", "kube-ipvs.*", "nodelocaldns", "dummy.*",
+                "veth.*", "vmnet.*", "virbr.*", "br-.*", "utun.*", "tailscale.*", "zerotier.*",
+                "wsl.*", "tun.*", "tap.*", "clash.*", "npcap.*",
+                ".*vbox.*", ".*virtualbox.*", ".*vmware.*", ".*hyper-v.*", ".*vethernet.*", ".*虚拟.*"
         ));
 
         /**
-         * 当最终仅侦测到 127.0.0.1 回环地址时是否抛出异常阻断启动（生产默认开启 Fail-Fast 防线，杜绝回环 IP 注册）
+         * 当最终仅侦测到回环地址（127.x.x.x / ::1）时是否抛出异常阻断启动（生产默认开启 Fail-Fast 防线，杜绝回环 IP 注册）
          */
         private boolean failOnLoopback = true;
+
+        /**
+         * 当显式指定了 {@link #networkInterface} 但宿主机不存在该网卡或无可用 IPv4 地址时，是否直接抛出异常阻断启动
+         * （默认 false，输出告警并继续执行自动网卡探测）
+         */
+        private boolean failOnMissingInterface = false;
 
         public String getNetworkInterface() {
             return networkInterface;
@@ -357,6 +466,14 @@ public class AtengNacosProperties {
         public void setFailOnLoopback(boolean failOnLoopback) {
             this.failOnLoopback = failOnLoopback;
         }
+
+        public boolean isFailOnMissingInterface() {
+            return failOnMissingInterface;
+        }
+
+        public void setFailOnMissingInterface(boolean failOnMissingInterface) {
+            this.failOnMissingInterface = failOnMissingInterface;
+        }
     }
 
     /**
@@ -369,12 +486,59 @@ public class AtengNacosProperties {
          */
         private boolean enabled = true;
 
+        /**
+         * 是否允许通过 /actuator/nacosService 执行写操作（offline / online）
+         * （生产只读巡检环境可设为 false，仅开放只读查询诊断）
+         */
+        private boolean writeEnabled = true;
+
         public boolean isEnabled() {
             return enabled;
         }
 
         public void setEnabled(boolean enabled) {
             this.enabled = enabled;
+        }
+
+        public boolean isWriteEnabled() {
+            return writeEnabled;
+        }
+
+        public void setWriteEnabled(boolean writeEnabled) {
+            this.writeEnabled = writeEnabled;
+        }
+    }
+
+    /**
+     * Spring Boot Actuator 健康探针治理配置
+     */
+    public static class HealthProperties {
+
+        /**
+         * 是否自动装配 Nacos 治理健康探针（NacosHealthIndicator）
+         */
+        private boolean indicatorEnabled = true;
+
+        /**
+         * 当 Nacos gRPC 断连或本地容灾快照目录不可写时是否上报 DOWN 状态
+         * （默认 false：保持 UP 并输出 degraded=true 诊断明细，避免注册中心瞬时抖动触发 K8s 级联重启雪崩）
+         */
+        private boolean downOnDisconnected = false;
+
+        public boolean isIndicatorEnabled() {
+            return indicatorEnabled;
+        }
+
+        public void setIndicatorEnabled(boolean indicatorEnabled) {
+            this.indicatorEnabled = indicatorEnabled;
+        }
+
+        public boolean isDownOnDisconnected() {
+            return downOnDisconnected;
+        }
+
+        public void setDownOnDisconnected(boolean downOnDisconnected) {
+            this.downOnDisconnected = downOnDisconnected;
         }
     }
 
@@ -404,9 +568,19 @@ public class AtengNacosProperties {
         private boolean checkOnStartup = true;
 
         /**
-         * 是否强制开启业务单例不可变性守卫（严禁在 @Service/@Repository 上挂载 @RefreshScope）
+         * 是否强制开启业务单例不可变性守卫（严禁在 @Service/@Repository/@Controller/@Component 或 @ConfigurationProperties 上挂载 @RefreshScope）
          */
         private boolean enforceBeanImmutability = true;
+
+        /**
+         * 单份动态配置文本解析与校验允许的最大字节上限（强类型 DataSize 规范，默认 2MB，防范超大配置与 YAML 炸弹攻击）
+         */
+        private DataSize maxContentSize = DataSize.ofMegabytes(2);
+
+        /**
+         * 业务自定义扩展敏感属性关键词列表（自动并入 ConfigMasker 脱敏屏障）
+         */
+        private List<String> sensitiveKeys = new ArrayList<>();
 
         public boolean isEnabled() {
             return enabled;
@@ -446,6 +620,22 @@ public class AtengNacosProperties {
 
         public void setEnforceBeanImmutability(boolean enforceBeanImmutability) {
             this.enforceBeanImmutability = enforceBeanImmutability;
+        }
+
+        public DataSize getMaxContentSize() {
+            return maxContentSize;
+        }
+
+        public void setMaxContentSize(DataSize maxContentSize) {
+            this.maxContentSize = maxContentSize;
+        }
+
+        public List<String> getSensitiveKeys() {
+            return sensitiveKeys;
+        }
+
+        public void setSensitiveKeys(List<String> sensitiveKeys) {
+            this.sensitiveKeys = sensitiveKeys;
         }
     }
 
@@ -504,6 +694,16 @@ public class AtengNacosProperties {
         private boolean excludeNonHttpDubboInstances = true;
 
         /**
+         * 客户端负载均衡实例缓存 TTL（默认 3 秒；缩短 Spring Cloud LoadBalancer 默认 35 秒滞后窗口，加速实例上下线与权重收敛）
+         */
+        private Duration cacheTtl = Duration.ofSeconds(3);
+
+        /**
+         * 当全部候选实例权重为 0 或无效时，是否兜底降级为普通轮询（默认 true 向后兼容；false 表示 Fail-Closed 返回空响应阻断路由）
+         */
+        private boolean fallbackOnAllZeroWeight = true;
+
+        /**
          * 节点自适应资源加权调度配置
          */
         @NestedConfigurationProperty
@@ -555,6 +755,22 @@ public class AtengNacosProperties {
 
         public void setExcludeNonHttpDubboInstances(boolean excludeNonHttpDubboInstances) {
             this.excludeNonHttpDubboInstances = excludeNonHttpDubboInstances;
+        }
+
+        public Duration getCacheTtl() {
+            return cacheTtl;
+        }
+
+        public void setCacheTtl(Duration cacheTtl) {
+            this.cacheTtl = cacheTtl;
+        }
+
+        public boolean isFallbackOnAllZeroWeight() {
+            return fallbackOnAllZeroWeight;
+        }
+
+        public void setFallbackOnAllZeroWeight(boolean fallbackOnAllZeroWeight) {
+            this.fallbackOnAllZeroWeight = fallbackOnAllZeroWeight;
         }
 
         public AdaptiveWeightProperties getAdaptiveWeight() {

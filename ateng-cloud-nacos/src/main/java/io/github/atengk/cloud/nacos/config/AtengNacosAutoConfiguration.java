@@ -11,8 +11,10 @@ import io.github.atengk.cloud.nacos.event.NacosConnectionManager;
 import io.github.atengk.cloud.nacos.filter.ZoneAffinityInstanceFilter;
 import io.github.atengk.cloud.nacos.guard.SingletonImmutabilityGuard;
 import io.github.atengk.cloud.nacos.health.NacosHealthChecker;
+import io.github.atengk.cloud.nacos.health.NacosHealthIndicator;
 import io.github.atengk.cloud.nacos.lifecycle.NacosGracefulShutdownLifecycle;
 import io.github.atengk.cloud.nacos.lifecycle.NacosLifecycleStateMachine;
+import io.github.atengk.cloud.nacos.mask.ConfigMasker;
 import io.github.atengk.cloud.nacos.metadata.DefaultNacosMetadataProvider;
 import io.github.atengk.cloud.nacos.metadata.NacosMetadataProvider;
 import io.github.atengk.cloud.nacos.metrics.NacosMetricsManager;
@@ -27,7 +29,9 @@ import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
+import org.springframework.boot.actuate.health.HealthIndicator;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -37,10 +41,14 @@ import org.springframework.cloud.client.serviceregistry.AbstractAutoServiceRegis
 import org.springframework.cloud.context.properties.ConfigurationPropertiesRebinder;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+import org.springframework.util.unit.DataSize;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.Executor;
 
 /**
  * Nacos 服务注册与配置中心基础设施自动装配入口
@@ -59,7 +67,10 @@ public class AtengNacosAutoConfiguration {
 
     private static final Logger log = LoggerFactory.getLogger(AtengNacosAutoConfiguration.class);
 
-    public AtengNacosAutoConfiguration() {
+    public AtengNacosAutoConfiguration(AtengNacosProperties properties) {
+        if (properties != null && properties.getConfig() != null) {
+            ConfigMasker.setCustomSensitiveKeys(properties.getConfig().getSensitiveKeys());
+        }
         log.info("ateng-cloud Nacos infrastructure autoconfiguration activated.");
     }
 
@@ -143,6 +154,21 @@ public class AtengNacosAutoConfiguration {
     }
 
     /**
+     * Nacos 多格式强类型配置解析、安全护栏与双向序列化引擎
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public NacosConfigParser nacosConfigParser(AtengNacosProperties properties) {
+        if (properties != null && properties.getConfig() != null) {
+            DataSize maxContentSize = properties.getConfig().getMaxContentSize();
+            if (maxContentSize != null && maxContentSize.toBytes() > 0) {
+                return new NacosConfigParser(maxContentSize);
+            }
+        }
+        return new NacosConfigParser();
+    }
+
+    /**
      * Actuator 专属运维与生命周期端点 (/actuator/nacosService)
      */
     @Bean
@@ -153,8 +179,37 @@ public class AtengNacosAutoConfiguration {
                                                      NacosMetadataProvider metadataProvider,
                                                      AtengNacosProperties properties,
                                                      Environment environment,
-                                                     ObjectProvider<NacosConfigRefreshEngine> refreshEngineProvider) {
-        return new NacosServiceEndpoint(stateMachine, metadataProvider, properties, environment, refreshEngineProvider.getIfAvailable());
+                                                     ObjectProvider<NacosConfigRefreshEngine> refreshEngineProvider,
+                                                     ObjectProvider<NacosConnectionManager> connectionManagerProvider,
+                                                     ObjectProvider<NacosMetricsManager> metricsManagerProvider,
+                                                     ObjectProvider<NacosHealthChecker> healthCheckerProvider,
+                                                     ObjectProvider<NacosTemplate> nacosTemplateProvider) {
+        return new NacosServiceEndpoint(stateMachine, metadataProvider, properties, environment,
+                refreshEngineProvider.getIfAvailable(), connectionManagerProvider, metricsManagerProvider,
+                healthCheckerProvider, nacosTemplateProvider);
+    }
+
+    /**
+     * Spring Boot Actuator 健康探针独立条件装配配置（隔离开关与可选 Actuator 依赖，杜绝无 Actuator 场景下 ClassLoader 异常）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(HealthIndicator.class)
+    @ConditionalOnProperty(prefix = "ateng.cloud.nacos.health", name = "indicator-enabled", havingValue = "true", matchIfMissing = true)
+    static class NacosHealthIndicatorConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean
+        public NacosHealthIndicator nacosHealthIndicator(
+                AtengNacosProperties properties,
+                Environment environment,
+                ObjectProvider<NacosLifecycleStateMachine> stateMachineProvider,
+                ObjectProvider<NacosHealthChecker> healthCheckerProvider,
+                ObjectProvider<NacosMetricsManager> metricsManagerProvider,
+                ObjectProvider<NacosMetadataProvider> metadataProvider,
+                ObjectProvider<NacosTemplate> nacosTemplateProvider) {
+            return new NacosHealthIndicator(properties, environment, stateMachineProvider,
+                    healthCheckerProvider, metricsManagerProvider, metadataProvider, nacosTemplateProvider);
+        }
     }
 
     /**
@@ -164,6 +219,25 @@ public class AtengNacosAutoConfiguration {
     @ConditionalOnMissingBean
     public ZoneAffinityInstanceFilter zoneAffinityInstanceFilter() {
         return new ZoneAffinityInstanceFilter();
+    }
+
+    /**
+     * Nacos 编程式订阅回调受管线程池（卸载 Nacos SDK 通知线程，杜绝慢回调阻塞长轮询与 gRPC 心跳）
+     */
+    @Bean(name = "nacosSubscriptionExecutor")
+    @ConditionalOnMissingBean(name = "nacosSubscriptionExecutor")
+    public ThreadPoolTaskExecutor nacosSubscriptionExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(2);
+        executor.setMaxPoolSize(8);
+        executor.setQueueCapacity(256);
+        executor.setKeepAliveSeconds(60);
+        executor.setAllowCoreThreadTimeOut(true);
+        executor.setDaemon(true);
+        executor.setThreadNamePrefix("ateng-nacos-sub-");
+        executor.setWaitForTasksToCompleteOnShutdown(false);
+        // 交由 Spring 容器生命周期回调 afterPropertiesSet() 统一初始化并在停机时自动 shutdown，避免二次初始化泄露首个底层线程池
+        return executor;
     }
 
     /**
@@ -178,9 +252,17 @@ public class AtengNacosAutoConfiguration {
                                        AtengNacosProperties properties,
                                        NacosMetadataProvider metadataProvider,
                                        ObjectProvider<NacosLifecycleStateMachine> stateMachineProvider,
-                                       ZoneAffinityInstanceFilter zoneAffinityFilter) {
+                                       ZoneAffinityInstanceFilter zoneAffinityFilter,
+                                       NacosConfigParser configParser,
+                                       ObjectProvider<NacosConnectionManager> connectionManagerProvider,
+                                       ObjectProvider<NacosMetricsManager> metricsManagerProvider,
+                                       ApplicationEventPublisher eventPublisher,
+                                       Environment environment,
+                                       @Qualifier("nacosSubscriptionExecutor") ObjectProvider<Executor> subscriptionExecutorProvider) {
         return new NacosTemplate(serviceManagerProvider, discoveryPropertiesProvider, configManagerProvider,
-                refreshEngineProvider, properties, metadataProvider, stateMachineProvider, zoneAffinityFilter);
+                refreshEngineProvider, properties, metadataProvider, stateMachineProvider, zoneAffinityFilter,
+                configParser, connectionManagerProvider, metricsManagerProvider, eventPublisher, environment,
+                subscriptionExecutorProvider.getIfAvailable());
     }
 
     /**

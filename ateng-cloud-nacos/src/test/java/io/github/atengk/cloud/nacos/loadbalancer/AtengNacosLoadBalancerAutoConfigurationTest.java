@@ -6,8 +6,12 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.cloud.loadbalancer.cache.LoadBalancerCacheProperties;
+import org.springframework.cloud.loadbalancer.config.LoadBalancerCacheAutoConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+
+import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -73,6 +77,42 @@ class AtengNacosLoadBalancerAutoConfigurationTest {
                         "ateng.cloud.nacos.loadbalancer.enabled=false")
                 .run(context -> {
                     assertThat(context).doesNotHaveBean(AtengNacosLoadBalancerAutoConfiguration.class);
+                });
+    }
+
+    @Test
+    @DisplayName("LoadBalancer 缓存 TTL 协同对齐：与 LoadBalancerCacheAutoConfiguration 共存零冲突，默认收敛至 3s，显式配置优先")
+    void testLoadBalancerCacheTtlAlignment() {
+        ApplicationContextRunner cacheAwareRunner = contextRunner
+                .withConfiguration(AutoConfigurations.of(LoadBalancerCacheAutoConfiguration.class));
+
+        cacheAwareRunner
+                .withPropertyValues("ateng.cloud.nacos.drain-timeout=10ms")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(LoadBalancerCacheProperties.class);
+                    LoadBalancerCacheProperties cacheProps = context.getBean(LoadBalancerCacheProperties.class);
+                    assertThat(cacheProps.getTtl()).isEqualTo(Duration.ofSeconds(3));
+                });
+
+        cacheAwareRunner
+                .withPropertyValues(
+                        "ateng.cloud.nacos.drain-timeout=10ms",
+                        "ateng.cloud.nacos.loadbalancer.cache-ttl=6s")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(LoadBalancerCacheProperties.class);
+                    LoadBalancerCacheProperties cacheProps = context.getBean(LoadBalancerCacheProperties.class);
+                    assertThat(cacheProps.getTtl()).isEqualTo(Duration.ofSeconds(6));
+                });
+
+        cacheAwareRunner
+                .withPropertyValues(
+                        "ateng.cloud.nacos.drain-timeout=10ms",
+                        "ateng.cloud.nacos.loadbalancer.cache-ttl=3s",
+                        "spring.cloud.loadbalancer.cache.ttl=12s")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(LoadBalancerCacheProperties.class);
+                    LoadBalancerCacheProperties cacheProps = context.getBean(LoadBalancerCacheProperties.class);
+                    assertThat(cacheProps.getTtl()).isEqualTo(Duration.ofSeconds(12));
                 });
     }
 

@@ -5,10 +5,17 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.AnnotatedGenericBeanDefinition;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.cloud.context.config.annotation.RefreshScope;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.stereotype.Component;
 import org.springframework.stereotype.Repository;
 import org.springframework.stereotype.Service;
+
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -42,6 +49,38 @@ class SingletonImmutabilityGuardTest {
 
     @RefreshScope
     static class PlainRefreshScopeBean {
+    }
+
+    @ConfigurationProperties(prefix = "demo.faulty")
+    @RefreshScope
+    static class FaultyConfigPropertiesBean {
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @Service
+    @RefreshScope
+    @interface ComposedRefreshService {
+    }
+
+    @ComposedRefreshService
+    static class MetaAnnotatedFaultyService {
+    }
+
+    @Configuration
+    static class BeanFactoryMethodViolationConfig {
+        @Bean
+        @RefreshScope
+        ValidServiceBean refreshScopedFactoryService() {
+            return new ValidServiceBean();
+        }
+    }
+
+    @Configuration
+    static class ScopedProxyServiceConfig {
+        @Bean
+        static SingletonImmutabilityGuard singletonImmutabilityGuard() {
+            return new SingletonImmutabilityGuard(new AtengNacosProperties());
+        }
     }
 
     @Test
@@ -138,5 +177,44 @@ class SingletonImmutabilityGuardTest {
         SingletonImmutabilityGuard guard = new SingletonImmutabilityGuard(environment);
 
         assertThatCode(() -> guard.postProcessBeanFactory(beanFactory)).doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("架构红线拦截：严禁在 @ConfigurationProperties 配置类上叠加 @RefreshScope")
+    void testConfigurationPropertiesWithRefreshScopeBlocked() {
+        DefaultListableBeanFactory beanFactory = new DefaultListableBeanFactory();
+        beanFactory.registerBeanDefinition("faultyConfigProps",
+                new AnnotatedGenericBeanDefinition(FaultyConfigPropertiesBean.class));
+
+        SingletonImmutabilityGuard guard = new SingletonImmutabilityGuard(new AtengNacosProperties());
+        assertThatThrownBy(() -> guard.postProcessBeanFactory(beanFactory))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("@ConfigurationProperties");
+    }
+
+    @Test
+    @DisplayName("架构红线拦截：组合元注解（间接标注 @Service + @RefreshScope）同样被阻断")
+    void testMetaAnnotatedRefreshServiceBlocked() {
+        DefaultListableBeanFactory beanFactory = new DefaultListableBeanFactory();
+        beanFactory.registerBeanDefinition("metaService",
+                new AnnotatedGenericBeanDefinition(MetaAnnotatedFaultyService.class));
+
+        SingletonImmutabilityGuard guard = new SingletonImmutabilityGuard(new AtengNacosProperties());
+        assertThatThrownBy(() -> guard.postProcessBeanFactory(beanFactory))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("metaService")
+                .hasMessageContaining("@Service");
+    }
+
+    @Test
+    @DisplayName("架构红线拦截：真实 Spring 容器中 @Bean @RefreshScope 工厂方法与 scopedTarget 代理均被阻断")
+    void testFactoryMethodAndScopedTargetInRealContextBlocked() {
+        try (AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext()) {
+            ctx.register(ScopedProxyServiceConfig.class, BeanFactoryMethodViolationConfig.class);
+            assertThatThrownBy(ctx::refresh)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("refreshScopedFactoryService")
+                    .hasMessageContaining("@Service");
+        }
     }
 }

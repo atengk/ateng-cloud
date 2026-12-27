@@ -21,22 +21,33 @@ import io.github.atengk.cloud.nacos.code.NacosResultCode;
 import io.github.atengk.cloud.nacos.config.NacosConfigParser;
 import io.github.atengk.cloud.nacos.constant.ConfigFormat;
 import io.github.atengk.cloud.nacos.context.NacosContextBarrier;
+import io.github.atengk.cloud.nacos.event.NacosConnectionManager;
 import io.github.atengk.cloud.nacos.event.SafeConfigRefreshEvent;
+import io.github.atengk.cloud.nacos.event.SafeConfigRefreshFailureEvent;
 import io.github.atengk.cloud.nacos.filter.ZoneAffinityInstanceFilter;
 import io.github.atengk.cloud.nacos.lifecycle.NacosLifecycleStateMachine;
+import io.github.atengk.cloud.nacos.mask.ConfigMasker;
 import io.github.atengk.cloud.nacos.metadata.NacosMetadataProvider;
+import io.github.atengk.cloud.nacos.metadata.NacosTopologyResolver;
+import io.github.atengk.cloud.nacos.metrics.NacosMetricsManager;
 import io.github.atengk.cloud.nacos.properties.AtengNacosProperties;
 import io.github.atengk.cloud.nacos.refresh.NacosConfigRefreshEngine;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.core.env.Environment;
+import org.springframework.lang.Nullable;
 import org.springframework.util.Assert;
 import org.springframework.util.StringUtils;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -56,14 +67,19 @@ import java.util.stream.Collectors;
  *
  * <p>核心契约与设计规范：
  * 1. <b>对称运维操作</b>：提供对等完备的 {@code markOnline}/{@code markOffline}、
- *    {@code registerMetadata}/{@code removeMetadata} 以及配置中心 {@code getConfig}/{@code publishConfig}/{@code removeConfig} 等对称 API；
+ *    {@code registerInstance}/{@code deregisterInstance}（含批量）、
+ *    {@code registerMetadata}/{@code removeMetadata}（含批量、失败回滚与本地快照同步）
+ *    以及配置中心 {@code getConfig}/{@code getConfigSnapshot}/{@code publishConfig}/{@code publishConfigCas}/{@code removeConfig} 等对称 API；
  * 2. <b>空安全契约</b>：列表查询无匹配时保底返回空集合（绝不返回 {@code null}），
- *    单实例与单配置查询支持 {@link Optional}，彻底杜绝 NPE；
- * 3. <b>机房亲和路由</b>：集成 {@link ZoneAffinityInstanceFilter}，支持同机房优先与跨区平滑容灾降级；
+ *    单实例与单配置查询支持 {@link Optional} 与缺省值重载，彻底杜绝 NPE；
+ * 3. <b>机房亲和与加权随机选路</b>：集成 {@link ZoneAffinityInstanceFilter} 与 {@link NacosTopologyResolver}，
+ *    {@code selectOneHealthyInstance} 按实例动态权重执行加权随机选路；
  * 4. <b>动态权重响应与过载保护</b>：严格过滤权重 {@code <= 0.0} 节点，探测并透传集群过载保护阈值状态；
  * 5. <b>异常因果转译</b>：100% 拦截底层 {@link NacosException} 并转译为包含原始因果链的 {@link BusinessException}；
- * 6. <b>多格式强类型解析与发布预检</b>：支持泛型读取与反序列化，发布配置前进行语法 Fail-Fast 校验；
- * 7. <b>编程式受管订阅</b>：提供 {@code subscribeConfig} 高阶门面，内置链路追踪与异常屏障，容器关闭自动释放；
+ * 6. <b>多格式强类型解析与发布预检</b>：复用受管 {@link NacosConfigParser}，推送配置前执行单次语法与容量安全预检；
+ * 7. <b>单订阅串行最新优先编程式订阅</b>：依托 {@link NacosSubscriptionDispatcher} 消除高频乱序与 SDK 线程阻塞，
+ *    支持 {@code subscribeConfig}、{@code subscribeConfigOptional}、{@code subscribeInstances}（含 {@code healthyOnly} 与自定义 {@link Executor}），
+ *    异常自动联动 {@link SafeConfigRefreshFailureEvent} 与 {@link NacosMetricsManager}，容器关闭确定性释放；
  * 8. <b>离线平滑空转</b>：在 {@code discovery.enabled=false} 或未配置外部 Nacos 环境下安全空转，保障离线单测平滑。</p>
  *
  * @author Ateng
@@ -82,7 +98,18 @@ public class NacosTemplate implements DisposableBean {
     private final ObjectProvider<NacosLifecycleStateMachine> stateMachineProvider;
     private final ZoneAffinityInstanceFilter zoneAffinityFilter;
     private final NacosConfigParser configParser;
+    @Nullable
+    private final ObjectProvider<NacosConnectionManager> connectionManagerProvider;
+    @Nullable
+    private final ObjectProvider<NacosMetricsManager> metricsManagerProvider;
+    @Nullable
+    private final ApplicationEventPublisher eventPublisher;
+    @Nullable
+    private final Environment environment;
+    private final Executor defaultSubscriptionExecutor;
     private final Set<AutoCloseable> activeSubscriptions = ConcurrentHashMap.newKeySet();
+    private final AtomicBoolean namingConnectionScanned = new AtomicBoolean(false);
+    private final AtomicBoolean configConnectionScanned = new AtomicBoolean(false);
 
     public NacosTemplate(ObjectProvider<NacosServiceManager> serviceManagerProvider,
                          ObjectProvider<NacosDiscoveryProperties> discoveryPropertiesProvider,
@@ -90,7 +117,8 @@ public class NacosTemplate implements DisposableBean {
                          NacosMetadataProvider metadataProvider,
                          ObjectProvider<NacosLifecycleStateMachine> stateMachineProvider,
                          ZoneAffinityInstanceFilter zoneAffinityFilter) {
-        this(serviceManagerProvider, discoveryPropertiesProvider, null, null, properties, metadataProvider, stateMachineProvider, zoneAffinityFilter);
+        this(serviceManagerProvider, discoveryPropertiesProvider, null, null, properties, metadataProvider,
+                stateMachineProvider, zoneAffinityFilter, null, null, null, null, null, null);
     }
 
     public NacosTemplate(ObjectProvider<NacosServiceManager> serviceManagerProvider,
@@ -100,7 +128,8 @@ public class NacosTemplate implements DisposableBean {
                          NacosMetadataProvider metadataProvider,
                          ObjectProvider<NacosLifecycleStateMachine> stateMachineProvider,
                          ZoneAffinityInstanceFilter zoneAffinityFilter) {
-        this(serviceManagerProvider, discoveryPropertiesProvider, configManagerProvider, null, properties, metadataProvider, stateMachineProvider, zoneAffinityFilter);
+        this(serviceManagerProvider, discoveryPropertiesProvider, configManagerProvider, null, properties, metadataProvider,
+                stateMachineProvider, zoneAffinityFilter, null, null, null, null, null, null);
     }
 
     public NacosTemplate(ObjectProvider<NacosServiceManager> serviceManagerProvider,
@@ -111,6 +140,25 @@ public class NacosTemplate implements DisposableBean {
                          NacosMetadataProvider metadataProvider,
                          ObjectProvider<NacosLifecycleStateMachine> stateMachineProvider,
                          ZoneAffinityInstanceFilter zoneAffinityFilter) {
+        this(serviceManagerProvider, discoveryPropertiesProvider, configManagerProvider, refreshEngineProvider,
+                properties, metadataProvider, stateMachineProvider, zoneAffinityFilter,
+                null, null, null, null, null, null);
+    }
+
+    public NacosTemplate(ObjectProvider<NacosServiceManager> serviceManagerProvider,
+                         ObjectProvider<NacosDiscoveryProperties> discoveryPropertiesProvider,
+                         @Nullable ObjectProvider<NacosConfigManager> configManagerProvider,
+                         @Nullable ObjectProvider<NacosConfigRefreshEngine> refreshEngineProvider,
+                         AtengNacosProperties properties,
+                         @Nullable NacosMetadataProvider metadataProvider,
+                         @Nullable ObjectProvider<NacosLifecycleStateMachine> stateMachineProvider,
+                         @Nullable ZoneAffinityInstanceFilter zoneAffinityFilter,
+                         @Nullable NacosConfigParser configParser,
+                         @Nullable ObjectProvider<NacosConnectionManager> connectionManagerProvider,
+                         @Nullable ObjectProvider<NacosMetricsManager> metricsManagerProvider,
+                         @Nullable ApplicationEventPublisher eventPublisher,
+                         @Nullable Environment environment,
+                         @Nullable Executor defaultSubscriptionExecutor) {
         this.serviceManagerProvider = serviceManagerProvider;
         this.discoveryPropertiesProvider = discoveryPropertiesProvider;
         this.configManagerProvider = configManagerProvider;
@@ -119,7 +167,12 @@ public class NacosTemplate implements DisposableBean {
         this.metadataProvider = metadataProvider;
         this.stateMachineProvider = stateMachineProvider;
         this.zoneAffinityFilter = zoneAffinityFilter != null ? zoneAffinityFilter : new ZoneAffinityInstanceFilter();
-        this.configParser = new NacosConfigParser();
+        this.configParser = configParser != null ? configParser : new NacosConfigParser();
+        this.connectionManagerProvider = connectionManagerProvider;
+        this.metricsManagerProvider = metricsManagerProvider;
+        this.eventPublisher = eventPublisher;
+        this.environment = environment;
+        this.defaultSubscriptionExecutor = defaultSubscriptionExecutor != null ? defaultSubscriptionExecutor : Runnable::run;
     }
 
     // ==========================================
@@ -319,7 +372,7 @@ public class NacosTemplate implements DisposableBean {
     }
 
     /**
-     * 随机选择指定分组与集群列表下单个健康可用实例
+     * 按实例权重加权随机选择指定分组与集群列表下单个健康可用实例
      *
      * @param serviceName 服务名
      * @param groupName   分组名
@@ -331,8 +384,35 @@ public class NacosTemplate implements DisposableBean {
         if (healthy.isEmpty()) {
             return Optional.empty();
         }
-        int index = ThreadLocalRandom.current().nextInt(healthy.size());
-        return Optional.of(healthy.get(index));
+        if (healthy.size() == 1) {
+            return Optional.of(healthy.get(0));
+        }
+        return Optional.of(selectWeightedRandom(healthy));
+    }
+
+    private static Instance selectWeightedRandom(List<Instance> healthy) {
+        double totalWeight = 0.0;
+        for (Instance inst : healthy) {
+            double w = inst.getWeight();
+            if (Double.isFinite(w) && w > 0.0) {
+                totalWeight += w;
+            }
+        }
+        if (totalWeight <= 0.0 || !Double.isFinite(totalWeight)) {
+            return healthy.get(ThreadLocalRandom.current().nextInt(healthy.size()));
+        }
+        double randomPoint = ThreadLocalRandom.current().nextDouble(totalWeight);
+        double cumulative = 0.0;
+        for (Instance inst : healthy) {
+            double w = inst.getWeight();
+            if (Double.isFinite(w) && w > 0.0) {
+                cumulative += w;
+                if (randomPoint < cumulative) {
+                    return inst;
+                }
+            }
+        }
+        return healthy.get(healthy.size() - 1);
     }
 
     /**
@@ -409,10 +489,8 @@ public class NacosTemplate implements DisposableBean {
         if (healthyInstances.isEmpty()) {
             return Collections.emptyList();
         }
-        String currentZone = properties != null ? properties.getZone() : null;
-        if (!StringUtils.hasText(currentZone) && metadataProvider != null) {
-            currentZone = metadataProvider.getMetadata().get(ZoneAffinityInstanceFilter.METADATA_KEY_ZONE);
-        }
+        Map<String, String> meta = metadataProvider != null ? metadataProvider.getMetadata() : null;
+        String currentZone = NacosTopologyResolver.resolveEffectiveZone(meta, properties, environment);
         return zoneAffinityFilter.filter(healthyInstances, currentZone);
     }
 
@@ -484,7 +562,7 @@ public class NacosTemplate implements DisposableBean {
     }
 
     /**
-     * 编程式订阅指定分组与集群列表下服务的实例拓扑动态变更
+     * 编程式订阅指定分组与集群列表下服务的健康可路由实例拓扑动态变更（默认 {@code healthyOnly=true}）
      *
      * @param serviceName 服务名
      * @param groupName   分组名 (为 null 时使用默认组)
@@ -493,30 +571,76 @@ public class NacosTemplate implements DisposableBean {
      * @return 可自闭合的订阅句柄，调用 {@link AutoCloseable#close()} 即可注销监听
      */
     public AutoCloseable subscribeInstances(String serviceName, String groupName, List<String> clusters, Consumer<List<Instance>> listener) {
+        return subscribeInstances(serviceName, groupName, clusters, true, null, listener);
+    }
+
+    /**
+     * 编程式订阅指定分组与集群列表下服务的实例拓扑动态变更（支持选择仅健康可路由或全量实例观测）
+     *
+     * @param serviceName 服务名
+     * @param groupName   分组名 (为 null 时使用默认组)
+     * @param clusters    指定集群列表 (为 null 或空时监听全部集群)
+     * @param healthyOnly true 仅回调健康且权重 &gt; 0 的可路由实例（首帧与增量推送口径 100% 一致）；false 回调全量实例用于运维观测
+     * @param listener    实例拓扑变更回调消费函数
+     * @return 可自闭合的订阅句柄
+     */
+    public AutoCloseable subscribeInstances(String serviceName,
+                                            @Nullable String groupName,
+                                            @Nullable List<String> clusters,
+                                            boolean healthyOnly,
+                                            Consumer<List<Instance>> listener) {
+        return subscribeInstances(serviceName, groupName, clusters, healthyOnly, null, listener);
+    }
+
+    /**
+     * 编程式订阅指定分组与集群列表下服务的实例拓扑动态变更（支持自定义回调执行器与单订阅串行最新优先调度）
+     *
+     * @param serviceName 服务名
+     * @param groupName   分组名 (为 null 时使用默认组)
+     * @param clusters    指定集群列表 (为 null 或空时监听全部集群)
+     * @param healthyOnly true 仅回调健康可路由实例；false 回调全量实例
+     * @param executor    自定义异步回调执行器（为 null 时使用受管默认执行器）
+     * @param listener    实例拓扑变更回调消费函数
+     * @return 可自闭合的订阅句柄
+     */
+    public AutoCloseable subscribeInstances(String serviceName,
+                                            @Nullable String groupName,
+                                            @Nullable List<String> clusters,
+                                            boolean healthyOnly,
+                                            @Nullable Executor executor,
+                                            Consumer<List<Instance>> listener) {
         Assert.hasText(serviceName, "serviceName must not be blank");
         Assert.notNull(listener, "listener must not be null");
 
         if (!isDiscoveryAvailable()) {
             log.debug("Nacos discovery is not available. Skipping subscribeInstances for service '{}'", serviceName);
-            dispatchInstancesUpdate(Collections.emptyList(), listener, serviceName, groupName);
+            dispatchInstancesUpdate(Collections.emptyList(), listener, serviceName, groupName, false);
             return () -> {};
         }
 
         String targetGroup = resolveGroupName(groupName);
         List<String> targetClusters = normalizeClusters(clusters);
+        Executor effectiveExecutor = executor != null ? executor : defaultSubscriptionExecutor;
+        String subLabel = "instances:" + targetGroup + ":" + serviceName;
 
-        // 1. 尝试首次立即拉取并派发当前最新有效健康实例快照
-        deliverInitialInstances(serviceName, targetGroup, targetClusters, listener);
+        NacosSubscriptionDispatcher<List<Instance>> dispatcher = new NacosSubscriptionDispatcher<>(
+                subLabel,
+                effectiveExecutor,
+                delivery -> dispatchInstancesUpdate(
+                        delivery.payload(), listener, serviceName, targetGroup, delivery.isolatedContext()));
 
-        // 2. 构建具备三元上下文隔离与异常物理隔离屏障的原生 EventListener
+        // 1. 先注册底层监听器再拉取首帧快照，消除注册窗口漏事件；同时通过 healthyOnly 保持首帧与增量推送口径 100% 一致
         EventListener nacosListener = event -> {
+            if (dispatcher.isClosed()) {
+                return;
+            }
             if (event instanceof NamingEvent namingEvent) {
-                List<Instance> instances = namingEvent.getInstances();
-                dispatchInstancesUpdate(instances != null ? instances : Collections.emptyList(), listener, serviceName, targetGroup);
+                List<Instance> raw = namingEvent.getInstances();
+                List<Instance> normalized = normalizeSubscribedInstances(raw, healthyOnly);
+                dispatcher.submit(normalized, true);
             }
         };
 
-        // 3. 注册底层监听器
         executeWithExceptionTranslation("subscribeInstances", () -> {
             NamingService namingService = getNamingService();
             if (namingService != null) {
@@ -529,31 +653,60 @@ public class NacosTemplate implements DisposableBean {
             return null;
         });
 
-        // 4. 封装自闭合句柄并登记至活动订阅集合中受管
-        ManagedInstanceSubscription subscription = new ManagedInstanceSubscription(serviceName, targetGroup, targetClusters, nacosListener);
+        // 2. 封装自闭合句柄并登记至活动订阅集合受管（若首帧拉取前关闭句柄则立即阻断）
+        ManagedInstanceSubscription subscription =
+                new ManagedInstanceSubscription(serviceName, targetGroup, targetClusters, nacosListener, dispatcher);
         activeSubscriptions.add(subscription);
+
+        // 3. 通过 submitInitial 原子派发首帧快照：若期间已有增量推送到达，调度器在锁内直接丢弃迟到首帧，绝不反盖新状态
+        if (!dispatcher.isClosed()) {
+            deliverInitialInstances(serviceName, targetGroup, targetClusters, healthyOnly, dispatcher);
+        }
+
         return subscription;
     }
 
-    private void deliverInitialInstances(String serviceName, String targetGroup, List<String> clusters, Consumer<List<Instance>> listener) {
+    private List<Instance> normalizeSubscribedInstances(@Nullable List<Instance> raw, boolean healthyOnly) {
+        if (raw == null || raw.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return healthyOnly ? filterHealthyInstances(raw) : new ArrayList<>(raw);
+    }
+
+    private void deliverInitialInstances(String serviceName,
+                                         String targetGroup,
+                                         List<String> clusters,
+                                         boolean healthyOnly,
+                                         NacosSubscriptionDispatcher<List<Instance>> dispatcher) {
         try {
-            List<Instance> initialList = getHealthyInstances(serviceName, targetGroup, clusters);
-            dispatchInstancesUpdate(initialList, listener, serviceName, targetGroup);
+            List<Instance> initialList = healthyOnly
+                    ? getHealthyInstances(serviceName, targetGroup, clusters)
+                    : getAllInstances(serviceName, targetGroup, clusters);
+            dispatcher.submitInitial(initialList, false);
         } catch (Exception ex) {
             log.warn("Failed to fetch initial Nacos instances for service '{}', group '{}'", serviceName, targetGroup, ex);
-            dispatchInstancesUpdate(Collections.emptyList(), listener, serviceName, targetGroup);
+            dispatcher.submitInitial(Collections.emptyList(), false);
         }
     }
 
-    private void dispatchInstancesUpdate(List<Instance> instances, Consumer<List<Instance>> listener, String serviceName, String group) {
-        NacosContextBarrier.run(() -> {
+    private void dispatchInstancesUpdate(@Nullable List<Instance> instances,
+                                         Consumer<List<Instance>> listener,
+                                         String serviceName,
+                                         @Nullable String group,
+                                         boolean isolatedContext) {
+        Runnable task = () -> {
             try {
                 listener.accept(Collections.unmodifiableList(instances != null ? instances : Collections.emptyList()));
             } catch (Throwable t) {
                 log.error("Error processing dynamic Nacos instance subscription for service '{}', group '{}'",
                         serviceName, group, t);
             }
-        });
+        };
+        if (isolatedContext) {
+            NacosContextBarrier.runIsolated(task);
+        } else {
+            NacosContextBarrier.run(task);
+        }
     }
 
     private void unsubscribeInstances(String serviceName, String group, List<String> clusters, EventListener listener) {
@@ -594,6 +747,8 @@ public class NacosTemplate implements DisposableBean {
      * @return 服务名列表 (空安全保证)
      */
     public List<String> getServices(int pageNo, int pageSize, String groupName) {
+        Assert.isTrue(pageNo >= 1, "pageNo must be >= 1");
+        Assert.isTrue(pageSize >= 1, "pageSize must be >= 1");
         if (!isDiscoveryAvailable()) {
             return Collections.emptyList();
         }
@@ -683,6 +838,183 @@ public class NacosTemplate implements DisposableBean {
     // ==========================================
     // 2. 对称服务治理与运维 API (Symmetric)
     // ==========================================
+
+    /**
+     * 主动向 Nacos 注册服务实例（默认分组，适用于自定义/代理或边缘节点编程式注册）
+     *
+     * @param serviceName 服务名
+     * @param ip          实例 IP
+     * @param port        实例端口 (1~65535)
+     */
+    public void registerInstance(String serviceName, String ip, int port) {
+        registerInstance(serviceName, null, ip, port);
+    }
+
+    /**
+     * 主动向 Nacos 指定分组注册服务实例
+     *
+     * @param serviceName 服务名
+     * @param groupName   分组名（为 null 时使用默认组）
+     * @param ip          实例 IP
+     * @param port        实例端口 (1~65535)
+     */
+    public void registerInstance(String serviceName, @Nullable String groupName, String ip, int port) {
+        Assert.hasText(serviceName, "serviceName must not be blank");
+        Assert.hasText(ip, "ip must not be blank");
+        Assert.isTrue(port > 0 && port <= 65535, "port must be in range 1..65535");
+        Instance instance = new Instance();
+        instance.setIp(ip.trim());
+        instance.setPort(port);
+        instance.setServiceName(extractPureServiceName(serviceName));
+        String cluster = NacosTopologyResolver.resolveCluster(properties, environment);
+        instance.setClusterName(StringUtils.hasText(cluster) ? cluster : Constants.DEFAULT_CLUSTER_NAME);
+        registerInstance(serviceName, groupName, instance);
+    }
+
+    /**
+     * 主动向 Nacos 指定分组注册完整配置的服务实例对象
+     *
+     * @param serviceName 服务名
+     * @param groupName   分组名（为 null 时使用默认组）
+     * @param instance    完整实例描述对象
+     */
+    public void registerInstance(String serviceName, @Nullable String groupName, Instance instance) {
+        Assert.hasText(serviceName, "serviceName must not be blank");
+        Assert.notNull(instance, "instance must not be null");
+        Assert.hasText(instance.getIp(), "instance.ip must not be blank");
+        Assert.isTrue(instance.getPort() > 0 && instance.getPort() <= 65535, "instance.port must be in range 1..65535");
+        if (!isDiscoveryAvailable()) {
+            log.warn("Nacos discovery is disabled. Skipping registerInstance for '{}:{}'", instance.getIp(), instance.getPort());
+            return;
+        }
+        String pureServiceName = extractPureServiceName(serviceName);
+        String targetGroup = resolveGroupName(groupName);
+        executeWithExceptionTranslation("registerInstance", () -> {
+            NamingService namingService = getNamingService();
+            if (namingService != null) {
+                namingService.registerInstance(pureServiceName, targetGroup, instance);
+                log.info("Registered Nacos instance {}:{} into '{}:{}'",
+                        instance.getIp(), instance.getPort(), targetGroup, pureServiceName);
+            }
+            return null;
+        });
+    }
+
+    /**
+     * 主动从 Nacos 注销服务实例（默认分组，与 {@link #registerInstance(String, String, int)} 严格对称）
+     *
+     * @param serviceName 服务名
+     * @param ip          实例 IP
+     * @param port        实例端口 (1~65535)
+     */
+    public void deregisterInstance(String serviceName, String ip, int port) {
+        deregisterInstance(serviceName, null, ip, port);
+    }
+
+    /**
+     * 主动从 Nacos 指定分组注销服务实例
+     *
+     * @param serviceName 服务名
+     * @param groupName   分组名（为 null 时使用默认组）
+     * @param ip          实例 IP
+     * @param port        实例端口 (1~65535)
+     */
+    public void deregisterInstance(String serviceName, @Nullable String groupName, String ip, int port) {
+        Assert.hasText(serviceName, "serviceName must not be blank");
+        Assert.hasText(ip, "ip must not be blank");
+        Assert.isTrue(port > 0 && port <= 65535, "port must be in range 1..65535");
+        Instance instance = new Instance();
+        instance.setIp(ip.trim());
+        instance.setPort(port);
+        String cluster = NacosTopologyResolver.resolveCluster(properties, environment);
+        instance.setClusterName(StringUtils.hasText(cluster) ? cluster : Constants.DEFAULT_CLUSTER_NAME);
+        deregisterInstance(serviceName, groupName, instance);
+    }
+
+    /**
+     * 主动从 Nacos 指定分组注销实例对象
+     *
+     * @param serviceName 服务名
+     * @param groupName   分组名（为 null 时使用默认组）
+     * @param instance    待注销的实例描述对象
+     */
+    public void deregisterInstance(String serviceName, @Nullable String groupName, Instance instance) {
+        Assert.hasText(serviceName, "serviceName must not be blank");
+        Assert.notNull(instance, "instance must not be null");
+        Assert.hasText(instance.getIp(), "instance.ip must not be blank");
+        Assert.isTrue(instance.getPort() > 0 && instance.getPort() <= 65535, "instance.port must be in range 1..65535");
+        if (!isDiscoveryAvailable()) {
+            log.warn("Nacos discovery is disabled. Skipping deregisterInstance for '{}:{}'", instance.getIp(), instance.getPort());
+            return;
+        }
+        String pureServiceName = extractPureServiceName(serviceName);
+        String targetGroup = resolveGroupName(groupName);
+        executeWithExceptionTranslation("deregisterInstance", () -> {
+            NamingService namingService = getNamingService();
+            if (namingService != null) {
+                namingService.deregisterInstance(pureServiceName, targetGroup, instance);
+                log.info("Deregistered Nacos instance {}:{} from '{}:{}'",
+                        instance.getIp(), instance.getPort(), targetGroup, pureServiceName);
+            }
+            return null;
+        });
+    }
+
+    /**
+     * 批量向 Nacos 注册同服务下多个实例
+     *
+     * @param serviceName 服务名
+     * @param groupName   分组名（为 null 时使用默认组）
+     * @param instances   待注册的实例列表
+     */
+    public void batchRegisterInstances(String serviceName, @Nullable String groupName, List<Instance> instances) {
+        Assert.hasText(serviceName, "serviceName must not be blank");
+        if (instances == null || instances.isEmpty()) {
+            return;
+        }
+        if (!isDiscoveryAvailable()) {
+            log.warn("Nacos discovery is disabled. Skipping batchRegisterInstances for '{}'", serviceName);
+            return;
+        }
+        String pureServiceName = extractPureServiceName(serviceName);
+        String targetGroup = resolveGroupName(groupName);
+        executeWithExceptionTranslation("batchRegisterInstances", () -> {
+            NamingService namingService = getNamingService();
+            if (namingService != null) {
+                namingService.batchRegisterInstance(pureServiceName, targetGroup, instances);
+                log.info("Batch registered {} Nacos instance(s) into '{}:{}'", instances.size(), targetGroup, pureServiceName);
+            }
+            return null;
+        });
+    }
+
+    /**
+     * 批量从 Nacos 注销同服务下多个实例（与 {@link #batchRegisterInstances} 严格对称）
+     *
+     * @param serviceName 服务名
+     * @param groupName   分组名（为 null 时使用默认组）
+     * @param instances   待注销的实例列表
+     */
+    public void batchDeregisterInstances(String serviceName, @Nullable String groupName, List<Instance> instances) {
+        Assert.hasText(serviceName, "serviceName must not be blank");
+        if (instances == null || instances.isEmpty()) {
+            return;
+        }
+        if (!isDiscoveryAvailable()) {
+            log.warn("Nacos discovery is disabled. Skipping batchDeregisterInstances for '{}'", serviceName);
+            return;
+        }
+        String pureServiceName = extractPureServiceName(serviceName);
+        String targetGroup = resolveGroupName(groupName);
+        executeWithExceptionTranslation("batchDeregisterInstances", () -> {
+            NamingService namingService = getNamingService();
+            if (namingService != null) {
+                namingService.batchDeregisterInstance(pureServiceName, targetGroup, instances);
+                log.info("Batch deregistered {} Nacos instance(s) from '{}:{}'", instances.size(), targetGroup, pureServiceName);
+            }
+            return null;
+        });
+    }
 
     /**
      * 当前服务主动恢复上线（注册回 Nacos 并切换就绪探针为 UP）
@@ -866,44 +1198,128 @@ public class NacosTemplate implements DisposableBean {
     }
 
     /**
-     * 动态注册或更新当前服务实例的元数据
-     *
-     * <p>优先将元数据同步至本地缓存与配置属性，随后通过受管 {@link NamingService}
-     * 基于长连接 gRPC 协议推送至 Nacos 集群完成原子覆写，原生兼容 Nacos 1.x、2.x 及 3.x。</p>
+     * 动态注册或更新当前服务实例的单条元数据（含值非空校验、日志脱敏、远端失败回滚与本地 provider 同步）
      *
      * @param key   元数据键
-     * @param value 元数据值
+     * @param value 元数据值（不可为 null）
      */
     public void registerMetadata(String key, String value) {
-        if (!isDiscoveryAvailable() || !StringUtils.hasText(key)) {
+        if (!StringUtils.hasText(key)) {
             return;
         }
-        NacosDiscoveryProperties discoveryProperties = discoveryPropertiesProvider.getIfAvailable();
-        if (discoveryProperties != null) {
-            discoveryProperties.getMetadata().put(key, value);
+        Assert.notNull(value, "metadata value must not be null");
+        if (!isDiscoveryAvailable()) {
+            return;
         }
-        pushSelfInstanceMetadata(key, value, true);
+        registerMetadata(Collections.singletonMap(key.trim(), value));
     }
 
     /**
-     * 动态移除当前服务实例指定的元数据
+     * 动态批量注册或更新当前服务实例的元数据（单次 gRPC 原子推送；若远端推送失败自动回滚本地内存属性）
      *
-     * <p>从本地配置属性及 Nacos 注册中心当前实例元数据中移除指定键值，并基于 gRPC 协议推送更新。</p>
+     * @param entries 元数据键值对字典（非空值）
+     */
+    public void registerMetadata(Map<String, String> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return;
+        }
+        Map<String, String> sanitized = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : entries.entrySet()) {
+            if (StringUtils.hasText(entry.getKey())) {
+                Assert.notNull(entry.getValue(), "metadata value for key '" + entry.getKey() + "' must not be null");
+                sanitized.put(entry.getKey().trim(), entry.getValue());
+            }
+        }
+        if (sanitized.isEmpty() || !isDiscoveryAvailable()) {
+            return;
+        }
+
+        NacosDiscoveryProperties discoveryProperties = discoveryPropertiesProvider.getIfAvailable();
+        Map<String, String> previousValues = new LinkedHashMap<>();
+        if (discoveryProperties != null) {
+            if (discoveryProperties.getMetadata() == null) {
+                discoveryProperties.setMetadata(new LinkedHashMap<>());
+            }
+            for (Map.Entry<String, String> entry : sanitized.entrySet()) {
+                previousValues.put(entry.getKey(), discoveryProperties.getMetadata().put(entry.getKey(), entry.getValue()));
+            }
+        }
+
+        try {
+            pushSelfInstanceMetadataBatch(sanitized, Collections.emptyList());
+            if (metadataProvider != null) {
+                metadataProvider.updateMetadata(sanitized);
+            }
+        } catch (RuntimeException ex) {
+            // 远端 gRPC 推送失败：严格回滚本地 discoveryProperties 元数据，杜绝本地与 Nacos 注册表分裂
+            if (discoveryProperties != null && discoveryProperties.getMetadata() != null) {
+                for (Map.Entry<String, String> prev : previousValues.entrySet()) {
+                    if (prev.getValue() == null) {
+                        discoveryProperties.getMetadata().remove(prev.getKey());
+                    } else {
+                        discoveryProperties.getMetadata().put(prev.getKey(), prev.getValue());
+                    }
+                }
+            }
+            throw ex;
+        }
+    }
+
+    /**
+     * 动态移除当前服务实例指定的单条元数据（含远端失败回滚与本地 provider 同步）
      *
      * @param key 元数据键
      */
     public void removeMetadata(String key) {
-        if (!isDiscoveryAvailable() || !StringUtils.hasText(key)) {
+        if (!StringUtils.hasText(key) || !isDiscoveryAvailable()) {
             return;
         }
-        NacosDiscoveryProperties discoveryProperties = discoveryPropertiesProvider.getIfAvailable();
-        if (discoveryProperties != null) {
-            discoveryProperties.getMetadata().remove(key);
-        }
-        pushSelfInstanceMetadata(key, null, false);
+        removeMetadata(Collections.singletonList(key.trim()));
     }
 
-    private void pushSelfInstanceMetadata(String key, String value, boolean isAddition) {
+    /**
+     * 动态批量移除当前服务实例指定的元数据（单次 gRPC 原子推送；若远端推送失败自动回滚本地内存属性）
+     *
+     * @param keys 待移除的元数据键集合
+     */
+    public void removeMetadata(Collection<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        List<String> validKeys = keys.stream()
+                .filter(StringUtils::hasText)
+                .map(String::trim)
+                .distinct()
+                .collect(Collectors.toList());
+        if (validKeys.isEmpty() || !isDiscoveryAvailable()) {
+            return;
+        }
+
+        NacosDiscoveryProperties discoveryProperties = discoveryPropertiesProvider.getIfAvailable();
+        Map<String, String> removedValues = new LinkedHashMap<>();
+        if (discoveryProperties != null && discoveryProperties.getMetadata() != null) {
+            for (String key : validKeys) {
+                if (discoveryProperties.getMetadata().containsKey(key)) {
+                    removedValues.put(key, discoveryProperties.getMetadata().remove(key));
+                }
+            }
+        }
+
+        try {
+            pushSelfInstanceMetadataBatch(Collections.emptyMap(), validKeys);
+            if (metadataProvider != null) {
+                metadataProvider.removeMetadata(validKeys);
+            }
+        } catch (RuntimeException ex) {
+            // 远端 gRPC 推送失败：严格回滚已移除的本地元数据
+            if (discoveryProperties != null && discoveryProperties.getMetadata() != null) {
+                discoveryProperties.getMetadata().putAll(removedValues);
+            }
+            throw ex;
+        }
+    }
+
+    private void pushSelfInstanceMetadataBatch(Map<String, String> additions, Collection<String> removals) {
         NacosDiscoveryProperties discoveryProperties = discoveryPropertiesProvider.getIfAvailable();
         String serviceName = discoveryProperties != null ? extractPureServiceName(discoveryProperties.getService()) : null;
         String group = resolveGroupName(discoveryProperties != null ? discoveryProperties.getGroup() : null);
@@ -911,21 +1327,27 @@ public class NacosTemplate implements DisposableBean {
         int port = discoveryProperties != null ? discoveryProperties.getPort() : 0;
 
         if (StringUtils.hasText(serviceName) && StringUtils.hasText(ip) && port > 0) {
+            boolean isAddition = !additions.isEmpty();
             executeWithExceptionTranslation(isAddition ? "registerMetadata" : "removeMetadata", () -> {
                 NamingService namingService = getNamingService();
                 if (namingService != null) {
                     Instance instance = findOrCreateInstance(serviceName, group, ip, port);
                     instance.setServiceName(serviceName);
-                    if (isAddition) {
-                        instance.getMetadata().put(key, value);
-                    } else {
-                        instance.getMetadata().remove(key);
+                    if (!additions.isEmpty()) {
+                        instance.getMetadata().putAll(additions);
+                    }
+                    if (!removals.isEmpty()) {
+                        for (String key : removals) {
+                            instance.getMetadata().remove(key);
+                        }
                     }
                     namingService.registerInstance(serviceName, group, instance);
-                    if (isAddition) {
-                        log.info("Successfully registered metadata '{}'='{}' for current Nacos instance via gRPC", key, value);
-                    } else {
-                        log.info("Successfully removed metadata key '{}' for current Nacos instance via gRPC", key);
+                    if (!additions.isEmpty()) {
+                        log.info("Successfully registered metadata {} for current Nacos instance via gRPC",
+                                ConfigMasker.maskMap(additions));
+                    }
+                    if (!removals.isEmpty()) {
+                        log.info("Successfully removed metadata keys {} for current Nacos instance via gRPC", removals);
                     }
                 } else {
                     log.debug("NamingService unavailable in current context. Updated local metadata provider only.");
@@ -1021,7 +1443,11 @@ public class NacosTemplate implements DisposableBean {
             return null;
         }
         try {
-            return configManager.getConfigService();
+            ConfigService service = configManager.getConfigService();
+            if (service != null) {
+                triggerLazyConnectionScan(configConnectionScanned);
+            }
+            return service;
         } catch (Exception ex) {
             log.debug("Failed to acquire Nacos ConfigService: {}", ex.getMessage());
             return null;
@@ -1181,6 +1607,106 @@ public class NacosTemplate implements DisposableBean {
     public Optional<String> findConfig(String dataId, String groupName, Duration timeout) {
         String content = getConfig(dataId, groupName, timeout);
         return Optional.ofNullable(content);
+    }
+
+    /**
+     * 计算与 Nacos 服务端同口径的 UTF-8 小写 32 位十六进制 MD5 摘要（用于 CAS 乐观锁版本校验）
+     *
+     * @param content 配置文本内容
+     * @return 32 位小写 MD5 十六进制串（content 为 null 时返回空字符串）
+     */
+    public String computeConfigMd5(@Nullable String content) {
+        return ConfigSnapshot.computeMd5(content);
+    }
+
+    /**
+     * 获取默认分组下指定配置的原子快照（包含原始文本与对应 MD5 摘要，便于衔接 {@code publishConfigCas}）
+     *
+     * @param dataId 配置集唯一标识
+     * @return 配置快照对象（绝不返回 null；配置不存在或离线时 {@code content == null} 且 {@code md5 == ""}）
+     */
+    public ConfigSnapshot getConfigSnapshot(String dataId) {
+        return getConfigSnapshot(dataId, null, null);
+    }
+
+    /**
+     * 获取指定分组下配置的原子快照（包含原始文本与对应 MD5 摘要）
+     *
+     * @param dataId    配置集唯一标识
+     * @param groupName 分组名（为 null 时使用默认组）
+     * @return 配置快照对象（绝不返回 null）
+     */
+    public ConfigSnapshot getConfigSnapshot(String dataId, @Nullable String groupName) {
+        return getConfigSnapshot(dataId, groupName, null);
+    }
+
+    /**
+     * 获取指定分组与超时下配置的原子快照（包含原始文本与对应 MD5 摘要）
+     *
+     * @param dataId    配置集唯一标识
+     * @param groupName 分组名（为 null 时使用默认组）
+     * @param timeout   获取超时时间（为 null 时使用默认配置超时）
+     * @return 配置快照对象（绝不返回 null）
+     */
+    public ConfigSnapshot getConfigSnapshot(String dataId, @Nullable String groupName, @Nullable Duration timeout) {
+        Assert.hasText(dataId, "dataId must not be blank");
+        String targetGroup = resolveConfigGroup(groupName);
+        String content = getConfig(dataId, targetGroup, timeout);
+        return new ConfigSnapshot(dataId, targetGroup, content, ConfigSnapshot.computeMd5(content));
+    }
+
+    /**
+     * 读取默认分组下的文本配置；当配置不存在、为空白或离线时返回指定缺省值
+     *
+     * @param dataId       配置集唯一标识
+     * @param defaultValue 缺省值
+     * @return 远端文本或缺省值
+     */
+    public String getConfigOrDefault(String dataId, String defaultValue) {
+        return getConfigOrDefault(dataId, (String) null, defaultValue);
+    }
+
+    /**
+     * 读取指定分组下的文本配置；当配置不存在、为空白或离线时返回指定缺省值
+     *
+     * @param dataId       配置集唯一标识
+     * @param groupName    分组名（为 null 时使用默认组）
+     * @param defaultValue 缺省值
+     * @return 远端文本或缺省值
+     */
+    public String getConfigOrDefault(String dataId, @Nullable String groupName, String defaultValue) {
+        String value = getConfig(dataId, groupName);
+        return StringUtils.hasText(value) ? value : defaultValue;
+    }
+
+    /**
+     * 读取并反序列化默认分组下的强类型配置；不存在或离线时返回缺省对象
+     */
+    public <T> T getConfigOrDefault(String dataId, Class<T> targetType, T defaultValue) {
+        return getConfigOrDefault(dataId, null, targetType, defaultValue);
+    }
+
+    /**
+     * 读取并反序列化指定分组下的强类型配置；不存在或离线时返回缺省对象
+     */
+    public <T> T getConfigOrDefault(String dataId, @Nullable String groupName, Class<T> targetType, T defaultValue) {
+        T value = getConfig(dataId, groupName, targetType);
+        return value != null ? value : defaultValue;
+    }
+
+    /**
+     * 读取并反序列化默认分组下的复杂泛型配置；不存在或离线时返回缺省对象
+     */
+    public <T> T getConfigOrDefault(String dataId, TypeReference<T> typeReference, T defaultValue) {
+        return getConfigOrDefault(dataId, null, typeReference, defaultValue);
+    }
+
+    /**
+     * 读取并反序列化指定分组下的复杂泛型配置；不存在或离线时返回缺省对象
+     */
+    public <T> T getConfigOrDefault(String dataId, @Nullable String groupName, TypeReference<T> typeReference, T defaultValue) {
+        T value = getConfig(dataId, groupName, typeReference);
+        return value != null ? value : defaultValue;
     }
 
     /**
@@ -1473,8 +1999,8 @@ public class NacosTemplate implements DisposableBean {
         Assert.notNull(content, "content must not be null");
         ConfigFormat resolvedFormat = format != null ? format : ConfigFormat.fromDataId(dataId);
         String text = (content instanceof String str) ? str : configParser.serialize(content, resolvedFormat);
-        validateConfig(text, resolvedFormat);
-        return publishConfig(dataId, groupName, text, resolvedFormat.getValue());
+        // 统一单次语法预检，避免经 String 重载二次重复校验
+        return doPublishConfig(dataId, groupName, text, resolvedFormat.getValue(), resolvedFormat);
     }
 
     /**
@@ -1515,6 +2041,10 @@ public class NacosTemplate implements DisposableBean {
         ConfigFormat format = StringUtils.hasText(type)
                 ? ConfigFormat.fromType(type)
                 : ConfigFormat.fromDataId(dataId);
+        return doPublishConfig(dataId, groupName, content, type, format);
+    }
+
+    private boolean doPublishConfig(String dataId, @Nullable String groupName, String content, @Nullable String type, ConfigFormat format) {
         validateConfig(content, format);
         if (!isConfigAvailable()) {
             log.warn("Nacos config is not available. Skipping publishConfig for dataId '{}'", dataId);
@@ -1535,6 +2065,49 @@ public class NacosTemplate implements DisposableBean {
     }
 
     /**
+     * 基于 CAS 乐观锁并发安全发布默认分组配置
+     *
+     * @param dataId  配置集唯一标识
+     * @param content 待发布内容
+     * @param casMd5  期望的原配置 MD5 摘要
+     * @return 是否发布成功
+     */
+    public boolean publishConfigCas(String dataId, String content, String casMd5) {
+        return publishConfigCas(dataId, null, content, casMd5, (String) null);
+    }
+
+    /**
+     * 基于 CAS 乐观锁并发安全发布默认分组强类型配置对象
+     *
+     * @param dataId  配置集唯一标识
+     * @param content 待发布对象（POJO、Map 或字符串）
+     * @param casMd5  期望的原配置 MD5 摘要
+     * @param format  配置格式（为 null 时依据 Data ID 扩展名推断）
+     * @return 是否发布成功
+     */
+    public boolean publishConfigCas(String dataId, Object content, String casMd5, @Nullable ConfigFormat format) {
+        return publishConfigCas(dataId, null, content, casMd5, format);
+    }
+
+    /**
+     * 基于 CAS 乐观锁并发安全发布指定分组强类型配置对象
+     *
+     * @param dataId    配置集唯一标识
+     * @param groupName 分组名（为 null 时使用默认组）
+     * @param content   待发布对象（POJO、Map 或字符串）
+     * @param casMd5    期望的原配置 MD5 摘要
+     * @param format    配置格式（为 null 时依据 Data ID 扩展名推断）
+     * @return 是否发布成功
+     */
+    public boolean publishConfigCas(String dataId, @Nullable String groupName, Object content, String casMd5, @Nullable ConfigFormat format) {
+        Assert.hasText(dataId, "dataId must not be blank");
+        Assert.notNull(content, "content must not be null");
+        ConfigFormat resolvedFormat = format != null ? format : ConfigFormat.fromDataId(dataId);
+        String text = (content instanceof String str) ? str : configParser.serialize(content, resolvedFormat);
+        return doPublishConfigCas(dataId, groupName, text, casMd5, resolvedFormat.getValue(), resolvedFormat);
+    }
+
+    /**
      * 基于 CAS 乐观锁并发安全发布配置
      *
      * @param dataId    配置集唯一标识
@@ -1544,7 +2117,22 @@ public class NacosTemplate implements DisposableBean {
      * @return 是否发布成功
      */
     public boolean publishConfigCas(String dataId, String groupName, String content, String casMd5) {
-        return publishConfigCas(dataId, groupName, content, casMd5, null);
+        return publishConfigCas(dataId, groupName, content, casMd5, (String) null);
+    }
+
+    /**
+     * 基于 CAS 乐观锁并发安全发布指定格式枚举的配置文本
+     *
+     * @param dataId    配置集唯一标识
+     * @param groupName 分组名（为 null 时使用默认组）
+     * @param content   待发布内容
+     * @param casMd5    期望的原配置 MD5 摘要
+     * @param format    配置格式枚举
+     * @return 是否发布成功
+     */
+    public boolean publishConfigCas(String dataId, @Nullable String groupName, String content, String casMd5, @Nullable ConfigFormat format) {
+        ConfigFormat resolved = format != null ? format : ConfigFormat.fromDataId(dataId);
+        return doPublishConfigCas(dataId, groupName, content, casMd5, resolved.getValue(), resolved);
     }
 
     /**
@@ -1563,6 +2151,17 @@ public class NacosTemplate implements DisposableBean {
         ConfigFormat format = StringUtils.hasText(type)
                 ? ConfigFormat.fromType(type)
                 : ConfigFormat.fromDataId(dataId);
+        return doPublishConfigCas(dataId, groupName, content, casMd5, type, format);
+    }
+
+    private boolean doPublishConfigCas(String dataId,
+                                       @Nullable String groupName,
+                                       String content,
+                                       String casMd5,
+                                       @Nullable String type,
+                                       ConfigFormat format) {
+        Assert.hasText(dataId, "dataId must not be blank");
+        Assert.notNull(content, "content must not be null");
         validateConfig(content, format);
         if (!isConfigAvailable()) {
             log.warn("Nacos config is not available. Skipping publishConfigCas for dataId '{}'", dataId);
@@ -1722,11 +2321,33 @@ public class NacosTemplate implements DisposableBean {
      * @return 可自闭合的订阅句柄，调用 {@link AutoCloseable#close()} 即可注销监听
      */
     public <T> AutoCloseable subscribeConfig(String dataId, String groupName, ConfigFormat format, Class<T> targetType, Consumer<T> callback) {
+        return subscribeConfig(dataId, groupName, format, targetType, null, callback);
+    }
+
+    /**
+     * 编程式订阅指定 Data ID、分组与显式格式的动态配置变更（支持自定义异步执行器）
+     *
+     * @param dataId     配置集唯一标识
+     * @param groupName  配置分组名（为 null 时使用默认组）
+     * @param format     显式配置格式（为 null 时依据 dataId 扩展名推断）
+     * @param targetType 反序列化目标类型
+     * @param executor   自定义异步回调执行器（为 null 时使用受管默认执行器）
+     * @param callback   配置变更回调消费函数（配置被删除/清空时跳过，如需感知删除请使用 {@code subscribeConfigOptional}）
+     * @param <T>        配置对象泛型
+     * @return 可自闭合的订阅句柄
+     */
+    public <T> AutoCloseable subscribeConfig(String dataId,
+                                             @Nullable String groupName,
+                                             @Nullable ConfigFormat format,
+                                             Class<T> targetType,
+                                             @Nullable Executor executor,
+                                             Consumer<T> callback) {
         Assert.hasText(dataId, "dataId must not be blank");
         Assert.notNull(targetType, "targetType must not be null");
         Assert.notNull(callback, "callback must not be null");
-        return subscribeConfigInternal(dataId, groupName, format,
-                (rawContent, resolvedFormat) -> configParser.parse(rawContent, resolvedFormat, targetType), callback);
+        return subscribeConfigInternal(dataId, groupName, format, executor, false,
+                (rawContent, resolvedFormat) -> configParser.parse(rawContent, resolvedFormat, targetType),
+                opt -> opt.ifPresent(callback));
     }
 
     /**
@@ -1739,7 +2360,7 @@ public class NacosTemplate implements DisposableBean {
      * @return 可自闭合的订阅句柄，调用 {@link AutoCloseable#close()} 即可注销监听
      */
     public <T> AutoCloseable subscribeConfig(String dataId, TypeReference<T> typeReference, Consumer<T> callback) {
-        return subscribeConfig(dataId, null, null, typeReference, callback);
+        return subscribeConfig(dataId, null, null, typeReference, null, callback);
     }
 
     /**
@@ -1753,7 +2374,7 @@ public class NacosTemplate implements DisposableBean {
      * @return 可自闭合的订阅句柄，调用 {@link AutoCloseable#close()} 即可注销监听
      */
     public <T> AutoCloseable subscribeConfig(String dataId, String groupName, TypeReference<T> typeReference, Consumer<T> callback) {
-        return subscribeConfig(dataId, groupName, null, typeReference, callback);
+        return subscribeConfig(dataId, groupName, null, typeReference, null, callback);
     }
 
     /**
@@ -1769,28 +2390,129 @@ public class NacosTemplate implements DisposableBean {
      */
     public <T> AutoCloseable subscribeConfig(String dataId, String groupName, ConfigFormat format,
                                              TypeReference<T> typeReference, Consumer<T> callback) {
+        return subscribeConfig(dataId, groupName, format, typeReference, null, callback);
+    }
+
+    /**
+     * 编程式订阅指定 Data ID、分组与显式格式的复杂泛型动态配置变更（支持自定义异步执行器）
+     *
+     * @param dataId        配置集唯一标识
+     * @param groupName     配置分组名（为 null 时使用默认组）
+     * @param format        显式配置格式（为 null 时依据 dataId 扩展名推断）
+     * @param typeReference 复杂泛型引用
+     * @param executor      自定义异步回调执行器（为 null 时使用受管默认执行器）
+     * @param callback      配置变更回调消费函数
+     * @param <T>           配置泛型
+     * @return 可自闭合的订阅句柄
+     */
+    public <T> AutoCloseable subscribeConfig(String dataId,
+                                             @Nullable String groupName,
+                                             @Nullable ConfigFormat format,
+                                             TypeReference<T> typeReference,
+                                             @Nullable Executor executor,
+                                             Consumer<T> callback) {
         Assert.hasText(dataId, "dataId must not be blank");
         Assert.notNull(typeReference, "typeReference must not be null");
         Assert.notNull(callback, "callback must not be null");
-        return subscribeConfigInternal(dataId, groupName, format,
-                (rawContent, resolvedFormat) -> configParser.parse(rawContent, resolvedFormat, typeReference), callback);
+        return subscribeConfigInternal(dataId, groupName, format, executor, false,
+                (rawContent, resolvedFormat) -> configParser.parse(rawContent, resolvedFormat, typeReference),
+                opt -> opt.ifPresent(callback));
     }
 
-    private <T> AutoCloseable subscribeConfigInternal(String dataId, String groupName, ConfigFormat format,
+    /**
+     * 编程式订阅指定 Data ID 的配置变更（可感知配置删除/清空，空态时回调 {@link Optional#empty()}）
+     *
+     * @param dataId     配置集唯一标识
+     * @param targetType 反序列化目标类型
+     * @param callback   配置变更回调消费函数（配置被删除/清空时收到 {@code Optional.empty()}）
+     * @param <T>        配置对象泛型
+     * @return 可自闭合的订阅句柄
+     */
+    public <T> AutoCloseable subscribeConfigOptional(String dataId, Class<T> targetType, Consumer<Optional<T>> callback) {
+        return subscribeConfigOptional(dataId, null, null, targetType, null, callback);
+    }
+
+    /**
+     * 编程式订阅指定 Data ID 与分组的配置变更（可感知配置删除/清空）
+     */
+    public <T> AutoCloseable subscribeConfigOptional(String dataId,
+                                                     @Nullable String groupName,
+                                                     Class<T> targetType,
+                                                     Consumer<Optional<T>> callback) {
+        return subscribeConfigOptional(dataId, groupName, null, targetType, null, callback);
+    }
+
+    /**
+     * 编程式订阅指定 Data ID、分组、格式与执行器的配置变更（可感知配置删除/清空）
+     */
+    public <T> AutoCloseable subscribeConfigOptional(String dataId,
+                                                     @Nullable String groupName,
+                                                     @Nullable ConfigFormat format,
+                                                     Class<T> targetType,
+                                                     @Nullable Executor executor,
+                                                     Consumer<Optional<T>> callback) {
+        Assert.hasText(dataId, "dataId must not be blank");
+        Assert.notNull(targetType, "targetType must not be null");
+        Assert.notNull(callback, "callback must not be null");
+        return subscribeConfigInternal(dataId, groupName, format, executor, true,
+                (rawContent, resolvedFormat) -> configParser.parse(rawContent, resolvedFormat, targetType),
+                callback);
+    }
+
+    /**
+     * 编程式订阅指定 Data ID 的复杂泛型配置变更（可感知配置删除/清空）
+     */
+    public <T> AutoCloseable subscribeConfigOptional(String dataId, TypeReference<T> typeReference, Consumer<Optional<T>> callback) {
+        return subscribeConfigOptional(dataId, null, null, typeReference, null, callback);
+    }
+
+    /**
+     * 编程式订阅指定 Data ID、分组、格式与执行器的复杂泛型配置变更（可感知配置删除/清空）
+     */
+    public <T> AutoCloseable subscribeConfigOptional(String dataId,
+                                                     @Nullable String groupName,
+                                                     @Nullable ConfigFormat format,
+                                                     TypeReference<T> typeReference,
+                                                     @Nullable Executor executor,
+                                                     Consumer<Optional<T>> callback) {
+        Assert.hasText(dataId, "dataId must not be blank");
+        Assert.notNull(typeReference, "typeReference must not be null");
+        Assert.notNull(callback, "callback must not be null");
+        return subscribeConfigInternal(dataId, groupName, format, executor, true,
+                (rawContent, resolvedFormat) -> configParser.parse(rawContent, resolvedFormat, typeReference),
+                callback);
+    }
+
+    private <T> AutoCloseable subscribeConfigInternal(String dataId,
+                                                      @Nullable String groupName,
+                                                      @Nullable ConfigFormat format,
+                                                      @Nullable Executor customExecutor,
+                                                      boolean notifyOnEmpty,
                                                       BiFunction<String, ConfigFormat, T> parserFn,
-                                                      Consumer<T> callback) {
+                                                      Consumer<Optional<T>> callback) {
         if (!isConfigAvailable()) {
             log.debug("Nacos config is not available. Skipping subscribeConfig for dataId '{}'", dataId);
+            if (notifyOnEmpty) {
+                dispatchConfigDelivery(null, format != null ? format : ConfigFormat.fromDataId(dataId),
+                        true, false, parserFn, callback, dataId, resolveConfigGroup(groupName));
+            }
             return () -> {};
         }
 
         ConfigFormat resolvedFormat = format != null ? format : ConfigFormat.fromDataId(dataId);
         String targetGroup = resolveConfigGroup(groupName);
+        long timeoutMs = resolveConfigTimeout(null);
+        Executor effectiveExecutor = customExecutor != null ? customExecutor : defaultSubscriptionExecutor;
+        String subLabel = "config:" + targetGroup + ":" + dataId;
 
-        // 1. 尝试首次立即拉取并派发当前最新有效配置
-        deliverInitialConfig(dataId, targetGroup, resolvedFormat, parserFn, callback);
+        NacosSubscriptionDispatcher<String> dispatcher = new NacosSubscriptionDispatcher<>(
+                subLabel,
+                effectiveExecutor,
+                delivery -> dispatchConfigDelivery(
+                        delivery.payload(), resolvedFormat, notifyOnEmpty, delivery.isolatedContext(),
+                        parserFn, callback, dataId, targetGroup));
 
-        // 2. 构建具备三元上下文隔离与异常物理隔离屏障的原生监听器
+        // 1. 构建轻量非阻塞原生监听器：立即卸载至单订阅串行最新优先调度器，绝不阻塞 Nacos SDK 通知线程
         Listener listener = new Listener() {
             @Override
             public Executor getExecutor() {
@@ -1799,51 +2521,105 @@ public class NacosTemplate implements DisposableBean {
 
             @Override
             public void receiveConfigInfo(String configInfo) {
-                dispatchTypedConfigUpdate(configInfo, resolvedFormat, parserFn, callback, dataId, targetGroup);
+                if (dispatcher.isClosed()) {
+                    return;
+                }
+                dispatcher.submit(configInfo, true);
             }
         };
 
-        // 3. 注册底层监听器
-        addConfigListener(dataId, targetGroup, listener);
+        // 2. 原子拉取首帧并挂接监听器（ConfigService.getConfigAndSignListener），消除 getConfig -> addListener 窗口漏推
+        String initialContent = executeConfigWithExceptionTranslation("subscribeConfig", () -> {
+            ConfigService configService = getConfigService();
+            if (configService == null) {
+                return null;
+            }
+            return configService.getConfigAndSignListener(dataId, targetGroup, timeoutMs, listener);
+        });
 
-        // 4. 封装自闭合句柄并登记至活动订阅集合中受管
-        ManagedSubscription subscription = new ManagedSubscription(dataId, targetGroup, listener);
+        // 3. 封装自闭合句柄并登记至活动订阅集合受管
+        ManagedSubscription subscription = new ManagedSubscription(dataId, targetGroup, listener, dispatcher);
         activeSubscriptions.add(subscription);
+
+        // 4. 通过 submitInitial 原子派发首帧配置快照（若期间已收到增量推送，调度器锁内直接丢弃迟到首帧）
+        if (StringUtils.hasText(initialContent) || notifyOnEmpty) {
+            dispatcher.submitInitial(initialContent, false);
+        }
+
         return subscription;
     }
 
-    private <T> void deliverInitialConfig(String dataId, String targetGroup, ConfigFormat format,
-                                          BiFunction<String, ConfigFormat, T> parserFn, Consumer<T> callback) {
-        try {
-            String currentContent = getConfig(dataId, targetGroup);
-            dispatchTypedConfigUpdate(currentContent, format, parserFn, callback, dataId, targetGroup);
-        } catch (Exception ex) {
-            log.warn("Failed to fetch or parse initial Nacos config for dataId '{}', group '{}'", dataId, targetGroup, ex);
-        }
-    }
-
-    private <T> void dispatchTypedConfigUpdate(String configInfo, ConfigFormat format,
-                                               BiFunction<String, ConfigFormat, T> parserFn,
-                                               Consumer<T> callback, String dataId, String group) {
+    private <T> void dispatchConfigDelivery(@Nullable String configInfo,
+                                            ConfigFormat format,
+                                            boolean notifyOnEmpty,
+                                            boolean isolatedContext,
+                                            BiFunction<String, ConfigFormat, T> parserFn,
+                                            Consumer<Optional<T>> callback,
+                                            String dataId,
+                                            String group) {
         if (!StringUtils.hasText(configInfo)) {
-            log.warn("Nacos config content is empty or deleted for dataId '{}', group '{}'. Skipping typed callback invocation.",
-                    dataId, group);
+            if (!notifyOnEmpty) {
+                log.warn("Nacos config content is empty or deleted for dataId '{}', group '{}'. Skipping typed callback invocation.",
+                        dataId, group);
+                return;
+            }
+            executeInBarrier(isolatedContext, traceId -> {
+                long startMs = System.currentTimeMillis();
+                try {
+                    callback.accept(Optional.empty());
+                } catch (Throwable t) {
+                    handleSubscriptionCallbackFailure(dataId, group, traceId, System.currentTimeMillis() - startMs, t);
+                }
+                return null;
+            });
             return;
         }
-        NacosContextBarrier.run(() -> {
+
+        executeInBarrier(isolatedContext, traceId -> {
+            long startMs = System.currentTimeMillis();
             try {
                 T parsed = parserFn.apply(configInfo, format);
                 if (parsed != null) {
-                    callback.accept(parsed);
+                    callback.accept(Optional.of(parsed));
+                } else if (notifyOnEmpty) {
+                    callback.accept(Optional.empty());
                 } else {
                     log.warn("Nacos config parsed to null for dataId '{}', group '{}'. Skipping typed callback invocation.",
                             dataId, group);
                 }
             } catch (Throwable t) {
-                log.error("Error processing dynamic Nacos config subscription for dataId '{}', group '{}'",
-                        dataId, group, t);
+                handleSubscriptionCallbackFailure(dataId, group, traceId, System.currentTimeMillis() - startMs, t);
             }
+            return null;
         });
+    }
+
+    private <R> R executeInBarrier(boolean isolatedContext, java.util.function.Function<String, R> action) {
+        return isolatedContext
+                ? NacosContextBarrier.callIsolatedWithTrace(null, action)
+                : NacosContextBarrier.callWithTrace(action);
+    }
+
+    private void handleSubscriptionCallbackFailure(String dataId, String group, String traceId, long durationMs, Throwable t) {
+        String safeError = ConfigMasker.maskMessage(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+        log.error("Error processing dynamic Nacos config subscription for dataId '{}', group '{}' [traceId='{}']: {}",
+                dataId, group, traceId, safeError, t);
+        if (metricsManagerProvider != null) {
+            NacosMetricsManager metrics = metricsManagerProvider.getIfAvailable();
+            if (metrics != null) {
+                metrics.recordRefreshFailure(durationMs, safeError);
+            }
+        }
+        if (eventPublisher != null) {
+            try {
+                eventPublisher.publishEvent(new SafeConfigRefreshFailureEvent(
+                        this, dataId, group, Collections.emptySet(),
+                        "Dynamic config subscription callback failed: " + safeError, t, traceId));
+            } catch (Throwable publishEx) {
+                log.warn("Failed to publish SafeConfigRefreshFailureEvent for subscription dataId '{}': {}",
+                        dataId, publishEx.getMessage());
+            }
+        }
     }
 
     /**
@@ -1963,8 +2739,8 @@ public class NacosTemplate implements DisposableBean {
                     inst.setServiceName(pureServiceName);
                     inst.setIp(ip);
                     inst.setPort(port);
-                    inst.setClusterName(properties != null && StringUtils.hasText(properties.getCluster())
-                            ? properties.getCluster() : Constants.DEFAULT_CLUSTER_NAME);
+                    String resolvedCluster = NacosTopologyResolver.resolveCluster(properties, environment);
+                    inst.setClusterName(StringUtils.hasText(resolvedCluster) ? resolvedCluster : Constants.DEFAULT_CLUSTER_NAME);
                     inst.setEphemeral(true);
                     if (isCurrentInstance(ip, port) && discoveryProperties != null && discoveryProperties.getMetadata() != null) {
                         inst.setMetadata(new HashMap<>(discoveryProperties.getMetadata()));
@@ -1975,16 +2751,23 @@ public class NacosTemplate implements DisposableBean {
     }
 
     /**
-     * 判断当前 Nacos 服务发现客户端是否就绪可用
+     * 判断当前 Nacos 服务发现客户端是否就绪可用（同时校验总开关、Spring Cloud Discovery 开关与客户端实例）
      *
      * @return 若服务发现已就绪返回 true，否则返回 false
      */
     public boolean isDiscoveryAvailable() {
-        NacosServiceManager serviceManager = serviceManagerProvider.getIfAvailable();
+        if (properties != null && !properties.isEnabled()) {
+            return false;
+        }
+        if (environment != null && !environment.getProperty("spring.cloud.nacos.discovery.enabled", Boolean.class, true)) {
+            return false;
+        }
+        NacosServiceManager serviceManager = serviceManagerProvider != null ? serviceManagerProvider.getIfAvailable() : null;
         if (serviceManager == null) {
             return false;
         }
-        NacosDiscoveryProperties discoveryProperties = discoveryPropertiesProvider.getIfAvailable();
+        NacosDiscoveryProperties discoveryProperties = discoveryPropertiesProvider != null
+                ? discoveryPropertiesProvider.getIfAvailable() : null;
         if (discoveryProperties != null) {
             return StringUtils.hasText(discoveryProperties.getServerAddr());
         }
@@ -1996,7 +2779,8 @@ public class NacosTemplate implements DisposableBean {
     }
 
     private Properties resolveNacosProperties() {
-        NacosDiscoveryProperties discoveryProperties = discoveryPropertiesProvider.getIfAvailable();
+        NacosDiscoveryProperties discoveryProperties = discoveryPropertiesProvider != null
+                ? discoveryPropertiesProvider.getIfAvailable() : null;
         if (discoveryProperties == null) {
             return new Properties();
         }
@@ -2016,33 +2800,52 @@ public class NacosTemplate implements DisposableBean {
     }
 
     private NamingService getNamingService() {
-        NacosServiceManager serviceManager = serviceManagerProvider.getIfAvailable();
+        NacosServiceManager serviceManager = serviceManagerProvider != null ? serviceManagerProvider.getIfAvailable() : null;
         if (serviceManager == null) {
             return null;
         }
-        return serviceManager.getNamingService(resolveNacosProperties());
+        NamingService namingService = serviceManager.getNamingService();
+        if (namingService != null) {
+            triggerLazyConnectionScan(namingConnectionScanned);
+        }
+        return namingService;
     }
 
     private NamingMaintainService getNamingMaintainService() {
-        NacosServiceManager serviceManager = serviceManagerProvider.getIfAvailable();
+        NacosServiceManager serviceManager = serviceManagerProvider != null ? serviceManagerProvider.getIfAvailable() : null;
         if (serviceManager == null) {
             return null;
         }
         return serviceManager.getNamingMaintainService(resolveNacosProperties());
     }
 
+    private void triggerLazyConnectionScan(AtomicBoolean scannedFlag) {
+        if (connectionManagerProvider == null || !scannedFlag.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            NacosConnectionManager manager = connectionManagerProvider.getIfAvailable();
+            if (manager != null && !manager.isDestroyed()) {
+                manager.registerListeners();
+            }
+        } catch (Throwable ex) {
+            log.debug("Lazy NacosConnectionManager listener scan skipped: {}", ex.getMessage());
+        }
+    }
+
     private String resolveGroupName(String groupName) {
         if (StringUtils.hasText(groupName)) {
             return groupName;
         }
-        NacosDiscoveryProperties discoveryProperties = discoveryPropertiesProvider.getIfAvailable();
+        NacosDiscoveryProperties discoveryProperties = discoveryPropertiesProvider != null
+                ? discoveryPropertiesProvider.getIfAvailable() : null;
         return discoveryProperties != null && StringUtils.hasText(discoveryProperties.getGroup())
                 ? discoveryProperties.getGroup()
                 : Constants.DEFAULT_GROUP;
     }
 
     /**
-     * 容器关闭时统一受管自动释放所有未显式关闭的动态配置订阅，防御内存与监听句柄泄露
+     * 容器关闭时统一受管自动释放所有未显式关闭的动态配置与实例订阅，防御内存与监听句柄泄露
      */
     @Override
     public void destroy() {
@@ -2050,14 +2853,14 @@ public class NacosTemplate implements DisposableBean {
             try {
                 sub.close();
             } catch (Exception ex) {
-                log.warn("Error closing active Nacos config subscription on destroy", ex);
+                log.warn("Error closing active Nacos subscription on destroy", ex);
             }
         }
         activeSubscriptions.clear();
     }
 
     /**
-     * 获取当前处于活动受管状态的动态配置订阅数
+     * 获取当前处于活动受管状态的编程式订阅总数（配置订阅 + 实例订阅）
      *
      * @return 活动订阅数
      */
@@ -2078,17 +2881,23 @@ public class NacosTemplate implements DisposableBean {
         private final String dataId;
         private final String group;
         private final Listener listener;
+        private final NacosSubscriptionDispatcher<String> dispatcher;
         private final AtomicBoolean closed = new AtomicBoolean(false);
 
-        private ManagedSubscription(String dataId, String group, Listener listener) {
+        private ManagedSubscription(String dataId,
+                                    String group,
+                                    Listener listener,
+                                    NacosSubscriptionDispatcher<String> dispatcher) {
             this.dataId = dataId;
             this.group = group;
             this.listener = listener;
+            this.dispatcher = dispatcher;
         }
 
         @Override
         public void close() {
             if (closed.compareAndSet(false, true)) {
+                dispatcher.close();
                 activeSubscriptions.remove(this);
                 removeConfigListener(dataId, group, listener);
             }
@@ -2100,18 +2909,25 @@ public class NacosTemplate implements DisposableBean {
         private final String group;
         private final List<String> clusters;
         private final EventListener listener;
+        private final NacosSubscriptionDispatcher<List<Instance>> dispatcher;
         private final AtomicBoolean closed = new AtomicBoolean(false);
 
-        private ManagedInstanceSubscription(String serviceName, String group, List<String> clusters, EventListener listener) {
+        private ManagedInstanceSubscription(String serviceName,
+                                            String group,
+                                            List<String> clusters,
+                                            EventListener listener,
+                                            NacosSubscriptionDispatcher<List<Instance>> dispatcher) {
             this.serviceName = serviceName;
             this.group = group;
             this.clusters = clusters;
             this.listener = listener;
+            this.dispatcher = dispatcher;
         }
 
         @Override
         public void close() {
             if (closed.compareAndSet(false, true)) {
+                dispatcher.close();
                 activeSubscriptions.remove(this);
                 unsubscribeInstances(serviceName, group, clusters, listener);
             }

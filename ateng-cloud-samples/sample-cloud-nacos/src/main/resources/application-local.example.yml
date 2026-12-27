@@ -23,3 +23,8 @@ ateng:
   cloud:
     nacos:
       drain-timeout: 100ms
+      loadbalancer:
+        cache-ttl: 3s
+      health:
+        indicator-enabled: true
+        down-on-disconnected: false

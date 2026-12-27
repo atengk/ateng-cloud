@@ -3,10 +3,12 @@ package io.github.atengk.cloud.nacos.health;
 import com.alibaba.cloud.nacos.NacosConfigManager;
 import com.alibaba.cloud.nacos.NacosDiscoveryProperties;
 import com.alibaba.nacos.api.config.ConfigService;
+import io.github.atengk.boot.core.util.FileUtil;
 import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.cloud.nacos.constant.NacosConfigConstants;
-import io.github.atengk.cloud.nacos.metadata.DefaultNacosMetadataProvider;
+import io.github.atengk.cloud.nacos.mask.ConfigMasker;
 import io.github.atengk.cloud.nacos.metadata.NacosMetadataProvider;
+import io.github.atengk.cloud.nacos.metadata.NacosTopologyResolver;
 import io.github.atengk.cloud.nacos.metadata.NacosWarmupHelper;
 import io.github.atengk.cloud.nacos.metrics.NacosMetricsManager;
 import io.github.atengk.cloud.nacos.network.NacosNetworkAddressDetector;
@@ -26,7 +28,6 @@ import org.springframework.core.env.PropertySource;
 import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 
-import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -124,8 +125,16 @@ public class NacosHealthChecker implements SmartInitializingSingleton {
         // 1. K8s 停机排空安全时限对比预警（独立于配置中心开关，容器通用安全防卫）
         checkDrainTimeout();
 
-        // 2. 本地容灾快照磁盘可写性探针预检（独立于配置中心开关，容灾通用安全防卫）
-        boolean snapshotWritable = checkSnapshotDirectoryWritable();
+        // 2. 本地容灾快照磁盘可写性探针预检（当注册发现与配置中心双关离线时跳过目录创建，避免静默污染宿主机磁盘）
+        boolean discoveryEnabled = isDiscoveryEnabledInEnvironment();
+        boolean configEnabled = isConfigEnabledInEnvironment();
+        String snapshotDiskStatus;
+        if (!discoveryEnabled && !configEnabled) {
+            snapshotDiskStatus = "SKIPPED (Offline/Disabled)";
+        } else {
+            boolean snapshotWritable = checkActiveSnapshotDirectoriesWritable();
+            snapshotDiskStatus = snapshotWritable ? "HEALTHY (Writable)" : "WARN (Non-Writable)";
+        }
 
         // 3. 配置中心与属性源导入自检（受 checkOnStartup 配置项控制）
         boolean configCheckEnabled = properties.getConfig() == null || properties.getConfig().isCheckOnStartup();
@@ -135,33 +144,29 @@ public class NacosHealthChecker implements SmartInitializingSingleton {
         String defaultGroup = properties.getConfig() != null
                 ? properties.getConfig().getDefaultGroup() : "DEFAULT_GROUP";
 
-        // 4. 网卡绑定与宿主 IP 探测（防范多网卡与回环地址安全风险）
+        // 4. 网卡绑定与宿主 IP 探测（复用最近探测结果避免重复日志，覆盖 127.x.x.x 与 ::1 回环检测）
         NetworkAddressResult networkResult = detectNetworkAddress();
         if (networkResult != null && networkResult.isLoopback()) {
-            log.warn("[ateng-cloud-nacos] [高危安全告警] 检测到当前绑定的微服务注册 IP 为回环地址 (127.0.0.1)！"
+            log.warn("[ateng-cloud-nacos] [高危安全告警] 检测到当前绑定的微服务注册 IP 为回环地址 ({})！"
                     + "该节点将无法被其他微服务节点或网关跨主机寻址访问，仅推荐在单机离线自测环境下使用。"
-                    + "建议配置 ateng.cloud.nacos.network.preferred-networks 或 network-interface 显式指定内网物理网卡！");
+                    + "建议配置 ateng.cloud.nacos.network.preferred-networks 或 network-interface 显式指定内网物理网卡！",
+                    networkResult.getIp());
         }
 
-        // 5. 元数据与预热状态采集
+        // 5. 元数据、统一拓扑解析与预热状态采集
         String serviceName = environment != null
                 ? environment.getProperty("spring.application.name", "unknown") : "unknown";
 
         NacosMetadataProvider metaProvider = metadataProvider != null ? metadataProvider.getIfAvailable() : null;
         Map<String, String> sortedMeta = resolveMetadataSnapshot();
+        Map<String, String> maskedMeta = ConfigMasker.maskMap(sortedMeta);
 
-        String zone = sortedMeta.get(DefaultNacosMetadataProvider.KEY_ZONE);
-        if (!StringUtils.hasText(zone)) {
-            zone = properties.getZone();
-        }
-        String cluster = sortedMeta.get(DefaultNacosMetadataProvider.KEY_CLUSTER);
-        if (!StringUtils.hasText(cluster)) {
-            cluster = properties.getCluster();
-        }
+        String zone = NacosTopologyResolver.resolveEffectiveZone(sortedMeta, properties, environment);
+        String cluster = NacosTopologyResolver.resolveEffectiveCluster(sortedMeta, properties, environment);
 
         NacosWarmupHelper.WarmupStatus warmup = NacosWarmupHelper.calculateWarmupStatus(metaProvider, properties);
 
-        // 6. 格式化输出全景就绪自检报告
+        // 6. 格式化输出全景就绪自检报告（敏感元数据严格脱敏，时长人类可读格式化）
         StringBuilder sb = new StringBuilder("\n");
         sb.append("=================== [ateng-cloud-nacos 全景健康就绪诊断报告] ===================\n");
         sb.append(String.format(" 应用标识 (Application)    : %s\n", serviceName));
@@ -176,9 +181,8 @@ public class NacosHealthChecker implements SmartInitializingSingleton {
                 StringUtils.hasText(zone) ? zone : "N/A",
                 StringUtils.hasText(cluster) ? cluster : "DEFAULT"));
         sb.append(String.format(" 优雅停机 (DrainTimeout)  : %s\n",
-                properties.getDrainTimeout() != null ? properties.getDrainTimeout() : "10s"));
-        sb.append(String.format(" 容灾快照 (SnapshotDisk)  : %s\n",
-                snapshotWritable ? "HEALTHY (Writable)" : "WARN (Non-Writable)"));
+                formatDurationReadable(properties.getDrainTimeout())));
+        sb.append(String.format(" 容灾快照 (SnapshotDisk)  : %s\n", snapshotDiskStatus));
         sb.append(String.format(" 启动预热 (WarmupStatus)  : Duration=%s, Remaining=%ds, Completed=%s\n",
                 warmup.warmupDuration(), warmup.warmupRemainingSeconds(), warmup.warmupCompleted()));
         sb.append(String.format(" 动态配置 (ConfigSources) : %s (Active: %d, DefaultGroup: %s)\n",
@@ -187,10 +191,37 @@ public class NacosHealthChecker implements SmartInitializingSingleton {
         if (!activeNacosSources.isEmpty()) {
             sb.append(String.format(" 已激活配置源列表         : %s\n", activeNacosSources));
         }
-        sb.append(String.format(" 实例元数据拓扑 (Metadata): %s\n", sortedMeta));
+        sb.append(String.format(" 实例元数据拓扑 (Metadata): %s\n", maskedMeta));
         sb.append("================================================================================");
 
         log.info(sb.toString());
+    }
+
+    /**
+     * 将 {@link Duration} 格式化为简洁可读时长字符串（如 {@code 10s}、{@code 150ms}、{@code 1m30s}）
+     */
+    public static String formatDurationReadable(@Nullable Duration duration) {
+        if (duration == null) {
+            return "10s";
+        }
+        long millis = duration.toMillis();
+        if (millis == 0L) {
+            return "0s";
+        }
+        if (Math.abs(millis) < 1000L) {
+            return millis + "ms";
+        }
+        long totalSeconds = millis / 1000L;
+        long remainMs = Math.abs(millis % 1000L);
+        if (remainMs != 0L) {
+            return millis + "ms";
+        }
+        long minutes = totalSeconds / 60L;
+        long seconds = Math.abs(totalSeconds % 60L);
+        if (minutes > 0L) {
+            return seconds == 0L ? (minutes + "m") : (minutes + "m" + seconds + "s");
+        }
+        return totalSeconds + "s";
     }
 
     /**
@@ -204,26 +235,35 @@ public class NacosHealthChecker implements SmartInitializingSingleton {
         NacosNetworkAddressDetector detector = networkAddressDetectorProvider != null
                 ? networkAddressDetectorProvider.getIfAvailable() : null;
 
-        // 1. 若 discoveryProperties 已配置具体 IP
+        // 1. 若 discoveryProperties 已配置具体 IP（覆盖 127.x.x.x 与 ::1 全口径回环识别）
         if (discoveryProperties != null && StringUtils.hasText(discoveryProperties.getIp())) {
             String ip = discoveryProperties.getIp().trim();
-            boolean isLoopback = "127.0.0.1".equals(ip) || "localhost".equalsIgnoreCase(ip);
+            boolean isLoopback = NacosNetworkAddressDetector.isLoopbackAddress(ip);
             String iface = "configured";
-            if (detector != null && properties != null) {
-                try {
-                    NetworkAddressResult detected = detector.detect(properties.getNetwork());
-                    if (detected != null && ip.equals(detected.getIp())) {
-                        iface = detected.getNetworkInterface();
+            if (detector != null) {
+                NetworkAddressResult cached = detector.getLastDetectedResult();
+                if (cached != null && ip.equals(cached.getIp())) {
+                    iface = cached.getNetworkInterface();
+                } else if (properties != null) {
+                    try {
+                        NetworkAddressResult detected = detector.detect(properties.getNetwork());
+                        if (detected != null && ip.equals(detected.getIp())) {
+                            iface = detected.getNetworkInterface();
+                        }
+                    } catch (Exception ex) {
+                        log.debug("Failed to detect network interface for configured IP {}: {}", ip, ex.getMessage());
                     }
-                } catch (Exception ex) {
-                    log.debug("Failed to detect network interface for configured IP {}: {}", ip, ex.getMessage());
                 }
             }
             return new NetworkAddressResult(ip, iface, isLoopback);
         }
 
-        // 2. 若存在 detector 则主动检测
+        // 2. 若存在 detector 则优先复用缓存结果，无缓存时主动探测
         if (detector != null) {
+            NetworkAddressResult cached = detector.getLastDetectedResult();
+            if (cached != null) {
+                return cached;
+            }
             try {
                 AtengNacosProperties.NetworkProperties netProps = properties != null ? properties.getNetwork() : null;
                 return detector.detect(netProps);
@@ -277,11 +317,24 @@ public class NacosHealthChecker implements SmartInitializingSingleton {
     }
 
     /**
-     * 解析 Nacos 客户端本地容灾快照基础存储路径
+     * 解析 Nacos 客户端配置中心本地容灾快照存储路径（经由 {@link FileUtil#cleanPath} 跨宿主安全清洗）
      *
-     * @return 快照配置目录抽象路径
+     * @return 配置快照目录抽象路径
      */
     public Path resolveSnapshotDirectory() {
+        return resolveSnapshotBasePath().resolve("nacos").resolve("config");
+    }
+
+    /**
+     * 解析 Nacos 客户端服务发现本地容灾缓存存储路径（经由 {@link FileUtil#cleanPath} 跨宿主安全清洗）
+     *
+     * @return 服务发现快照目录抽象路径
+     */
+    public Path resolveNamingSnapshotDirectory() {
+        return resolveSnapshotBasePath().resolve("nacos").resolve("naming");
+    }
+
+    private Path resolveSnapshotBasePath() {
         String snapshotBasePath = System.getProperty("JM.SNAPSHOT.PATH");
         if (!StringUtils.hasText(snapshotBasePath)) {
             snapshotBasePath = System.getProperty("user.home");
@@ -289,7 +342,44 @@ public class NacosHealthChecker implements SmartInitializingSingleton {
         if (!StringUtils.hasText(snapshotBasePath)) {
             snapshotBasePath = ".";
         }
-        return Paths.get(snapshotBasePath, "nacos", "config");
+        try {
+            return Paths.get(FileUtil.cleanPath(snapshotBasePath));
+        } catch (IllegalArgumentException ex) {
+            log.warn("[ateng-cloud-nacos] 本地快照基准路径清洗失败 ({})，回退当前目录: {}", snapshotBasePath, ex.getMessage());
+            return Paths.get(".");
+        }
+    }
+
+    /**
+     * 根据当前启用的模块按需探测 config 与 naming 本地容灾快照目录可写性；
+     * 若注册发现与配置中心均已关闭则安全跳过，绝不静默创建宿主机目录。
+     *
+     * @return 所有已启用模块对应的快照目录均真实可写时返回 true
+     */
+    public boolean checkActiveSnapshotDirectoriesWritable() {
+        boolean discoveryEnabled = isDiscoveryEnabledInEnvironment();
+        boolean configEnabled = isConfigEnabledInEnvironment();
+        if (!discoveryEnabled && !configEnabled) {
+            return true;
+        }
+        boolean allWritable = true;
+        if (configEnabled) {
+            allWritable &= checkSnapshotDirectoryWritable(resolveSnapshotDirectory());
+        }
+        if (discoveryEnabled) {
+            allWritable &= checkSnapshotDirectoryWritable(resolveNamingSnapshotDirectory());
+        }
+        return allWritable;
+    }
+
+    private boolean isDiscoveryEnabledInEnvironment() {
+        return environment == null
+                || environment.getProperty("spring.cloud.nacos.discovery.enabled", Boolean.class, true);
+    }
+
+    private boolean isConfigEnabledInEnvironment() {
+        return environment == null
+                || environment.getProperty("spring.cloud.nacos.config.enabled", Boolean.class, true);
     }
 
     /**
@@ -434,7 +524,10 @@ public class NacosHealthChecker implements SmartInitializingSingleton {
                     if (StringUtils.hasText(namingStatus) && !"UNKNOWN".equalsIgnoreCase(namingStatus)) {
                         return namingStatus;
                     }
-                    return "UP";
+                    // 当 NamingService 返回 UNKNOWN 时严禁伪造为 UP，如实反映未知或继续回退探查
+                    if (!template.isConfigAvailable()) {
+                        return "UNKNOWN";
+                    }
                 }
             }
         } catch (Exception ex) {

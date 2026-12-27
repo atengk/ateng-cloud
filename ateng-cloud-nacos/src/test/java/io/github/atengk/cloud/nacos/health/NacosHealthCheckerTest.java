@@ -365,4 +365,64 @@ class NacosHealthCheckerTest {
         verify(checker, times(2)).detectConfigImportDirective();
         verify(checker, times(2)).detectActiveNacosPropertySources();
     }
+
+    @Test
+    @DisplayName("双关离线不创建快照目录、UNKNOWN 不伪造为 UP、可读时长格式化与 IPv6/127.x 回环识别")
+    void testHardenedHealthCheckerSafeguards(@TempDir Path tempDir) {
+        AtengNacosProperties properties = new AtengNacosProperties();
+        MockEnvironment offlineEnv = new MockEnvironment();
+        offlineEnv.setProperty("spring.cloud.nacos.discovery.enabled", "false");
+        offlineEnv.setProperty("spring.cloud.nacos.config.enabled", "false");
+
+        String oldSnapshotPath = System.getProperty("JM.SNAPSHOT.PATH");
+        Path isolatedBase = tempDir.resolve("never-created-root");
+        System.setProperty("JM.SNAPSHOT.PATH", isolatedBase.toString());
+        try {
+            StaticListableBeanFactory bf = new StaticListableBeanFactory();
+            NacosHealthChecker offlineChecker = new NacosHealthChecker(
+                    properties, offlineEnv, bf.getBeanProvider(NacosConfigManager.class));
+            assertThat(offlineChecker.checkActiveSnapshotDirectoriesWritable()).isTrue();
+            offlineChecker.checkAndLogStatus();
+            assertThat(isolatedBase).doesNotExist();
+        } finally {
+            if (oldSnapshotPath == null) {
+                System.clearProperty("JM.SNAPSHOT.PATH");
+            } else {
+                System.setProperty("JM.SNAPSHOT.PATH", oldSnapshotPath);
+            }
+        }
+
+        // NamingService 返回 UNKNOWN 时严禁伪造为 UP
+        io.github.atengk.cloud.nacos.template.NacosTemplate template =
+                mock(io.github.atengk.cloud.nacos.template.NacosTemplate.class);
+        when(template.isConfigAvailable()).thenReturn(false);
+        when(template.isDiscoveryAvailable()).thenReturn(true);
+        when(template.getNamingServerStatus()).thenReturn("UNKNOWN");
+        StaticListableBeanFactory templateFactory = new StaticListableBeanFactory();
+        templateFactory.addBean("template", template);
+        NacosHealthChecker unknownChecker = new NacosHealthChecker(
+                properties, new MockEnvironment(),
+                templateFactory.getBeanProvider(NacosConfigManager.class),
+                null,
+                templateFactory.getBeanProvider(io.github.atengk.cloud.nacos.template.NacosTemplate.class),
+                null);
+        assertThat(unknownChecker.detectServerStatus()).isEqualTo("UNKNOWN");
+
+        // 时长人类可读格式化
+        assertThat(NacosHealthChecker.formatDurationReadable(Duration.ofMillis(100))).isEqualTo("100ms");
+        assertThat(NacosHealthChecker.formatDurationReadable(Duration.ofSeconds(10))).isEqualTo("10s");
+        assertThat(NacosHealthChecker.formatDurationReadable(Duration.ofSeconds(90))).isEqualTo("1m30s");
+
+        // 全口径回环识别（127.0.1.1 / ::1）
+        NacosDiscoveryProperties ipv6Loopback = new NacosDiscoveryProperties();
+        ipv6Loopback.setIp("::1");
+        StaticListableBeanFactory ipv6Bf = new StaticListableBeanFactory();
+        ipv6Bf.addBean("dp", ipv6Loopback);
+        NacosHealthChecker ipv6Checker = new NacosHealthChecker(
+                properties, new MockEnvironment(),
+                ipv6Bf.getBeanProvider(NacosConfigManager.class),
+                null, null, null, null,
+                ipv6Bf.getBeanProvider(NacosDiscoveryProperties.class));
+        assertThat(ipv6Checker.detectNetworkAddress().isLoopback()).isTrue();
+    }
 }

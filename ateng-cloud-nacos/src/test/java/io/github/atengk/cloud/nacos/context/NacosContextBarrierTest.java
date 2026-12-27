@@ -1,5 +1,7 @@
 package io.github.atengk.cloud.nacos.context;
 
+import io.github.atengk.boot.core.context.AsyncContext;
+import io.github.atengk.boot.core.context.AsyncContextSnapshotProvider;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import org.junit.jupiter.api.AfterEach;
@@ -7,6 +9,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -113,5 +116,93 @@ class NacosContextBarrierTest {
         String reusedTrace = NacosContextBarrier.callWithTrace(traceId -> traceId);
         assertThat(reusedTrace).isEqualTo("existing-trace-xyz");
         assertThat(MDC.get(NacosContextBarrier.MDC_TRACE_ID_KEY)).isEqualTo("existing-trace-xyz");
+    }
+
+    @Test
+    @DisplayName("异步洁净隔离模式 runIsolated：清空原线程用户/租户/MDC 后注入独立 traceId，出口无损还原原线程现场")
+    void testRunIsolatedClearsCallerIdentityAndRestoresOnExit() {
+        MDC.put(NacosContextBarrier.MDC_TRACE_ID_KEY, "origin-trace-1");
+        MDC.put("bizKey", "bizVal");
+        UserContextHolder.setUserId("origin-user-1");
+        TenantContextHolder.setTenantId("origin-tenant-1");
+        TenantContextHolder.setIgnoreTenant(true);
+
+        AtomicReference<String> isolatedTrace = new AtomicReference<>();
+        NacosContextBarrier.runIsolated(() -> {
+            isolatedTrace.set(MDC.get(NacosContextBarrier.MDC_TRACE_ID_KEY));
+            assertThat(MDC.get("bizKey")).isNull();
+            assertThat(UserContextHolder.getUserId()).isNull();
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+            assertThat(TenantContextHolder.isIgnoreTenant()).isFalse();
+
+            // 回调内制造污染
+            UserContextHolder.setUserId("dirty-async-user");
+            TenantContextHolder.setTenantId("dirty-async-tenant");
+            MDC.put("extra", "leak");
+        });
+
+        assertThat(isolatedTrace.get()).isNotBlank().isNotEqualTo("origin-trace-1");
+        assertThat(MDC.get(NacosContextBarrier.MDC_TRACE_ID_KEY)).isEqualTo("origin-trace-1");
+        assertThat(MDC.get("bizKey")).isEqualTo("bizVal");
+        assertThat(MDC.get("extra")).isNull();
+        assertThat(UserContextHolder.getUserId()).isEqualTo("origin-user-1");
+        assertThat(TenantContextHolder.getTenantId()).isEqualTo("origin-tenant-1");
+        assertThat(TenantContextHolder.isIgnoreTenant()).isTrue();
+    }
+
+    @Test
+    @DisplayName("底座 AsyncContext.capturePrevious 集成：扩展 SPI 遵循纯净快照捕获且无默认值回退污染")
+    void testAsyncContextSpiCapturePreviousNoFallbackPollution() {
+        ThreadLocal<String> extHolder = new ThreadLocal<>();
+        AtomicInteger captureFallbackCount = new AtomicInteger();
+        AtomicInteger capturePreviousCount = new AtomicInteger();
+        AsyncContextSnapshotProvider provider = new AsyncContextSnapshotProvider() {
+            @Override
+            public Object capture() {
+                captureFallbackCount.incrementAndGet();
+                return extHolder.get() != null ? extHolder.get() : "FALLBACK_DEFAULT";
+            }
+
+            @Override
+            public Object capturePrevious() {
+                capturePreviousCount.incrementAndGet();
+                return extHolder.get();
+            }
+
+            @Override
+            public void apply(Object snapshot) {
+                if (snapshot == null) {
+                    extHolder.remove();
+                } else {
+                    extHolder.set((String) snapshot);
+                }
+            }
+
+            @Override
+            public void restore(Object snapshot) {
+                apply(snapshot);
+            }
+        };
+
+        AsyncContext.registerSnapshotProvider(provider);
+        try {
+            extHolder.remove();
+            NacosContextBarrier.run(() -> extHolder.set("temp-inside-callback"));
+            assertThat(captureFallbackCount.get()).isZero();
+            assertThat(capturePreviousCount.get()).isGreaterThanOrEqualTo(1);
+            // 出口必须干净移除，而不是回退污染成 FALLBACK_DEFAULT
+            assertThat(extHolder.get()).isNull();
+
+            // runIsolated 入口同样清空扩展维度（如灰度染色/XID），出口无损还原
+            extHolder.set("caller-gray-tag");
+            NacosContextBarrier.runIsolated(() -> {
+                assertThat(extHolder.get()).isNull();
+                extHolder.set("polluted-in-isolated");
+            });
+            assertThat(extHolder.get()).isEqualTo("caller-gray-tag");
+        } finally {
+            AsyncContext.unregisterSnapshotProvider(provider);
+            extHolder.remove();
+        }
     }
 }

@@ -1,6 +1,7 @@
 package io.github.atengk.cloud.nacos.loadbalancer;
 
 import io.github.atengk.cloud.nacos.metadata.DefaultNacosMetadataProvider;
+import io.github.atengk.cloud.nacos.metadata.NacosTopologyResolver;
 import io.github.atengk.cloud.nacos.properties.AtengNacosProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -131,11 +132,12 @@ public class ZonePreferenceServiceInstanceListSupplier extends DelegatingService
                     }
                     Map<String, String> meta = inst.getMetadata();
                     if (meta != null) {
-                        // 检查 Nacos 动态权重（0.0 视为流量隔离下线）
+                        // 检查 Nacos 动态权重（0.0、负数及 NaN/Infinite 均视为流量隔离下线）
                         String weightStr = meta.get("nacos.weight");
                         if (StringUtils.hasText(weightStr)) {
                             try {
-                                if (Double.parseDouble(weightStr) <= 0.0) {
+                                double weight = Double.parseDouble(weightStr.trim());
+                                if (!Double.isFinite(weight) || weight <= 0.0) {
                                     return false;
                                 }
                             } catch (NumberFormatException ignored) {
@@ -153,30 +155,14 @@ public class ZonePreferenceServiceInstanceListSupplier extends DelegatingService
     }
 
     /**
-     * 解析当前节点的目标机房区域标识
+     * 按统一拓扑优先级链解析当前节点的目标机房区域标识
      */
     public String resolveTargetZone() {
-        if (properties != null) {
-            if (StringUtils.hasText(properties.getZone())) {
-                return properties.getZone();
-            }
-            if (properties.getMetadata() != null && StringUtils.hasText(properties.getMetadata().getZone())) {
-                return properties.getMetadata().getZone();
-            }
+        String resolved = NacosTopologyResolver.resolveZone(properties, environment);
+        if (StringUtils.hasText(resolved)) {
+            return resolved;
         }
         if (environment != null) {
-            String lbZone = environment.getProperty("spring.cloud.loadbalancer.zone");
-            if (StringUtils.hasText(lbZone)) {
-                return lbZone;
-            }
-            String zone = environment.getProperty("ZONE");
-            if (StringUtils.hasText(zone)) {
-                return zone;
-            }
-            String region = environment.getProperty("REGION");
-            if (StringUtils.hasText(region)) {
-                return region;
-            }
             return null;
         }
         String envZone = System.getProperty("ZONE", System.getenv("ZONE"));

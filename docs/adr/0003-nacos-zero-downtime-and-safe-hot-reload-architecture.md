@@ -17,46 +17,42 @@
      - **第一阶段（主动注销与流量阻断）**：主动向 Nacos 撤销实例注册，并联动切换 Actuator 探针为 `ReadinessState.REFUSING_TRAFFIC`（返回 `OUT_OF_SERVICE`），通知外部 SLB / K8s 切断新流量；
      - **第二阶段（安全排空窗口）**：受控阻塞排空 `drain-timeout`（生产默认 10s，强类型 `Duration`），等待全网注册表缓存刷新并在途请求处理完毕；
      - **第三阶段（放行销毁）**：放行后续容器销毁与资源释放。
-   - **双模与并发防重**：提供 `/actuator/nacosService` 运维端点支持显式提前摘牌，底层采用 `AtomicReference` 原子状态机保障并发防重与幂等，避免重复睡眠。
+   - **并发排空等待、停机永锁与领域事件**：底层采用 `ReentrantLock` + `CountDownLatch` 取代纯 CAS 立即返回——当 `markOffline()` 正处于 `DRAINING` 窗口时若容器同步收到 `SIGTERM` 停机信号，`markOfflineForShutdown()` 会严格等待排空窗口完成再放行容器销毁；一旦进入停机排空则锁定 `shuttingDown` 终态标志，禁止滞后的 `markOnline()` 运维指令在停机中复活注册；所有状态迁移（`UP -> DRAINING -> OUT_OF_SERVICE -> UP`）均广播强类型 `NacosLifecycleStateChangeEvent`；`/actuator/nacosService` 运维端点支持 `ateng.cloud.nacos.endpoint.write-enabled` 写操作护栏。
 
-2. **平滑启动预热 (Startup Preheating) 与多维元数据增强**：
-   - 节点注册时统一使用 Kebab-Case 自动注入：`startup-time`（启动时间戳）、`warmup-duration`（默认 60s）、`version`、`env`、`zone`、`cluster` 与 `traffic-tag`；
-   - 对外暴露 `NacosMetadataCustomizer` SPI，支持业务按需扩展元数据字典。
+2. **平滑启动预热 (Startup Preheating)、统一拓扑解析与多维元数据增强**：
+   - 由 `NacosTopologyResolver` 统管单一真源的 Zone（`metadata.zone > properties.zone > spring.cloud.loadbalancer.zone > ZONE > REGION`）与 Cluster（`metadata.cluster > properties.cluster > spring.cloud.nacos.discovery.cluster-name`）消解，消除元数据注入、`NacosTemplate`、负载均衡、健康探针与端点之间的拓扑漂移；
+   - 节点注册时统一使用 Kebab-Case 自动注入：`startup-time`（启动时间戳）、`warmup-duration`（默认 60s，支持 `0s` 显式关闭预热及 `DurationStyle` 全格式解析）、`version`、`env`、`zone`、`cluster` 与 `traffic-tag`；过滤空键值并在启动日志边界经 `ConfigMasker.maskMap` 脱敏；
+   - `NacosDiscoveryPropertiesPostProcessor` 以 `PriorityOrdered` 高优先级挂载，仅当用户未显式覆盖默认集群时同步注入规范化集群名；对外暴露 `NacosMetadataCustomizer` SPI 支持按 `Ordered` 顺序扩展。
 
-3. **单例 Bean 不可变性与配置安全热更 (Safe Hot-Reload)**：
-   - 严禁在承载业务与事务的单例 Bean 上标注 `@RefreshScope`；
-   - 动态配置热更严格收敛于 `@ConfigurationProperties` 纯属性 POJO 增量热绑；
-   - 对外提供 `NacosConfigChangeListener` SPI 接口与强类型 `SafeConfigRefreshEvent` 事件双模回调，附带 MDC 日志隔离与异常捕获屏障；
-   - **配置热更异常隔离屏障、JSR-303 兜底校验与失败领域事件 (`SafeConfigRefreshFailureEvent`)**：增量重绑后自动对受管 `@ConfigurationProperties` 单例执行 JSR-303 约束校验；当属性重绑失败、JSR-303 数据校验违规或受管监听器抛出未捕获异常时，框架不吞咽异常亦不阻断 Spring 容器，广播强类型 `SafeConfigRefreshFailureEvent`（封装 `dataId`、`group`、`changedKeys`、`errorMessage`、`cause` 与 `traceId`），同时联动更新 Actuator `/actuator/nacosService` 端点 `lastRefresh` 失败快照，赋能企业级机器人告警与运维排障。
+3. **单例 Bean 不可变性、影子预绑原子回滚与解析安全防线 (Safe Hot-Reload & Parser Hardening)**：
+   - **全维度 `@RefreshScope` 阻断 (`SingletonImmutabilityGuard`)**：通过 `AnnotatedElementUtils.isAnnotated` 覆盖直接注解、元注解组合、`@Bean` 工厂方法及 `scopedTarget.*` 代理，同时拦截 `@Service`/`@Repository`/`@RestController` 与 `@ConfigurationProperties` 单例挂载 `@RefreshScope`；
+   - **影子预绑与 Last-Known Good 原子回滚 (`NacosConfigRefreshEngine`)**：实现 `Ordered.LOWEST_PRECEDENCE` 配合 `ReentrantLock` 串行化刷新，以带 TTL 的一次性 `AtomicReference<PendingRefreshSource>` 消除跨次刷新源串台；仅针对变更键命中的 `@ConfigurationProperties` 单例先在影子副本上执行 `Binder` 预绑定与 `ValidatorUtil` JSR-303 校验（兼容 POJO、Java `record` 与 `@ConstructorBinding`），任一违规即全量拒绝（All-or-Nothing）并将已被 Spring Cloud 原生 `ConfigurationPropertiesRebinder` 改写的线上 Bean 原子回滚至 Last-Known Good 基线且不推进快照指针；捕获重绑/校验/监听器异常经 `ConfigMasker.maskMessage` 脱敏并合并 `addSuppressed` 后广播 `SafeConfigRefreshFailureEvent`，同步更新 `/actuator/nacosService` 与 Micrometer 计时/失败指标；
+   - **多格式解析与反炸弹防线 (`NacosConfigParser`)**：默认执行 `ateng.cloud.nacos.config.max-content-size`（`DataSize`，默认 `2MB`）容量护栏，YAML 启用 SnakeYAML `SafeConstructor` + `LoaderOptions` 阻断 Alias Bomb、嵌套深度炸弹、递归键与非安全标签，JSON 开启 `FAIL_ON_TRAILING_TOKENS`，Properties 原生支持点号嵌套对象与数组下标展开及干净 UTF-8 无时间戳序列化；
+   - **统一上下文屏障 (`NacosContextBarrier`)**：复用 `ateng-boot-core` `AsyncContext` 快照能力，区分同步透传（`run`/`call`/`callWithTrace`）与异步洁净隔离（`runIsolated`/`callIsolated`/`callIsolatedWithTrace`），杜绝跨线程租户/用户上下文串台。
 
-4. **对称运维抽象门面 (`NacosTemplate`)**：
-   - 提供完备对称的实例上下线（`markOnline` / `markOffline`）、三维坐标节点探测（按 `serviceName`、`groupName`、`clusters` 支持 `getAllInstances` / `getHealthyInstances` / `getInstances` / ` getSameZoneInstances` 返回空集合保底，`selectOneHealthyInstance` / `getMyInstance` 返回 `Optional<Instance>`）、元数据动态增删及配置读写 API；
-   - 拦截底层 `NacosException`，统一转译为携带完整 `cause` 因果链的受管 `BusinessException`；
-   - **多格式强类型解析、复杂泛型 (`TypeReference<T>`) 与发布预检**：支持单类型 `Class<T>` 与复杂泛型集合/字典 `TypeReference<T>` 读取及弹性查询（`getConfig` / `findConfig`，依据 DataId 扩展名自动推断 YAML/JSON/Properties），写接口发布前执行语法 Fail-Fast 校验；
-   - **编程式强类型订阅门面 (`subscribeConfig`)**：对称支持 `Class<T>` 与 `TypeReference<T>` 动态配置监听，内置 $\langle\text{MDC traceId}, \text{UserContextHolder}, \text{TenantContextHolder}\rangle$ 上下文快照隔离屏障与异常捕获屏障，返回 `AutoCloseable` 并在容器停机时受管自动注销；
-   - **编程式微服务实例动态变更订阅门面 (`subscribeInstances`)**：提供完备对称的 4 组重载（支持指定服务名、配置分组与集群列表），在订阅建立时立即拉取并触发首帧快照派发，自动注入并在 `finally` 恢复/清理 $\langle\text{MDC traceId}, \text{UserContextHolder}, \text{TenantContextHolder}\rangle$ 上下文快照，单次回调抛错由独立异常隔离屏障拦截，返回不可变 `AutoCloseable` 订阅句柄以实现确定性生命周期注销与资源清理。
+4. **对称运维抽象门面与单订阅串行最新优先派发 (`NacosTemplate` & `NacosSubscriptionDispatcher`)**：
+   - **对称治理与原子快照 CAS**：提供完备对称的实例上下线（`markOnline` / `markOffline`）、单实例与批量编程式注册/注销（`registerInstance`/`deregisterInstance`/`batchRegisterInstances`/`batchDeregisterInstances`）、三维坐标节点探测（`selectOneHealthyInstance` 按实例动态权重执行加权随机选路）、批量原子元数据维护（单次 gRPC 推送、同步 `metadataProvider` 并在远端失败时原子回滚本地属性）以及配置原子快照与乐观锁（`ConfigSnapshot`、`computeConfigMd5`、`getConfigSnapshot`、`getConfigOrDefault` 与全重载 `publishConfigCas`）；
+   - **单订阅串行最新优先异步订阅 (`NacosSubscriptionDispatcher`)**：`subscribeConfig` 与删除感知型 `subscribeConfigOptional` 统一采用 `ConfigService.getConfigAndSignListener` 消除首次拉取到挂接监听窗口漏推；`subscribeInstances` 先注册监听器再拉取首帧并通过 `healthyOnly`（默认 `true`）保证首帧与增量推送口径 100% 一致；所有回调默认卸载至受管线程池 `nacosSubscriptionExecutor`，由 `NacosSubscriptionDispatcher` 保证同一句柄严格单线程串行、高频突刺自动折叠保留最新一帧、关闭即刻熔断在途交付，配置回调异常自动联动 `SafeConfigRefreshFailureEvent` 与 `NacosMetricsManager`；
+   - **异常因果转译与无过时 SDK 依赖**：100% 拦截底层 `NacosException` 转译为携带完整 `cause` 链的 `BusinessException`，移除已废弃的 `NacosServiceManager.getNamingService(Properties)` 调用，且在 `isDiscoveryAvailable()` 严格核验 `spring.cloud.nacos.discovery.enabled`。
 
-5. **客户端负载均衡、平滑预热加权调度与自适应资源降权 (Zone & Warmup Load Balancing & Adaptive Weighting)**：
-   - 基于 `@ConditionalOnClass(ServiceInstanceListSupplier.class)` 条件自动装配定制 `ZonePreferenceServiceInstanceListSupplier` 与 `NacosWarmupLoadBalancer`；
-   - **同机房亲和优先**：优先向同可用区（Zone）健康实例路由流量，本区无可用节点时平滑跨区容灾降级；
-   - **静态基准权重常驻与平滑加权预热算法**：始终消费实例 `nacos.weight` 基准权重，并在开启预热时结合 `startup-time` 与 `warmup-duration` 采用“连续线性升权（$\text{floorRatio} + (1.0 - \text{floorRatio}) \times (\text{uptime} / \text{warmupDuration})$）+ 10% 底噪保底权重”计算实时有效权重，通过 Nginx 平滑加权轮询（SWRR）调度；当所有候选实例有效权重完全相等时自动极速退化为均匀轮询；
-   - **基于节点自身资源的自适应动态加权 (Adaptive Resource Weighting)**：对外提供 `InstanceWeightCalculator` SPI 扩展点，支持结合实例自身 CPU/内存等过载指标进行阶梯阻尼平滑降权（5s~10s 低频采样 + $\pm 15\%$ 防抖），并在全集群过载时触发安全熔断保底退化为均匀轮询，严防雪崩。
-   - **非 HTTP 纯 Dubbo 应用级实例协议剥离防线 (`Non-HTTP Dubbo Instance Guard`)**：当同一微服务沿用相同应用名向 Nacos 同时注册 Spring Cloud HTTP 实例与 Apache Dubbo 3 应用级 RPC 实例时，负载均衡默认开启 `ateng.cloud.nacos.loadbalancer.exclude-non-http-dubbo-instances=true`（支持显式关闭以向后兼容）；由无状态 `NonHttpDubboInstanceGuard` 与前置 `NonHttpDubboServiceInstanceListSupplier`（并在 `ZonePreferenceServiceInstanceListSupplier` 保留纵深防线）协同识别：`preserved.register.source`（忽略大小写）非 `SPRING_CLOUD` 且元数据包含 `dubbo.metadata-service.url-params`、`dubbo.endpoints`、`dubbo.metadata.revision`、`dubbo.metadata.storage-type` 或 `dubbo.metadata-service.urls` 非空白值时判定为纯 Dubbo 实例并剔除（不带 `preserved.register.source` 的第三方或手工普通 HTTP 实例绝不误杀）；全过滤为空时严格 Fail-Closed 返回空列表并记录清晰告警日志，绝不向 Dubbo 端口误投 HTTP 流量；`NacosTemplate` 与 `ZoneAffinityInstanceFilter` 维持原始全量可见性不变。
+5. **客户端负载均衡、3s 缓存协同、预热加权与 Push Storm 边界决策**：
+   - **LoadBalancer 3s 缓存 TTL 协同**：在 `AtengNacosLoadBalancerAutoConfiguration` 中通过 `static BeanPostProcessor` 非侵入式收敛 `LoadBalancerCacheProperties.ttl` 至 `ateng.cloud.nacos.loadbalancer.cache-ttl`（默认 `3s`，显式配置 `spring.cloud.loadbalancer.cache.ttl` 时优先尊重后者），消除 Spring Cloud 默认 35s 实例变更滞后引发的发布期幽灵路由，且不产生重复 Bean 冲突；
+   - **同机房亲和与 `ReentrantLock` SWRR**：`ZonePreferenceServiceInstanceListSupplier` 委托 `NacosTopologyResolver` 统管可用区解析并拦截 `NaN`/`Infinity` 非法权重；`NacosWarmupLoadBalancer` 以 `ReentrantLock` 守护 SWRR 调度状态（兼容 JDK 21+ 虚拟线程防 Pinning），对 `floorRatio` 严格钳制在 `[0.0, 1.0]`，并通过 `fallback-on-all-zero-weight`（默认 `true` 保底，设为 `false` 时单/多全零权重均严格返回 `EmptyResponse` Fail-Closed）支持严苛摘流隔离；
+   - **自适应资源加权与 Push Storm 防线边界（Explicit Non-Goal）**：`AdaptiveInstanceWeightCalculator` 改用 `ConcurrentLruCache` 并以 `serviceId:host:port` 隔离跨服务缓存槽，免疫 `NaN`/`Infinity` 指标。**架构明确不内置后台高频采集并向 Nacos 推送 CPU/内存元数据的定时上报器**：在百/千节点集群中，高频修改实例元数据会诱发 Nacos 服务端全网 Push Storm 与 Raft/Distro 写放大拖垮注册中心；自适应调谐仅消费低频静态/外部治理面注入指标或业务自定义 `InstanceWeightCalculator` SPI 扩展；
+   - **非 HTTP 纯 Dubbo 应用级实例协议剥离防线 (`Non-HTTP Dubbo Instance Guard`)**：在 `AtengNacosLoadBalancerClientConfiguration` 中显式编排 `Discovery -> [Caching] -> NonHttpDubboServiceInstanceListSupplier -> ZonePreferenceServiceInstanceListSupplier` 责任链（尊重 `spring.cloud.loadbalancer.cache.enabled`），全过滤为空时严格 Fail-Closed 返回空列表，不误杀第三方普通 HTTP 实例。
 
-6. **长连接通信事件总线 (Connection Event Bus)**：
-   - 注册底层 Nacos 原生 gRPC `ConnectionEventListener`，在断开或重连时向 Spring 上下文广播强类型 `NacosConnectionEvent`（封装 `NAMING`/`CONFIG` 模块标识、`CONNECTED`/`DISCONNECTED` 状态与远端地址）；
-   - 联动 `NacosMetricsManager` 实时统计连接抖动标尺并输出结构化告警日志。
+6. **长连接通信事件总线与低开销可观测性 (`Connection Event Bus` & `NacosMetricsManager`)**：
+   - `NacosConnectionEventListener` 优先读取 `RpcClient.getLabels().get("module")` 与 `Connection.serverInfo` 解析模块类型与远端地址，回调受 `NacosContextBarrier.runIsolated` 隔离；`NacosConnectionManager` 配备 `AtomicBoolean destroyed` 终态护栏阻断容器销毁后的滞后注册，并与 `NacosTemplate` 懒探测协同补齐延迟初始化客户端监听；
+   - `NacosMetricsManager` 对 `nacos.instances.healthy` 启用 5s Single-Flight `ConcurrentLruCache` 防 Prometheus 高频拉取打爆 Nacos 服务端；新增 `nacos.config.refresh.duration`（Timer）与 `nacos.subscriptions.active`（Gauge），并将 `nacos.lifecycle.state` 细化为三态（`1.0=UP`、`0.5=DRAINING`、`0.0=OUT_OF_SERVICE`）。
 
-7. **全景健康诊断器与深水区安全预检 (`NacosHealthChecker`)**：
-   - 统一收敛启动健康自检（实现 `SmartInitializingSingleton`），集中输出配置导入规范、长连接状态与元数据拓扑全景报告；
-   - **K8s 停机排空安全时限对比预警**：排查 `drain-timeout`，超过 25s 安全阈值时输出明确 WARN 引导，防范容器被 `SIGKILL` 强杀；
-   - **容灾快照 (Failover Snapshot) 磁盘可写性预检**：启动期主动探测本地快照缓存目录写入权限，防御容器只读根文件系统导致容灾失效；
-   - **预热可观测性透出**：在 `/actuator/nacosService` 端点与 Micrometer 标尺中透出预热剩余倒计时（`warmupRemainingSeconds`）与完成态标识；
-   - **智能网卡绑定探测与 127.0.0.1 回环高危安全防御 (`NetworkAddressResult`)**：以不可变结构体形式绑定物理网卡名称与选中的宿主 IP，并在启动 ASCII 横幅中全景透出；检测到 `127.0.0.1` 回环地址时输出高危安全 WARN 告警，开启 `fail-on-loopback: true` 时 Fail-Fast 阻断启动；按自然字典序格式化输出注入注册中心的实例元数据全景快照字典。
+7. **全景健康诊断器、K8s 降级防雪崩健康探针与智能网卡侦测**：
+   - **K8s 降级防雪崩探针 (`NacosHealthIndicator`)**：条件隔离装配于可选 `HealthIndicator`，`DRAINING`/`OUT_OF_SERVICE` 上报 `OUT_OF_SERVICE`，双关离线返回 `UP (OFFLINE/DISABLED)`，Nacos 瞬断或快照不可写时默认（`down-on-disconnected=false`）保持 `UP` 并附带 `degraded=true` 与告警列表，杜绝注册中心抖动引发 K8s 全集群级联重启雪崩；
+   - **多网卡精准侦测 (`NacosNetworkAddressDetector`)**：扩展容器/K8s/VPN/桌面虚拟网卡默认黑名单，支持 CIDR、通配符与前缀匹配，结合 OS 内核 UDP 路由探测与 `NetworkInterface.getIndex()` 确定性排序，识别全段回环（`127.x`/`::1`）并提供 `fail-on-missing-interface` 守卫；
+   - **全景启动诊断 (`NacosHealthChecker`)**：双关离线跳过物理快照目录创建，启用时校验 `config` 与 `naming` 双目录可写性，复用缓存网卡结果并在 `UNKNOWN` 服务端状态时不伪造 `UP`。
 
-8. **100% 离线自洽单测铁律**：
+8. **100% 离线自洽单测铁律与双模联调**：
    - 默认配置 `discovery.enabled: false` 与 `config.enabled: false` 时，所有治理组件自动平滑 No-Op 降级，保障 CI 环境秒级绿灯；
-   - 针对公网/私有真实 Nacos 的联调测试，收敛于 `application-local.yml` 本地 profile 触发。
+   - 针对公网/私有真实 Nacos（注册发现与配置中心）的联调测试，收敛于 `application-local.yml` 本地 profile 触发并在 `@AfterEach` 确定性清理临时配置与元数据。
 
 ## Consequences
 

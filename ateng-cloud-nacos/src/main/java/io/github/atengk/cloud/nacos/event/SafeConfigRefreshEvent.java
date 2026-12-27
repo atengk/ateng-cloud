@@ -118,17 +118,32 @@ public class SafeConfigRefreshEvent extends ApplicationEvent {
     }
 
     /**
-     * 判断变更集中是否存在匹配指定前缀的配置项
+     * 判断变更集中是否存在匹配指定前缀的配置项（严格按属性段边界匹配）
+     *
+     * <p>例如前缀 {@code order.pay} 匹配 {@code order.pay}、{@code order.pay.timeout}、{@code order.pay[0].id}，
+     * 但不会误匹配 {@code order.payment.timeout} 或 {@code order.pay-v2.timeout}；
+     * 若前缀显式以点号结尾（如 {@code order.pay.}），则直接执行前缀匹配。</p>
      *
      * @param prefix 属性前缀
-     * @return 若有任何属性键匹配此前缀则返回 true
+     * @return 若有任何属性键按段边界匹配此前缀则返回 true
      */
     public boolean containsPrefix(String prefix) {
         if (!StringUtils.hasText(prefix)) {
             return !changedKeys.isEmpty();
         }
+        String normalized = prefix.trim();
+        boolean endsWithDot = normalized.endsWith(".");
         for (String key : changedKeys) {
-            if (key != null && (key.startsWith(prefix) || key.equals(prefix))) {
+            if (key == null) {
+                continue;
+            }
+            if (endsWithDot) {
+                if (key.startsWith(normalized)) {
+                    return true;
+                }
+            } else if (key.equals(normalized)
+                    || key.startsWith(normalized + ".")
+                    || key.startsWith(normalized + "[")) {
                 return true;
             }
         }

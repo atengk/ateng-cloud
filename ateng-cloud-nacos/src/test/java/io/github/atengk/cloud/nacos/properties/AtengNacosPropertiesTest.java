@@ -6,12 +6,15 @@ import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySource;
 import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
+import org.springframework.util.unit.DataSize;
 
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Nacos 配置属性单元测试
@@ -65,6 +68,19 @@ class AtengNacosPropertiesTest {
         // 默认负载均衡防线开关
         assertThat(props.getLoadbalancer().isExcludeNonHttpDubboInstances()).isTrue();
         assertThat(props.isExcludeNonHttpDubboInstances()).isTrue();
+        assertThat(props.getLoadbalancer().getCacheTtl()).isEqualTo(Duration.ofSeconds(3));
+        assertThat(props.getLoadbalancer().isFallbackOnAllZeroWeight()).isTrue();
+        assertThat(props.isFallbackOnAllZeroWeight()).isTrue();
+
+        // 新增生产护栏默认值
+        assertThat(props.getNetwork().isFailOnMissingInterface()).isFalse();
+        assertThat(props.getNetwork().getIgnoredInterfaces()).contains("cali.*", "utun.*", "tailscale.*", "wsl.*");
+        assertThat(props.getEndpoint().isWriteEnabled()).isTrue();
+        assertThat(props.getHealth().isIndicatorEnabled()).isTrue();
+        assertThat(props.getHealth().isDownOnDisconnected()).isFalse();
+        assertThat(props.getConfig().getMaxContentSize()).isEqualTo(DataSize.ofMegabytes(2));
+        assertThat(props.getConfig().getSensitiveKeys()).isEmpty();
+        assertThatCode(props::afterPropertiesSet).doesNotThrowAnyException();
     }
 
     @Test
@@ -104,5 +120,93 @@ class AtengNacosPropertiesTest {
         assertThat(props.getConfig().isCheckOnStartup()).isFalse();
         assertThat(props.getLoadbalancer().isExcludeNonHttpDubboInstances()).isFalse();
         assertThat(props.isExcludeNonHttpDubboInstances()).isFalse();
+    }
+
+    @Test
+    @DisplayName("测试新增配置属性强类型绑定（DataSize / Duration / Health / Endpoint / Network）")
+    void testExtendedPropertyBinding() {
+        Map<String, Object> map = new HashMap<>();
+        map.put("ateng.cloud.nacos.network.fail-on-missing-interface", "true");
+        map.put("ateng.cloud.nacos.endpoint.write-enabled", "false");
+        map.put("ateng.cloud.nacos.health.indicator-enabled", "false");
+        map.put("ateng.cloud.nacos.health.down-on-disconnected", "true");
+        map.put("ateng.cloud.nacos.config.max-content-size", "512KB");
+        map.put("ateng.cloud.nacos.config.sensitive-keys[0]", "merchant-sign");
+        map.put("ateng.cloud.nacos.loadbalancer.cache-ttl", "5s");
+        map.put("ateng.cloud.nacos.loadbalancer.fallback-on-all-zero-weight", "false");
+
+        Binder binder = new Binder(new MapConfigurationPropertySource(map));
+        AtengNacosProperties props = binder.bind("ateng.cloud.nacos", Bindable.of(AtengNacosProperties.class)).get();
+
+        assertThat(props.getNetwork().isFailOnMissingInterface()).isTrue();
+        assertThat(props.getEndpoint().isWriteEnabled()).isFalse();
+        assertThat(props.getHealth().isIndicatorEnabled()).isFalse();
+        assertThat(props.getHealth().isDownOnDisconnected()).isTrue();
+        assertThat(props.getConfig().getMaxContentSize()).isEqualTo(DataSize.ofKilobytes(512));
+        assertThat(props.getConfig().getSensitiveKeys()).containsExactly("merchant-sign");
+        assertThat(props.getLoadbalancer().getCacheTtl()).isEqualTo(Duration.ofSeconds(5));
+        assertThat(props.getLoadbalancer().isFallbackOnAllZeroWeight()).isFalse();
+        assertThat(props.isFallbackOnAllZeroWeight()).isFalse();
+        assertThatCode(props::validate).doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("测试启动期 Fail-Fast 配置边界校验阻断非法参数")
+    void testValidateFailFastBoundaries() {
+        // 1. 负数 drainTimeout
+        AtengNacosProperties p1 = new AtengNacosProperties();
+        p1.setDrainTimeout(Duration.ofSeconds(-1));
+        assertThatThrownBy(p1::validate)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("drain-timeout");
+
+        // 2. 非正 config.timeout
+        AtengNacosProperties p2 = new AtengNacosProperties();
+        p2.getConfig().setTimeout(Duration.ZERO);
+        assertThatThrownBy(p2::validate)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("config.timeout");
+
+        // 3. 非正 maxContentSize
+        AtengNacosProperties p3 = new AtengNacosProperties();
+        p3.getConfig().setMaxContentSize(DataSize.ofBytes(0));
+        assertThatThrownBy(p3::validate)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("max-content-size");
+
+        // 4. 越界 warmupFloorWeightRatio
+        AtengNacosProperties p4 = new AtengNacosProperties();
+        p4.getLoadbalancer().setWarmupFloorWeightRatio(0.0);
+        assertThatThrownBy(p4::validate)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("warmup-floor-weight-ratio");
+
+        // 5. 反转 adaptiveWeight 阈值 (high <= medium)
+        AtengNacosProperties p5 = new AtengNacosProperties();
+        p5.getLoadbalancer().getAdaptiveWeight().setMediumLoadThreshold(0.85);
+        p5.getLoadbalancer().getAdaptiveWeight().setHighLoadThreshold(0.70);
+        assertThatThrownBy(p5::validate)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("high-load-threshold");
+
+        // 6. 越界 dampingRatio / sampleInterval
+        AtengNacosProperties p6 = new AtengNacosProperties();
+        p6.getLoadbalancer().getAdaptiveWeight().setDampingRatio(1.5);
+        assertThatThrownBy(p6::validate)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("damping-ratio");
+
+        AtengNacosProperties p7 = new AtengNacosProperties();
+        p7.getLoadbalancer().getAdaptiveWeight().setSampleInterval(Duration.ZERO);
+        assertThatThrownBy(p7::validate)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("sample-interval");
+
+        // 7. 负数 cacheTtl
+        AtengNacosProperties p8 = new AtengNacosProperties();
+        p8.getLoadbalancer().setCacheTtl(Duration.ofSeconds(-5));
+        assertThatThrownBy(p8::validate)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cache-ttl");
     }
 }

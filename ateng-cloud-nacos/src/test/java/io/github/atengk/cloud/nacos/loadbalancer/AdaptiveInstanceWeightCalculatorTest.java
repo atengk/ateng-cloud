@@ -143,4 +143,30 @@ class AdaptiveInstanceWeightCalculatorTest {
         currentTime.addAndGet(10000L);
         assertThat(calculator.calculateWeight(instanceBigFlapInWindow, 1.0)).isEqualTo(1.0);
     }
+
+    @Test
+    @DisplayName("非有限指标免疫与跨服务缓存键隔离：NaN/Infinity 安全跳过，同 IP:Port 不同 serviceId 独立计账")
+    void testNonFiniteMetricImmunityAndServiceIdCacheIsolation() {
+        AtengNacosProperties properties = new AtengNacosProperties();
+        properties.getLoadbalancer().getAdaptiveWeight().setEnabled(true);
+        properties.getLoadbalancer().getAdaptiveWeight().setSampleInterval(Duration.ofSeconds(30));
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(2_000_000L);
+        AdaptiveInstanceWeightCalculator calculator = new AdaptiveInstanceWeightCalculator(properties, clock::get);
+
+        // 1. NaN / Infinity 指标安全忽略，不污染计算结果
+        ServiceInstance nanInst = createInstance("inst-nan", "10.0.0.5", 8080, "NaN", "Infinity");
+        assertThat(calculator.calculateWeight(nanInst, 1.0)).isEqualTo(1.0);
+        assertThat(calculator.isInstanceOverloaded(nanInst)).isFalse();
+
+        // 2. 同 host:port 但不同 serviceId 使用独立缓存槽，互不串扰
+        ServiceInstance orderHighLoad = new DefaultServiceInstance("a", "order-service", "10.0.0.9", 8080, false,
+                Map.of("cpu-usage", "95%"));
+        ServiceInstance payHealthy = new DefaultServiceInstance("b", "pay-service", "10.0.0.9", 8080, false,
+                Map.of("cpu-usage", "30%"));
+
+        double orderWeight = calculator.calculateWeight(orderHighLoad, 1.0);
+        double payWeight = calculator.calculateWeight(payHealthy, 1.0);
+        assertThat(orderWeight).isLessThan(0.5);
+        assertThat(payWeight).isEqualTo(1.0);
+    }
 }

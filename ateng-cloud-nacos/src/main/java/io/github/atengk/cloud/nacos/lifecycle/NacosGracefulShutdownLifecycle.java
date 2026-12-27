@@ -45,7 +45,7 @@ public class NacosGracefulShutdownLifecycle implements SmartLifecycle {
     public void stop() {
         if (this.running) {
             log.info("Spring ApplicationContext shutdown detected, executing Nacos graceful deregistration & draining...");
-            stateMachine.markOffline();
+            stateMachine.markOfflineForShutdown();
             this.running = false;
         }
     }

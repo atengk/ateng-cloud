@@ -2,6 +2,7 @@ package io.github.atengk.cloud.nacos.config;
 
 import com.alibaba.cloud.nacos.NacosDiscoveryProperties;
 import io.github.atengk.cloud.nacos.metadata.NacosMetadataProvider;
+import io.github.atengk.cloud.nacos.metadata.NacosTopologyResolver;
 import io.github.atengk.cloud.nacos.network.NacosNetworkAddressDetector;
 import io.github.atengk.cloud.nacos.properties.AtengNacosProperties;
 import org.slf4j.Logger;
@@ -9,21 +10,26 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.config.BeanPostProcessor;
+import org.springframework.core.Ordered;
+import org.springframework.core.PriorityOrdered;
 import org.springframework.core.env.Environment;
 import org.springframework.util.StringUtils;
 
 /**
  * Nacos 服务发现属性后置处理器
  *
- * <p>在 {@link NacosDiscoveryProperties} 初始化前，自动注入智能检测的注册网卡 IP、
- * 集群标识与多维基础元数据。</p>
+ * <p>实现 {@link PriorityOrdered} 精确锚定在 {@code ConfigurationPropertiesBindingPostProcessor} 之后、
+ * {@code CommonAnnotationBeanPostProcessor}（{@code NacosDiscoveryProperties.@PostConstruct init()}）之前执行，
+ * 确保智能检测的注册网卡 IP、集群名称（覆盖默认 {@code DEFAULT} 占位值）与多维基础元数据在 Nacos 客户端初始化前生效。</p>
  *
  * @author Ateng
  * @since 2026-10-27
  */
-public class NacosDiscoveryPropertiesPostProcessor implements BeanPostProcessor {
+public class NacosDiscoveryPropertiesPostProcessor implements BeanPostProcessor, PriorityOrdered {
 
     private static final Logger log = LoggerFactory.getLogger(NacosDiscoveryPropertiesPostProcessor.class);
+
+    private static final String DEFAULT_CLUSTER_NAME = "DEFAULT";
 
     private final ObjectProvider<AtengNacosProperties> propertiesProvider;
     private final ObjectProvider<NacosNetworkAddressDetector> networkAddressDetectorProvider;
@@ -38,6 +44,13 @@ public class NacosDiscoveryPropertiesPostProcessor implements BeanPostProcessor 
         this.networkAddressDetectorProvider = networkAddressDetectorProvider;
         this.metadataProvider = metadataProvider;
         this.environmentProvider = environmentProvider;
+    }
+
+    @Override
+    public int getOrder() {
+        // 晚于 ConfigurationPropertiesBindingPostProcessor (HIGHEST_PRECEDENCE + 1)，
+        // 早于 CommonAnnotationBeanPostProcessor (LOWEST_PRECEDENCE - 3，执行 NacosDiscoveryProperties.init())
+        return Ordered.HIGHEST_PRECEDENCE + 200;
     }
 
     @Override
@@ -67,9 +80,17 @@ public class NacosDiscoveryPropertiesPostProcessor implements BeanPostProcessor 
                 }
             }
 
-            // 2. 注入集群标识
-            if (!StringUtils.hasText(discoveryProperties.getClusterName()) && properties != null && StringUtils.hasText(properties.getCluster())) {
-                discoveryProperties.setClusterName(properties.getCluster());
+            // 2. 注入集群标识（当用户未显式配置 spring.cloud.nacos.discovery.cluster-name 且当前为默认 DEFAULT 或空值时生效）
+            String configuredCluster = NacosTopologyResolver.resolveCluster(properties, null);
+            if (StringUtils.hasText(configuredCluster)) {
+                String currentCluster = discoveryProperties.getClusterName();
+                boolean explicitDiscoveryCluster = environment != null
+                        && StringUtils.hasText(environment.getProperty("spring.cloud.nacos.discovery.cluster-name"));
+                if (!StringUtils.hasText(currentCluster)
+                        || (DEFAULT_CLUSTER_NAME.equals(currentCluster) && !explicitDiscoveryCluster)) {
+                    discoveryProperties.setClusterName(configuredCluster);
+                    log.info("Injected cluster name into NacosDiscoveryProperties: {}", configuredCluster);
+                }
             }
 
             // 3. 预先注入基础元数据

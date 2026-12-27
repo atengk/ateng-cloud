@@ -25,6 +25,11 @@ class NacosWarmupHelperTest {
     void testParseDurationToSeconds() {
         assertThat(NacosWarmupHelper.parseDurationToSeconds("60s", 30L)).isEqualTo(60L);
         assertThat(NacosWarmupHelper.parseDurationToSeconds("120S", 30L)).isEqualTo(120L);
+        assertThat(NacosWarmupHelper.parseDurationToSeconds("2m", 30L)).isEqualTo(120L);
+        assertThat(NacosWarmupHelper.parseDurationToSeconds("PT90S", 30L)).isEqualTo(90L);
+        assertThat(NacosWarmupHelper.parseDurationToSeconds("PT1M30S", 30L)).isEqualTo(90L);
+        assertThat(NacosWarmupHelper.parseDurationToSeconds("500ms", 30L)).isEqualTo(0L);
+        assertThat(NacosWarmupHelper.parseDurationToSeconds("0s", 30L)).isEqualTo(0L);
         assertThat(NacosWarmupHelper.parseDurationToSeconds("45", 30L)).isEqualTo(45L);
         assertThat(NacosWarmupHelper.parseDurationToSeconds("", 30L)).isEqualTo(30L);
         assertThat(NacosWarmupHelper.parseDurationToSeconds(null, 30L)).isEqualTo(30L);

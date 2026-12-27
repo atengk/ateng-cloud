@@ -199,4 +199,42 @@ class NacosServiceEndpointTest {
         assertThat(lastRefresh).containsKey("errorMessage");
         assertThat((String) lastRefresh.get("errorMessage")).contains("One or more NacosConfigChangeListener failed");
     }
+
+    @Test
+    @DisplayName("测试端点元数据脱敏与 write-enabled=false 写操作权限门禁")
+    void testEndpointMetadataMaskingAndWriteDisabledGuard() {
+        AtengNacosProperties properties = new AtengNacosProperties();
+        properties.getEndpoint().setWriteEnabled(false);
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        NacosLifecycleStateMachine stateMachine = new NacosLifecycleStateMachine(
+                properties, event -> {}, beanFactory.getBeanProvider(AbstractAutoServiceRegistration.class));
+
+        NacosMetadataProvider metadataProvider = new NacosMetadataProvider() {
+            @Override
+            public Map<String, String> getMetadata() {
+                return Map.of("version", "2.0.0", "db.password", "TopSecret@888");
+            }
+
+            @Override
+            public void populateMetadata(Map<String, String> targetMetadata) {
+            }
+        };
+
+        MockEnvironment env = new MockEnvironment();
+        env.setProperty("spring.application.name", "secure-service");
+        env.setProperty("spring.cloud.loadbalancer.zone", "hz-az1");
+
+        NacosServiceEndpoint endpoint = new NacosServiceEndpoint(stateMachine, metadataProvider, properties, env);
+        Map<String, Object> status = endpoint.getStatus();
+        assertThat(status).containsEntry("zone", "hz-az1");
+        assertThat(status).containsEntry("writeEnabled", false);
+        @SuppressWarnings("unchecked")
+        Map<String, String> metadata = (Map<String, String>) status.get("metadata");
+        assertThat(metadata).containsEntry("version", "2.0.0").containsEntry("db.password", "******");
+
+        // 写操作门禁关闭时拒绝 offline 与 online
+        Map<String, Object> offlineResp = endpoint.executeAction("offline");
+        assertThat(offlineResp).containsEntry("success", false);
+        assertThat(stateMachine.getState()).isEqualTo(NacosInstanceLifecycleState.UP);
+    }
 }

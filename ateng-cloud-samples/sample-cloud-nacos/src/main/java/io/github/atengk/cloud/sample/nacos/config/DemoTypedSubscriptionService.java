@@ -6,16 +6,18 @@ import io.github.atengk.cloud.nacos.constant.ConfigFormat;
 import io.github.atengk.cloud.nacos.context.NacosContextBarrier;
 import io.github.atengk.cloud.nacos.template.NacosTemplate;
 import io.github.atengk.cloud.sample.nacos.model.TradeRuleConfig;
-import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -43,19 +45,26 @@ public class DemoTypedSubscriptionService {
     private final AtomicInteger notificationCount = new AtomicInteger(0);
     private final AtomicReference<TradeRuleConfig> currentRule = new AtomicReference<>();
     private final AtomicReference<String> lastTraceId = new AtomicReference<>("");
-    private AutoCloseable subscriptionHandle;
+    private final AtomicBoolean initialized = new AtomicBoolean(false);
+    private volatile AutoCloseable subscriptionHandle;
 
     private final AtomicInteger listNotificationCount = new AtomicInteger(0);
     private final AtomicReference<List<TradeRuleConfig>> currentRules = new AtomicReference<>(Collections.emptyList());
     private final AtomicReference<String> lastListTraceId = new AtomicReference<>("");
-    private AutoCloseable rulesSubscriptionHandle;
+    private volatile AutoCloseable rulesSubscriptionHandle;
 
     public DemoTypedSubscriptionService(NacosTemplate nacosTemplate) {
         this.nacosTemplate = nacosTemplate;
     }
 
-    @PostConstruct
+    /**
+     * 延迟至 ApplicationReadyEvent 挂接配置订阅，避免在容器启动关键路径触发同步网络拉取告警
+     */
+    @EventListener(ApplicationReadyEvent.class)
     public void init() {
+        if (!initialized.compareAndSet(false, true)) {
+            return;
+        }
         // 1. 编程式订阅 trade-rule.json 单类型配置集
         try {
             this.subscriptionHandle = nacosTemplate.subscribeConfig(

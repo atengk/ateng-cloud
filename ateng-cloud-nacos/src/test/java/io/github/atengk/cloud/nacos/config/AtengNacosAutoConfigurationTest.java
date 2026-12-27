@@ -49,7 +49,22 @@ class AtengNacosAutoConfigurationTest {
             assertThat(context).hasSingleBean(SingletonImmutabilityGuard.class);
             assertThat(context).hasSingleBean(io.github.atengk.cloud.nacos.metrics.NacosMetricsManager.class);
             assertThat(context).hasSingleBean(io.github.atengk.cloud.nacos.event.NacosConnectionManager.class);
+            assertThat(context).hasSingleBean(NacosConfigParser.class);
+            assertThat(context).hasSingleBean(io.github.atengk.cloud.nacos.health.NacosHealthIndicator.class);
         });
+    }
+
+    @Test
+    @DisplayName("测试显式关闭健康探针开关 ateng.cloud.nacos.health.indicator-enabled=false 时不装配 HealthIndicator")
+    void testHealthIndicatorToggle() {
+        contextRunner
+                .withPropertyValues(
+                        "ateng.cloud.nacos.drain-timeout=10ms",
+                        "ateng.cloud.nacos.health.indicator-enabled=false")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(NacosConfigParser.class);
+                    assertThat(context).doesNotHaveBean(io.github.atengk.cloud.nacos.health.NacosHealthIndicator.class);
+                });
     }
 
     @Test

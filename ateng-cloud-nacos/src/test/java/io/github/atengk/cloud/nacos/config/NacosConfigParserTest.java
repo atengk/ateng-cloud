@@ -4,10 +4,13 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.cloud.nacos.code.NacosResultCode;
 import io.github.atengk.cloud.nacos.constant.ConfigFormat;
+import io.github.atengk.cloud.nacos.constant.NacosConfigConstants;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.util.unit.DataSize;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -296,5 +299,150 @@ class NacosConfigParserTest {
                     assertThat(be.getCode()).isEqualTo(NacosResultCode.NACOS_CONFIG_PARSE_FAILED.getCode());
                     assertThat(be.getCause()).isNotNull();
                 });
+    }
+
+    public static class NestedServiceConfig {
+        private String appName;
+        private String title;
+        private PoolConfig pool;
+        private List<String> tags;
+
+        public String getAppName() {
+            return appName;
+        }
+
+        public void setAppName(String appName) {
+            this.appName = appName;
+        }
+
+        public String getTitle() {
+            return title;
+        }
+
+        public void setTitle(String title) {
+            this.title = title;
+        }
+
+        public PoolConfig getPool() {
+            return pool;
+        }
+
+        public void setPool(PoolConfig pool) {
+            this.pool = pool;
+        }
+
+        public List<String> getTags() {
+            return tags;
+        }
+
+        public void setTags(List<String> tags) {
+            this.tags = tags;
+        }
+    }
+
+    public static class PoolConfig {
+        private int maxSize;
+        private int idleTimeout;
+
+        public int getMaxSize() {
+            return maxSize;
+        }
+
+        public void setMaxSize(int maxSize) {
+            this.maxSize = maxSize;
+        }
+
+        public int getIdleTimeout() {
+            return idleTimeout;
+        }
+
+        public void setIdleTimeout(int idleTimeout) {
+            this.idleTimeout = idleTimeout;
+        }
+    }
+
+    @Test
+    @DisplayName("测试 Properties 嵌套点分路径、数组下标与 kebab/snake 宽松 POJO 绑定及无时间戳 UTF-8 序列化")
+    void testNestedPropertiesParseAndCleanUtf8Serialize() {
+        String propText = """
+                app-name=order-center
+                title=订单中心配置
+                pool.max-size=32
+                pool.idle_timeout=15000
+                tags[0]=核心
+                tags[1]=灰度
+                """;
+
+        NestedServiceConfig parsed = parser.parse(propText, ConfigFormat.PROPERTIES, NestedServiceConfig.class);
+        assertThat(parsed).isNotNull();
+        assertThat(parsed.getAppName()).isEqualTo("order-center");
+        assertThat(parsed.getTitle()).isEqualTo("订单中心配置");
+        assertThat(parsed.getPool()).isNotNull();
+        assertThat(parsed.getPool().getMaxSize()).isEqualTo(32);
+        assertThat(parsed.getPool().getIdleTimeout()).isEqualTo(15000);
+        assertThat(parsed.getTags()).containsExactly("核心", "灰度");
+
+        // 序列化应无时间戳注释头、保持 UTF-8 中文不转义、且嵌套对象点分扁平化可无损往返
+        String serialized = parser.serialize(parsed, ConfigFormat.PROPERTIES);
+        assertThat(serialized).doesNotContain("#");
+        assertThat(serialized).contains("title=订单中心配置");
+        assertThat(serialized).contains("pool.maxSize=32");
+        assertThat(serialized).contains("tags[0]=核心");
+
+        NestedServiceConfig roundTrip = parser.parse(serialized, ConfigFormat.PROPERTIES, NestedServiceConfig.class);
+        assertThat(roundTrip.getTitle()).isEqualTo("订单中心配置");
+        assertThat(roundTrip.getPool().getMaxSize()).isEqualTo(32);
+        assertThat(roundTrip.getTags()).containsExactly("核心", "灰度");
+
+        // 标量 Map<String, String> 保留点分扁平键名，不被错误嵌套破坏
+        Map<String, String> flatMap = parser.parse("a.b=1\nc.d=中文\n", ConfigFormat.PROPERTIES, new TypeReference<>() {});
+        assertThat(flatMap).containsEntry("a.b", "1").containsEntry("c.d", "中文");
+    }
+
+    @Test
+    @DisplayName("测试 JSON 尾随脏 Token 校验与容量上限 / YAML 别名炸弹防线")
+    void testSecurityGuardrails() {
+        // 1. JSON 尾随脏字符在 validate 与 parse 均应被拦截
+        String trailingJson = "{\"appName\":\"order\"} garbage_trailing_tokens";
+        assertThatThrownBy(() -> parser.validate(trailingJson, ConfigFormat.JSON))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(ex -> assertThat(((BusinessException) ex).getCode())
+                        .isEqualTo(NacosResultCode.NACOS_CONFIG_VALIDATION_FAILED.getCode()));
+        assertThatThrownBy(() -> parser.parse(trailingJson, ConfigFormat.JSON, SampleAppConfig.class))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(ex -> assertThat(((BusinessException) ex).getCode())
+                        .isEqualTo(NacosResultCode.NACOS_CONFIG_PARSE_FAILED.getCode()));
+
+        // 2. 配置内容超过 maxContentSize 立即 Fail-Fast
+        NacosConfigParser tinyParser = new NacosConfigParser(DataSize.ofBytes(64));
+        String oversized = "{\"appName\":\"" + "x".repeat(100) + "\"}";
+        assertThatThrownBy(() -> tinyParser.validate(oversized, ConfigFormat.JSON))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("64 bytes");
+        assertThatThrownBy(() -> tinyParser.parse(oversized, ConfigFormat.JSON, SampleAppConfig.class))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("64 bytes");
+
+        // 3. YAML 别名炸弹（超过 maxAliasesForCollections=50）触发 SnakeYAML 安全阻断
+        StringBuilder yamlBomb = new StringBuilder("base: &a [\"x\", \"y\"]\nrefs:\n");
+        for (int i = 0; i < 60; i++) {
+            yamlBomb.append("  k").append(i).append(": *a\n");
+        }
+        assertThatThrownBy(() -> parser.validate(yamlBomb.toString(), ConfigFormat.YAML))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(ex -> assertThat(((BusinessException) ex).getCode())
+                        .isEqualTo(NacosResultCode.NACOS_CONFIG_VALIDATION_FAILED.getCode()));
+    }
+
+    @Test
+    @DisplayName("测试 NacosConfigConstants.buildServiceDataId 正确裁剪 appName 与 profile 空白")
+    void testBuildServiceDataIdTrim() {
+        assertThat(NacosConfigConstants.buildServiceDataId("  order-service  ", "  prod  "))
+                .isEqualTo("order-service-prod.yaml");
+        assertThat(NacosConfigConstants.buildServiceDataId("  order-service  ", " "))
+                .isEqualTo("order-service.yaml");
+        Map<String, Object> sample = new LinkedHashMap<>();
+        sample.put("k", "v");
+        assertThat(parser.serialize(sample, ConfigFormat.PROPERTIES)).isEqualTo("k=v\n");
     }
 }

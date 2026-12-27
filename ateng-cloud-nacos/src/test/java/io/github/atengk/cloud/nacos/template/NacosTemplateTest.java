@@ -18,9 +18,12 @@ import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.cloud.nacos.code.NacosResultCode;
 import io.github.atengk.cloud.nacos.config.NacosConfigParser;
 import io.github.atengk.cloud.nacos.constant.ConfigFormat;
+import io.github.atengk.cloud.nacos.event.NacosConnectionManager;
+import io.github.atengk.cloud.nacos.event.SafeConfigRefreshFailureEvent;
 import io.github.atengk.cloud.nacos.filter.ZoneAffinityInstanceFilter;
 import io.github.atengk.cloud.nacos.lifecycle.NacosLifecycleStateMachine;
 import io.github.atengk.cloud.nacos.metadata.NacosMetadataProvider;
+import io.github.atengk.cloud.nacos.metrics.NacosMetricsManager;
 import io.github.atengk.cloud.nacos.properties.AtengNacosProperties;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -28,15 +31,23 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.mock.env.MockEnvironment;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -44,11 +55,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -121,7 +134,7 @@ class NacosTemplateTest {
         NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
         discoveryProperties.setServerAddr("127.0.0.1:8848");
 
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
 
         Instance validInst = createInstance("192.168.1.10", 8080, "zone-a", 1.0, true, true);
         Instance zeroWeightInst = createInstance("192.168.1.11", 8080, "zone-a", 0.0, true, true);
@@ -165,7 +178,7 @@ class NacosTemplateTest {
         NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
         discoveryProperties.setServerAddr("127.0.0.1:8848");
 
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
 
         Instance instZoneA = createInstance("192.168.1.10", 8080, "zone-a", 1.0, true, true);
         Instance instZoneB = createInstance("192.168.2.10", 8080, "zone-b", 1.0, true, true);
@@ -202,7 +215,7 @@ class NacosTemplateTest {
         NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
         discoveryProperties.setServerAddr("127.0.0.1:8848");
 
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
 
         NacosException originalNacosEx = new NacosException(500, "Connection refused to Nacos cluster");
         when(namingService.getAllInstances(eq("failing-service"), anyString()))
@@ -263,7 +276,7 @@ class NacosTemplateTest {
         discoveryProperties.setServerAddr("127.0.0.1:8848");
 
         when(serviceManager.getNamingMaintainService(any())).thenReturn(maintainService);
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
         when(namingService.getAllInstances(anyString(), anyString())).thenReturn(Collections.emptyList());
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -296,7 +309,7 @@ class NacosTemplateTest {
         discoveryProperties.setIp("192.168.1.100");
         discoveryProperties.setPort(8080);
 
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
         when(namingService.getAllInstances(anyString(), anyString())).thenReturn(Collections.emptyList());
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -674,7 +687,7 @@ class NacosTemplateTest {
         when(configManager.getConfigService()).thenReturn(configService);
         when(configManager.getNacosConfigProperties()).thenReturn(configProperties);
         when(configService.getServerStatus()).thenReturn("UP");
-        when(configService.getConfig(eq("dynamic.yml"), eq("DEFAULT_GROUP"), any(Long.class)))
+        when(configService.getConfigAndSignListener(eq("dynamic.yml"), eq("DEFAULT_GROUP"), anyLong(), any(Listener.class)))
                 .thenReturn("name: initial\nport: 8000");
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -709,7 +722,7 @@ class NacosTemplateTest {
 
         // 2. 模拟 Nacos 推送配置更新
         ArgumentCaptor<Listener> listenerCaptor = ArgumentCaptor.forClass(Listener.class);
-        verify(configService).addListener(eq("dynamic.yml"), eq("DEFAULT_GROUP"), listenerCaptor.capture());
+        verify(configService).getConfigAndSignListener(eq("dynamic.yml"), eq("DEFAULT_GROUP"), anyLong(), listenerCaptor.capture());
         Listener registeredListener = listenerCaptor.getValue();
         assertThat(registeredListener).isNotNull();
 
@@ -742,7 +755,7 @@ class NacosTemplateTest {
         when(configManager.getConfigService()).thenReturn(configService);
         when(configManager.getNacosConfigProperties()).thenReturn(configProperties);
         when(configService.getServerStatus()).thenReturn("UP");
-        when(configService.getConfig(anyString(), anyString(), any(Long.class))).thenReturn(null);
+        when(configService.getConfigAndSignListener(anyString(), anyString(), anyLong(), any(Listener.class))).thenReturn(null);
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
         beanFactory.addBean("configManager", configManager);
@@ -762,7 +775,7 @@ class NacosTemplateTest {
         });
 
         ArgumentCaptor<Listener> listenerCaptor = ArgumentCaptor.forClass(Listener.class);
-        verify(configService).addListener(eq("barrier.yml"), eq("DEFAULT_GROUP"), listenerCaptor.capture());
+        verify(configService).getConfigAndSignListener(eq("barrier.yml"), eq("DEFAULT_GROUP"), anyLong(), listenerCaptor.capture());
 
         // 抛出异常被隔离屏障捕获，不向外逃逸
         listenerCaptor.getValue().receiveConfigInfo("name: crash\nport: 9999");
@@ -811,7 +824,7 @@ class NacosTemplateTest {
         when(configManager.getConfigService()).thenReturn(configService);
         when(configManager.getNacosConfigProperties()).thenReturn(configProperties);
         when(configService.getServerStatus()).thenReturn("UP");
-        when(configService.getConfig(anyString(), anyString(), any(Long.class))).thenReturn(null);
+        when(configService.getConfigAndSignListener(anyString(), anyString(), anyLong(), any(Listener.class))).thenReturn(null);
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
         beanFactory.addBean("configManager", configManager);
@@ -832,7 +845,7 @@ class NacosTemplateTest {
         });
 
         ArgumentCaptor<Listener> listenerCaptor = ArgumentCaptor.forClass(Listener.class);
-        verify(configService).addListener(eq("empty-safe.yml"), eq("DEFAULT_GROUP"), listenerCaptor.capture());
+        verify(configService).getConfigAndSignListener(eq("empty-safe.yml"), eq("DEFAULT_GROUP"), anyLong(), listenerCaptor.capture());
         Listener listener = listenerCaptor.getValue();
 
         // 1. 推送 null 配置内容
@@ -857,11 +870,10 @@ class NacosTemplateTest {
                 mock(com.alibaba.cloud.nacos.NacosDiscoveryProperties.class);
         com.alibaba.nacos.api.naming.NamingService namingService =
                 mock(com.alibaba.nacos.api.naming.NamingService.class);
-        when(discoveryProperties.namingServiceInstance()).thenReturn(namingService);
         when(namingService.getServerStatus()).thenReturn("UP");
 
         NacosServiceManager serviceManager = mock(NacosServiceManager.class);
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
         beanFactory.addBean("discoveryProperties", discoveryProperties);
@@ -927,7 +939,7 @@ class NacosTemplateTest {
         discoveryProperties.setServerAddr("127.0.0.1:8848");
         discoveryProperties.setGroup("DEFAULT_GROUP");
 
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
         when(namingService.getServerStatus()).thenReturn("UP");
 
         // 模拟首帧快照
@@ -996,7 +1008,7 @@ class NacosTemplateTest {
         NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
         discoveryProperties.setServerAddr("127.0.0.1:8848");
 
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
         when(namingService.getServerStatus()).thenReturn("UP");
 
         List<String> clusters = List.of("cluster-a", "cluster-b");
@@ -1037,7 +1049,7 @@ class NacosTemplateTest {
         NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
         discoveryProperties.setServerAddr("127.0.0.1:8848");
 
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
         when(namingService.getServerStatus()).thenReturn("UP");
 
         List<String> clusters = List.of("cluster-x");
@@ -1077,7 +1089,7 @@ class NacosTemplateTest {
         NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
         discoveryProperties.setServerAddr("127.0.0.1:8848");
 
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
         when(namingService.getServerStatus()).thenReturn("UP");
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -1121,13 +1133,13 @@ class NacosTemplateTest {
         when(configManager.getConfigService()).thenReturn(configService);
         when(configManager.getNacosConfigProperties()).thenReturn(configProperties);
         when(configService.getServerStatus()).thenReturn("UP");
-        when(configService.getConfig(anyString(), anyString(), any(Long.class))).thenReturn(null);
+        when(configService.getConfigAndSignListener(anyString(), anyString(), anyLong(), any(Listener.class))).thenReturn(null);
 
         NacosServiceManager serviceManager = mock(NacosServiceManager.class);
         NamingService namingService = mock(NamingService.class);
         NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
         discoveryProperties.setServerAddr("127.0.0.1:8848");
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
         when(namingService.getServerStatus()).thenReturn("UP");
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -1153,7 +1165,7 @@ class NacosTemplateTest {
             TenantContextHolder.setIgnoreTenant(true);
         });
         ArgumentCaptor<Listener> cfgListenerCaptor = ArgumentCaptor.forClass(Listener.class);
-        verify(configService).addListener(eq("ctx-barrier.yml"), eq("DEFAULT_GROUP"), cfgListenerCaptor.capture());
+        verify(configService).getConfigAndSignListener(eq("ctx-barrier.yml"), eq("DEFAULT_GROUP"), anyLong(), cfgListenerCaptor.capture());
 
         // 1. 空白后台线程场景：回调后必须全部彻底清空
         MDC.clear();
@@ -1200,7 +1212,7 @@ class NacosTemplateTest {
         NamingService namingService = mock(NamingService.class);
         NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
         discoveryProperties.setServerAddr("127.0.0.1:8848");
-        when(serviceManager.getNamingService(any())).thenReturn(namingService);
+        when(serviceManager.getNamingService()).thenReturn(namingService);
 
         Instance healthyZoneA = createInstance("10.1.0.1", 8080, "zone-a", 1.0, true, true);
         Instance healthyZoneB = createInstance("10.2.0.2", 8080, "zone-b", 1.0, true, true);
@@ -1337,6 +1349,9 @@ class NacosTemplateTest {
         when(configService.getConfig(eq("rules.raw"), eq("BIZ_GROUP"), eq(2000L))).thenReturn(jsonList1);
         when(configService.getConfig(eq("routes.yml"), eq("BIZ_GROUP"), any(Long.class))).thenReturn(yamlMap);
         when(configService.getConfig(eq("missing.json"), eq("DEFAULT_GROUP"), any(Long.class))).thenReturn(null);
+        when(configService.getConfigAndSignListener(eq("rules.json"), eq("DEFAULT_GROUP"), anyLong(), any(Listener.class))).thenReturn(jsonList1);
+        when(configService.getConfigAndSignListener(eq("routes.yml"), eq("BIZ_GROUP"), anyLong(), any(Listener.class))).thenReturn(yamlMap);
+        when(configService.getConfigAndSignListener(eq("rules.raw"), eq("BIZ_GROUP"), anyLong(), any(Listener.class))).thenReturn(null);
 
         StaticListableBeanFactory onlineFactory = new StaticListableBeanFactory();
         onlineFactory.addBean("configManager", configManager);
@@ -1398,7 +1413,7 @@ class NacosTemplateTest {
 
         // 捕获底层监听器模拟后台线程（无原始上下文）增量推送与回调异常隔离
         ArgumentCaptor<Listener> listenerCaptor = ArgumentCaptor.forClass(Listener.class);
-        verify(configService).addListener(eq("rules.json"), eq("DEFAULT_GROUP"), listenerCaptor.capture());
+        verify(configService).getConfigAndSignListener(eq("rules.json"), eq("DEFAULT_GROUP"), anyLong(), listenerCaptor.capture());
 
         MDC.clear();
         UserContextHolder.clear();
@@ -1422,7 +1437,7 @@ class NacosTemplateTest {
         assertThat(template.getActiveSubscriptionCount()).isEqualTo(3);
 
         ArgumentCaptor<Listener> rawCaptor = ArgumentCaptor.forClass(Listener.class);
-        verify(configService).addListener(eq("rules.raw"), eq("BIZ_GROUP"), rawCaptor.capture());
+        verify(configService).getConfigAndSignListener(eq("rules.raw"), eq("BIZ_GROUP"), anyLong(), rawCaptor.capture());
         rawCaptor.getValue().receiveConfigInfo(jsonList2); // 异常被内部隔离，不逃逸
 
         sub1.close();
@@ -1455,6 +1470,475 @@ class NacosTemplateTest {
         assertThatThrownBy(() -> template.updateInstanceWeight("order-service", "127.0.0.1", 8080, Double.POSITIVE_INFINITY))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("weight");
+    }
+
+    @Test
+    @DisplayName("ConfigSnapshot 与 CAS 乐观锁闭环：计算 UTF-8 MD5、全重载发布且单次校验不重复解析")
+    void testConfigSnapshotComputeMd5AndPublishCasOverloads() throws Exception {
+        NacosConfigManager configManager = mock(NacosConfigManager.class);
+        ConfigService configService = mock(ConfigService.class);
+        NacosConfigProperties configProperties = new NacosConfigProperties();
+        configProperties.setGroup("DEFAULT_GROUP");
+        when(configManager.getConfigService()).thenReturn(configService);
+        when(configManager.getNacosConfigProperties()).thenReturn(configProperties);
+        when(configService.getConfig(eq("rule.yml"), eq("DEFAULT_GROUP"), anyLong()))
+                .thenReturn("name: v1\nport: 8080");
+        when(configService.getConfig(eq("absent.yml"), eq("DEFAULT_GROUP"), anyLong()))
+                .thenReturn(null);
+        when(configService.publishConfig(anyString(), anyString(), anyString(), anyString())).thenReturn(true);
+        when(configService.publishConfigCas(anyString(), anyString(), anyString(), anyString())).thenReturn(true);
+        when(configService.publishConfigCas(anyString(), anyString(), anyString(), anyString(), anyString())).thenReturn(true);
+
+        NacosConfigParser parserSpy = spy(new NacosConfigParser());
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("configManager", configManager);
+
+        NacosTemplate template = new NacosTemplate(
+                beanFactory.getBeanProvider(NacosServiceManager.class),
+                beanFactory.getBeanProvider(NacosDiscoveryProperties.class),
+                beanFactory.getBeanProvider(NacosConfigManager.class),
+                null,
+                new AtengNacosProperties(),
+                mock(NacosMetadataProvider.class),
+                beanFactory.getBeanProvider(NacosLifecycleStateMachine.class),
+                new ZoneAffinityInstanceFilter(),
+                parserSpy,
+                null,
+                null,
+                null,
+                null,
+                Runnable::run
+        );
+
+        // 1. 快照与 MD5 口径验证
+        ConfigSnapshot snapshot = template.getConfigSnapshot("rule.yml");
+        assertThat(snapshot.isPresent()).isTrue();
+        assertThat(snapshot.group()).isEqualTo("DEFAULT_GROUP");
+        assertThat(snapshot.md5()).hasSize(32).isEqualTo(template.computeConfigMd5("name: v1\nport: 8080"));
+
+        ConfigSnapshot emptySnapshot = template.getConfigSnapshot("absent.yml");
+        assertThat(emptySnapshot.isPresent()).isFalse();
+        assertThat(emptySnapshot.md5()).isEmpty();
+        assertThat(ConfigSnapshot.computeMd5(null)).isEmpty();
+
+        // 2. publishConfig(dataId, Object) 仅触发单次 validate，不经 String 重载二次校验
+        AppTestConfig obj = new AppTestConfig("v2", 8082);
+        assertThat(template.publishConfig("rule.yml", obj)).isTrue();
+        verify(parserSpy, times(1)).validate(anyString(), eq(ConfigFormat.YAML));
+
+        // 3. CAS 全重载（默认分组文本、默认分组对象、指定分组对象、指定分组枚举格式）
+        assertThat(template.publishConfigCas("rule.yml", "name: v2\nport: 8082", snapshot.md5())).isTrue();
+        assertThat(template.publishConfigCas("rule.yml", obj, snapshot.md5(), ConfigFormat.YAML)).isTrue();
+        assertThat(template.publishConfigCas("rule.yml", "BIZ_GROUP", obj, snapshot.md5(), ConfigFormat.YAML)).isTrue();
+        assertThat(template.publishConfigCas("rule.yml", "BIZ_GROUP", "name: v3\nport: 8083", snapshot.md5(), ConfigFormat.YAML)).isTrue();
+        verify(configService).publishConfigCas(eq("rule.yml"), eq("DEFAULT_GROUP"), eq("name: v2\nport: 8082"), eq(snapshot.md5()));
+        verify(configService).publishConfigCas(eq("rule.yml"), eq("BIZ_GROUP"), eq("name: v3\nport: 8083"), eq(snapshot.md5()), eq("yaml"));
+    }
+
+    @Test
+    @DisplayName("getConfigOrDefault 全重载：命中返回远端值，缺失/空白/离线安全返回缺省值")
+    void testGetConfigOrDefaultOverloads() throws Exception {
+        NacosConfigManager configManager = mock(NacosConfigManager.class);
+        ConfigService configService = mock(ConfigService.class);
+        when(configManager.getConfigService()).thenReturn(configService);
+        when(configService.getConfig(eq("hit.yml"), eq("DEFAULT_GROUP"), anyLong())).thenReturn("name: live\nport: 9000");
+        when(configService.getConfig(eq("blank.yml"), eq("DEFAULT_GROUP"), anyLong())).thenReturn("   ");
+        when(configService.getConfig(eq("miss.json"), eq("G1"), anyLong())).thenReturn(null);
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("configManager", configManager);
+        NacosTemplate template = new NacosTemplate(
+                beanFactory.getBeanProvider(NacosServiceManager.class),
+                beanFactory.getBeanProvider(NacosDiscoveryProperties.class),
+                beanFactory.getBeanProvider(NacosConfigManager.class),
+                new AtengNacosProperties(),
+                mock(NacosMetadataProvider.class),
+                beanFactory.getBeanProvider(NacosLifecycleStateMachine.class),
+                new ZoneAffinityInstanceFilter()
+        );
+
+        AppTestConfig fallback = new AppTestConfig("default", 8080);
+        assertThat(template.getConfigOrDefault("hit.yml", "fallback-text")).contains("live");
+        assertThat(template.getConfigOrDefault("blank.yml", "fallback-text")).isEqualTo("fallback-text");
+        assertThat(template.getConfigOrDefault("hit.yml", AppTestConfig.class, fallback).getPort()).isEqualTo(9000);
+        assertThat(template.getConfigOrDefault("blank.yml", AppTestConfig.class, fallback)).isSameAs(fallback);
+
+        TypeReference<List<AppTestConfig>> listRef = new TypeReference<>() {};
+        List<AppTestConfig> defaultList = List.of(fallback);
+        assertThat(template.getConfigOrDefault("miss.json", "G1", listRef, defaultList)).isSameAs(defaultList);
+    }
+
+    @Test
+    @DisplayName("subscribeConfigOptional 删除感知与异常联动：配置清空推送 Optional.empty，回调失败联动告警事件与指标")
+    void testSubscribeConfigOptionalDeleteAwarenessAndFailureLinkage() throws Exception {
+        NacosConfigManager configManager = mock(NacosConfigManager.class);
+        ConfigService configService = mock(ConfigService.class);
+        when(configManager.getConfigService()).thenReturn(configService);
+        when(configService.getConfigAndSignListener(eq("opt.yml"), eq("DEFAULT_GROUP"), anyLong(), any(Listener.class)))
+                .thenReturn("name: init\nport: 8000");
+
+        NacosMetricsManager metricsManager = mock(NacosMetricsManager.class);
+        ApplicationEventPublisher eventPublisher = mock(ApplicationEventPublisher.class);
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("configManager", configManager);
+        beanFactory.addBean("metricsManager", metricsManager);
+
+        NacosTemplate template = new NacosTemplate(
+                beanFactory.getBeanProvider(NacosServiceManager.class),
+                beanFactory.getBeanProvider(NacosDiscoveryProperties.class),
+                beanFactory.getBeanProvider(NacosConfigManager.class),
+                null,
+                new AtengNacosProperties(),
+                mock(NacosMetadataProvider.class),
+                beanFactory.getBeanProvider(NacosLifecycleStateMachine.class),
+                new ZoneAffinityInstanceFilter(),
+                new NacosConfigParser(),
+                null,
+                beanFactory.getBeanProvider(NacosMetricsManager.class),
+                eventPublisher,
+                null,
+                Runnable::run
+        );
+
+        List<Optional<AppTestConfig>> received = new ArrayList<>();
+        AutoCloseable sub = template.subscribeConfigOptional("opt.yml", AppTestConfig.class, opt -> {
+            received.add(opt);
+            if (opt.isPresent() && "boom".equals(opt.get().getName())) {
+                throw new IllegalStateException("Callback failure password=super-secret");
+            }
+        });
+
+        ArgumentCaptor<Listener> listenerCaptor = ArgumentCaptor.forClass(Listener.class);
+        verify(configService).getConfigAndSignListener(eq("opt.yml"), eq("DEFAULT_GROUP"), anyLong(), listenerCaptor.capture());
+
+        // 1. 首帧命中
+        assertThat(received).hasSize(1);
+        assertThat(received.get(0)).isPresent();
+
+        // 2. 远端配置被删除（推送 null / 空白）-> 明确收到 Optional.empty()
+        listenerCaptor.getValue().receiveConfigInfo(null);
+        listenerCaptor.getValue().receiveConfigInfo("  ");
+        assertThat(received).hasSize(3);
+        assertThat(received.get(1)).isEmpty();
+        assertThat(received.get(2)).isEmpty();
+
+        // 3. 回调异常触发指标记账 + 脱敏后的 SafeConfigRefreshFailureEvent 告警事件
+        listenerCaptor.getValue().receiveConfigInfo("name: boom\nport: 9999");
+        verify(metricsManager).recordRefreshFailure(anyLong(), anyString());
+        ArgumentCaptor<SafeConfigRefreshFailureEvent> eventCaptor = ArgumentCaptor.forClass(SafeConfigRefreshFailureEvent.class);
+        verify(eventPublisher).publishEvent(eventCaptor.capture());
+        assertThat(eventCaptor.getValue().getDataId()).isEqualTo("opt.yml");
+        assertThat(eventCaptor.getValue().getErrorMessage()).doesNotContain("super-secret");
+
+        // 4. 关闭后不再投递滞后推送
+        sub.close();
+        listenerCaptor.getValue().receiveConfigInfo("name: after-close\nport: 7777");
+        assertThat(received).hasSize(4);
+    }
+
+    @Test
+    @DisplayName("subscribeInstances 首帧与增量口径一致：healthyOnly=true 过滤脏节点，healthyOnly=false 保留全量，关闭后阻断交付")
+    void testSubscribeInstancesHealthyOnlyAndAllModeConsistency() throws Exception {
+        NacosServiceManager serviceManager = mock(NacosServiceManager.class);
+        NamingService namingService = mock(NamingService.class);
+        NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
+        discoveryProperties.setServerAddr("127.0.0.1:8848");
+        when(serviceManager.getNamingService()).thenReturn(namingService);
+
+        Instance healthy = createInstance("10.0.0.1", 8080, "az1", 1.0, true, true);
+        Instance zeroWeight = createInstance("10.0.0.2", 8080, "az1", 0.0, true, true);
+        Instance unhealthy = createInstance("10.0.0.3", 8080, "az1", 1.0, false, true);
+
+        when(namingService.selectInstances(eq("svc-a"), eq("DEFAULT_GROUP"), eq(true)))
+                .thenReturn(List.of(healthy, zeroWeight, unhealthy));
+        when(namingService.getAllInstances(eq("svc-b"), eq("DEFAULT_GROUP")))
+                .thenReturn(List.of(healthy, zeroWeight, unhealthy));
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("serviceManager", serviceManager);
+        beanFactory.addBean("discoveryProperties", discoveryProperties);
+
+        NacosTemplate template = new NacosTemplate(
+                beanFactory.getBeanProvider(NacosServiceManager.class),
+                beanFactory.getBeanProvider(NacosDiscoveryProperties.class),
+                new AtengNacosProperties(),
+                mock(NacosMetadataProvider.class),
+                beanFactory.getBeanProvider(NacosLifecycleStateMachine.class),
+                new ZoneAffinityInstanceFilter()
+        );
+
+        AtomicReference<List<Instance>> healthyRef = new AtomicReference<>();
+        AutoCloseable subHealthy = template.subscribeInstances("svc-a", healthyRef::set);
+        assertThat(healthyRef.get()).hasSize(1);
+
+        ArgumentCaptor<com.alibaba.nacos.api.naming.listener.EventListener> healthyCaptor =
+                ArgumentCaptor.forClass(com.alibaba.nacos.api.naming.listener.EventListener.class);
+        verify(namingService).subscribe(eq("svc-a"), eq("DEFAULT_GROUP"), healthyCaptor.capture());
+        // 增量推送携带不健康和零权重节点，默认 healthyOnly=true 下严格过滤
+        healthyCaptor.getValue().onEvent(new com.alibaba.nacos.api.naming.listener.NamingEvent(
+                "svc-a", "DEFAULT_GROUP", "", List.of(healthy, zeroWeight, unhealthy)));
+        assertThat(healthyRef.get()).hasSize(1).extracting(Instance::getIp).containsExactly("10.0.0.1");
+
+        // 关闭后滞后事件绝不触发回调
+        subHealthy.close();
+        healthyRef.set(null);
+        healthyCaptor.getValue().onEvent(new com.alibaba.nacos.api.naming.listener.NamingEvent(
+                "svc-a", "DEFAULT_GROUP", "", List.of(healthy)));
+        assertThat(healthyRef.get()).isNull();
+
+        // healthyOnly=false 保留全部实例用于运维观测
+        AtomicReference<List<Instance>> allRef = new AtomicReference<>();
+        AutoCloseable subAll = template.subscribeInstances("svc-b", "DEFAULT_GROUP", null, false, allRef::set);
+        assertThat(allRef.get()).hasSize(3);
+        subAll.close();
+    }
+
+    @Test
+    @DisplayName("单订阅串行最新优先调度器：并发突刺自动折叠保留最新帧，严格单线程串行且关闭即熔断")
+    void testSubscriptionDispatcherSerializedLatestWinsAndCloseFence() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            CountDownLatch firstStarted = new CountDownLatch(1);
+            CountDownLatch releaseFirst = new CountDownLatch(1);
+            CountDownLatch latestDelivered = new CountDownLatch(1);
+            AtomicInteger concurrentExecutions = new AtomicInteger(0);
+            AtomicInteger maxConcurrency = new AtomicInteger(0);
+            List<String> delivered = Collections.synchronizedList(new ArrayList<>());
+
+            NacosSubscriptionDispatcher<String> dispatcher = new NacosSubscriptionDispatcher<>(
+                    "test-sub",
+                    pool,
+                    delivery -> {
+                        int active = concurrentExecutions.incrementAndGet();
+                        maxConcurrency.accumulateAndGet(active, Math::max);
+                        try {
+                            String payload = delivery.payload();
+                            delivered.add(payload);
+                            if ("v1".equals(payload)) {
+                                firstStarted.countDown();
+                                try {
+                                    releaseFirst.await(5, TimeUnit.SECONDS);
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            } else if ("v50".equals(payload)) {
+                                latestDelivered.countDown();
+                            }
+                        } finally {
+                            concurrentExecutions.decrementAndGet();
+                        }
+                    }
+            );
+
+            dispatcher.submit("v1", true);
+            assertThat(firstStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // 在首帧执行期间高频连续提交 49 帧，Latest-Wins 折叠应仅消费最终帧 v50
+            for (int i = 2; i <= 50; i++) {
+                dispatcher.submit("v" + i, true);
+            }
+            releaseFirst.countDown();
+
+            assertThat(latestDelivered.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(maxConcurrency.get()).isEqualTo(1);
+            assertThat(delivered).containsExactly("v1", "v50");
+
+            // 增量推送到达后迟到的 submitInitial 绝不反盖新状态
+            dispatcher.submitInitial("stale-initial", false);
+            Thread.sleep(50);
+            assertThat(delivered).containsExactly("v1", "v50");
+
+            // 关闭后提交直接丢弃
+            dispatcher.close();
+            dispatcher.submit("v51", true);
+            Thread.sleep(50);
+            assertThat(delivered).containsExactly("v1", "v50");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("对称注册注销、批量操作与分页 Fail-Fast 参数防御")
+    void testSymmetricInstanceRegisterDeregisterAndBatchAndGetServicesValidation() throws Exception {
+        NacosServiceManager serviceManager = mock(NacosServiceManager.class);
+        NamingService namingService = mock(NamingService.class);
+        NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
+        discoveryProperties.setServerAddr("127.0.0.1:8848");
+        when(serviceManager.getNamingService()).thenReturn(namingService);
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("serviceManager", serviceManager);
+        beanFactory.addBean("discoveryProperties", discoveryProperties);
+
+        NacosTemplate template = new NacosTemplate(
+                beanFactory.getBeanProvider(NacosServiceManager.class),
+                beanFactory.getBeanProvider(NacosDiscoveryProperties.class),
+                new AtengNacosProperties(),
+                mock(NacosMetadataProvider.class),
+                beanFactory.getBeanProvider(NacosLifecycleStateMachine.class),
+                new ZoneAffinityInstanceFilter()
+        );
+
+        // 1. 分页非法参数 Fail-Fast
+        assertThatThrownBy(() -> template.getServices(0, 10)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> template.getServices(1, 0)).isInstanceOf(IllegalArgumentException.class);
+
+        // 2. 端口非法 Fail-Fast
+        assertThatThrownBy(() -> template.registerInstance("edge-svc", "10.0.0.1", 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> template.deregisterInstance("edge-svc", "10.0.0.1", 70000)).isInstanceOf(IllegalArgumentException.class);
+
+        // 3. 单实例与批量对称注册注销
+        template.registerInstance("edge-svc", "10.0.0.1", 8080);
+        template.deregisterInstance("edge-svc", "10.0.0.1", 8080);
+        verify(namingService).registerInstance(eq("edge-svc"), eq("DEFAULT_GROUP"), any(Instance.class));
+        verify(namingService).deregisterInstance(eq("edge-svc"), eq("DEFAULT_GROUP"), any(Instance.class));
+
+        List<Instance> batch = List.of(createInstance("10.0.0.1", 8080, "az1", 1.0, true, true));
+        template.batchRegisterInstances("edge-svc", "EDGE_GROUP", batch);
+        template.batchDeregisterInstances("edge-svc", "EDGE_GROUP", batch);
+        verify(namingService).batchRegisterInstance(eq("edge-svc"), eq("EDGE_GROUP"), eq(batch));
+        verify(namingService).batchDeregisterInstance(eq("edge-svc"), eq("EDGE_GROUP"), eq(batch));
+    }
+
+    @Test
+    @DisplayName("加权随机选路：selectOneHealthyInstance 按实例权重比例概率分布选取")
+    void testWeightedRandomSelectOneHealthyInstance() throws Exception {
+        NacosServiceManager serviceManager = mock(NacosServiceManager.class);
+        NamingService namingService = mock(NamingService.class);
+        NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
+        discoveryProperties.setServerAddr("127.0.0.1:8848");
+        when(serviceManager.getNamingService()).thenReturn(namingService);
+
+        Instance heavy = createInstance("10.0.0.1", 8080, "az1", 99.0, true, true);
+        Instance light = createInstance("10.0.0.2", 8080, "az1", 1.0, true, true);
+        when(namingService.selectInstances(eq("weighted-svc"), eq("DEFAULT_GROUP"), eq(true)))
+                .thenReturn(List.of(heavy, light));
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("serviceManager", serviceManager);
+        beanFactory.addBean("discoveryProperties", discoveryProperties);
+
+        NacosTemplate template = new NacosTemplate(
+                beanFactory.getBeanProvider(NacosServiceManager.class),
+                beanFactory.getBeanProvider(NacosDiscoveryProperties.class),
+                new AtengNacosProperties(),
+                mock(NacosMetadataProvider.class),
+                beanFactory.getBeanProvider(NacosLifecycleStateMachine.class),
+                new ZoneAffinityInstanceFilter()
+        );
+
+        int heavyHits = 0;
+        for (int i = 0; i < 200; i++) {
+            Optional<Instance> picked = template.selectOneHealthyInstance("weighted-svc");
+            assertThat(picked).isPresent();
+            if ("10.0.0.1".equals(picked.get().getIp())) {
+                heavyHits++;
+            }
+        }
+        // 99:1 权重比在 200 次采样中重节点必然占据压倒性多数
+        assertThat(heavyHits).isGreaterThan(170);
+    }
+
+    @Test
+    @DisplayName("批量元数据维护：单次 gRPC 推送同步 provider，远端失败原子回滚本地属性，禁止 null 值")
+    void testBatchMetadataRegisterRemoveSyncAndRollbackOnFailure() throws Exception {
+        NacosServiceManager serviceManager = mock(NacosServiceManager.class);
+        NamingService namingService = mock(NamingService.class);
+        NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
+        discoveryProperties.setServerAddr("127.0.0.1:8848");
+        discoveryProperties.setService("meta-svc");
+        discoveryProperties.setIp("10.0.0.9");
+        discoveryProperties.setPort(8080);
+        discoveryProperties.setMetadata(new LinkedHashMap<>(Map.of("existing", "v0")));
+        when(serviceManager.getNamingService()).thenReturn(namingService);
+        when(namingService.getAllInstances(anyString(), anyString())).thenReturn(Collections.emptyList());
+
+        NacosMetadataProvider metadataProvider = mock(NacosMetadataProvider.class);
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("serviceManager", serviceManager);
+        beanFactory.addBean("discoveryProperties", discoveryProperties);
+
+        NacosTemplate template = new NacosTemplate(
+                beanFactory.getBeanProvider(NacosServiceManager.class),
+                beanFactory.getBeanProvider(NacosDiscoveryProperties.class),
+                new AtengNacosProperties(),
+                metadataProvider,
+                beanFactory.getBeanProvider(NacosLifecycleStateMachine.class),
+                new ZoneAffinityInstanceFilter()
+        );
+
+        // 1. null value Fail-Fast
+        assertThatThrownBy(() -> template.registerMetadata("k1", null)).isInstanceOf(IllegalArgumentException.class);
+
+        // 2. 批量写入单次 gRPC 推送并同步 metadataProvider
+        Map<String, String> batch = new LinkedHashMap<>();
+        batch.put("k1", "v1");
+        batch.put("api-token", "secret-val");
+        template.registerMetadata(batch);
+        verify(namingService, times(1)).registerInstance(eq("meta-svc"), eq("DEFAULT_GROUP"), any(Instance.class));
+        verify(metadataProvider).updateMetadata(batch);
+        assertThat(discoveryProperties.getMetadata()).containsEntry("k1", "v1").containsEntry("api-token", "secret-val");
+
+        // 3. 远端推送失败自动回滚本地 discoveryProperties，且不污染 metadataProvider
+        doThrow(new NacosException(500, "gRPC write failed"))
+                .when(namingService).registerInstance(eq("meta-svc"), eq("DEFAULT_GROUP"), any(Instance.class));
+        assertThatThrownBy(() -> template.registerMetadata(Map.of("existing", "dirty", "k2", "v2")))
+                .isInstanceOf(BusinessException.class);
+        assertThat(discoveryProperties.getMetadata())
+                .containsEntry("existing", "v0")
+                .doesNotContainKey("k2");
+
+        // 4. 批量移除失败同样原子回滚本地键
+        assertThatThrownBy(() -> template.removeMetadata(List.of("existing", "k1")))
+                .isInstanceOf(BusinessException.class);
+        assertThat(discoveryProperties.getMetadata())
+                .containsEntry("existing", "v0")
+                .containsEntry("k1", "v1");
+    }
+
+    @Test
+    @DisplayName("服务发现可用性与连接懒探测：尊重 discovery.enabled=false，就绪后自动触发一次连接监听器扫描")
+    void testIsDiscoveryAvailableHonorsDiscoveryEnabledFalseAndTriggersLazyConnectionScan() throws Exception {
+        NacosServiceManager serviceManager = mock(NacosServiceManager.class);
+        NamingService namingService = mock(NamingService.class);
+        NacosConnectionManager connectionManager = mock(NacosConnectionManager.class);
+        NacosDiscoveryProperties discoveryProperties = new NacosDiscoveryProperties();
+        discoveryProperties.setServerAddr("127.0.0.1:8848");
+        when(serviceManager.getNamingService()).thenReturn(namingService);
+        when(namingService.getAllInstances(anyString(), anyString())).thenReturn(Collections.emptyList());
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("serviceManager", serviceManager);
+        beanFactory.addBean("discoveryProperties", discoveryProperties);
+        beanFactory.addBean("connectionManager", connectionManager);
+
+        // 1. discovery.enabled=false 时严格判定为不可用
+        MockEnvironment disabledEnv = new MockEnvironment()
+                .withProperty("spring.cloud.nacos.discovery.enabled", "false");
+        NacosTemplate disabledTemplate = new NacosTemplate(
+                beanFactory.getBeanProvider(NacosServiceManager.class),
+                beanFactory.getBeanProvider(NacosDiscoveryProperties.class),
+                null, null, new AtengNacosProperties(), mock(NacosMetadataProvider.class),
+                beanFactory.getBeanProvider(NacosLifecycleStateMachine.class), new ZoneAffinityInstanceFilter(),
+                null, beanFactory.getBeanProvider(NacosConnectionManager.class), null, null, disabledEnv, Runnable::run
+        );
+        assertThat(disabledTemplate.isDiscoveryAvailable()).isFalse();
+
+        // 2. 启用状态下多次访问 NamingService 仅触发一次懒扫描挂接
+        MockEnvironment enabledEnv = new MockEnvironment()
+                .withProperty("spring.cloud.nacos.discovery.enabled", "true");
+        NacosTemplate enabledTemplate = new NacosTemplate(
+                beanFactory.getBeanProvider(NacosServiceManager.class),
+                beanFactory.getBeanProvider(NacosDiscoveryProperties.class),
+                null, null, new AtengNacosProperties(), mock(NacosMetadataProvider.class),
+                beanFactory.getBeanProvider(NacosLifecycleStateMachine.class), new ZoneAffinityInstanceFilter(),
+                null, beanFactory.getBeanProvider(NacosConnectionManager.class), null, null, enabledEnv, Runnable::run
+        );
+        assertThat(enabledTemplate.isDiscoveryAvailable()).isTrue();
+        enabledTemplate.getAllInstances("svc-1");
+        enabledTemplate.getAllInstances("svc-2");
+        verify(connectionManager, times(1)).registerListeners();
     }
 
 

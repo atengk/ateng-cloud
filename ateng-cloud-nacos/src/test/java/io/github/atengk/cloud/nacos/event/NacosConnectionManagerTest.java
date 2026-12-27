@@ -94,6 +94,33 @@ class NacosConnectionManagerTest {
 
         // 2. 容器关闭 destroy 清理
         manager.destroy();
+        assertThat(manager.isDestroyed()).isTrue();
         assertThat(manager.getRegisteredClients()).isEmpty();
+
+        // 3. 销毁后严禁再次注册新客户端
+        RpcClient lateClient = mock(RpcClient.class);
+        when(lateClient.getName()).thenReturn("late-client");
+        assertThat(manager.registerToClient(lateClient)).isFalse();
+        assertThat(manager.registerListeners()).isZero();
+        assertThat(manager.getRegisteredClients()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("基于 RpcClient.getLabels 记录客户端模块快照")
+    void testRegisteredClientModulesSnapshot() {
+        ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        NacosConnectionManager manager = new NacosConnectionManager(
+                publisher,
+                beanFactory.getBeanProvider(io.github.atengk.cloud.nacos.metrics.NacosMetricsManager.class)
+        );
+
+        RpcClient client = mock(RpcClient.class);
+        when(client.getName()).thenReturn("uuid-client-1");
+        when(client.getLabels()).thenReturn(java.util.Map.of("module", "naming"));
+
+        assertThat(manager.registerToClient(client)).isTrue();
+        assertThat(manager.getRegisteredClientModules())
+                .containsEntry("uuid-client-1", NacosConnectionEvent.ModuleType.NAMING);
     }
 }

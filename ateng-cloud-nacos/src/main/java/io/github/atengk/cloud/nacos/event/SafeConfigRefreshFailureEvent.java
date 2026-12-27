@@ -1,5 +1,6 @@
 package io.github.atengk.cloud.nacos.event;
 
+import io.github.atengk.cloud.nacos.mask.ConfigMasker;
 import org.springframework.context.ApplicationEvent;
 import org.springframework.lang.Nullable;
 
@@ -99,9 +100,9 @@ public class SafeConfigRefreshFailureEvent extends ApplicationEvent {
                 "dataId='" + dataId + '\'' +
                 ", group='" + group + '\'' +
                 ", changedKeys=" + changedKeys +
-                ", errorMessage='" + errorMessage + '\'' +
+                ", errorMessage='" + ConfigMasker.maskMessage(errorMessage) + '\'' +
                 ", traceId='" + traceId + '\'' +
-                ", cause=" + (cause != null ? cause.getClass().getName() + ": " + cause.getMessage() : "null") +
+                ", cause=" + (cause != null ? cause.getClass().getName() + ": " + ConfigMasker.maskMessage(cause.getMessage()) : "null") +
                 '}';
     }
 }

@@ -51,7 +51,7 @@ public final class NacosConfigConstants {
             throw new IllegalArgumentException("appName must not be blank");
         }
         if (profile != null && !profile.isBlank()) {
-            return appName + "-" + profile.trim() + ".yaml";
+            return appName.trim() + "-" + profile.trim() + ".yaml";
         }
         return appName.trim() + ".yaml";
     }

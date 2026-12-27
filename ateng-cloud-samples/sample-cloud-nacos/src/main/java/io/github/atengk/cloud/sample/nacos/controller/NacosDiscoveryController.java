@@ -13,6 +13,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -156,6 +157,48 @@ public class NacosDiscoveryController {
     @DeleteMapping("/metadata")
     public Result<Void> removeMetadata(@RequestParam String key) {
         nacosTemplate.removeMetadata(key);
+        return Result.success();
+    }
+
+    /**
+     * 批量原子注册当前实例元数据（单次 gRPC 推送，远端失败自动回滚本地属性）
+     */
+    @PostMapping("/metadata/batch")
+    public Result<Void> registerMetadataBatch(@RequestBody Map<String, String> entries) {
+        nacosTemplate.registerMetadata(entries);
+        return Result.success();
+    }
+
+    /**
+     * 批量原子移除当前实例元数据（单次 gRPC 推送，远端失败自动回滚本地属性）
+     */
+    @DeleteMapping("/metadata/batch")
+    public Result<Void> removeMetadataBatch(@RequestBody List<String> keys) {
+        nacosTemplate.removeMetadata(keys);
+        return Result.success();
+    }
+
+    /**
+     * 编程式注册指定服务实例（与注销接口严格对称，用于边缘/代理节点治理）
+     */
+    @PostMapping("/instance/register")
+    public Result<Void> registerInstance(@RequestParam String serviceName,
+                                         @RequestParam(required = false) String groupName,
+                                         @RequestParam String ip,
+                                         @RequestParam int port) {
+        nacosTemplate.registerInstance(serviceName, groupName, ip, port);
+        return Result.success();
+    }
+
+    /**
+     * 编程式注销指定服务实例（与注册接口严格对称）
+     */
+    @DeleteMapping("/instance/register")
+    public Result<Void> deregisterInstance(@RequestParam String serviceName,
+                                           @RequestParam(required = false) String groupName,
+                                           @RequestParam String ip,
+                                           @RequestParam int port) {
+        nacosTemplate.deregisterInstance(serviceName, groupName, ip, port);
         return Result.success();
     }
 
