@@ -10,6 +10,7 @@ import org.springframework.cloud.client.loadbalancer.RequestData;
 import org.springframework.cloud.client.loadbalancer.RequestDataContext;
 import org.springframework.cloud.loadbalancer.core.DelegatingServiceInstanceListSupplier;
 import org.springframework.cloud.loadbalancer.core.ServiceInstanceListSupplier;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 import reactor.core.publisher.Flux;
 
@@ -21,9 +22,13 @@ import java.util.Map;
  * 响应式网关金丝雀灰度与平滑降级服务实例提供者
  *
  * <p>核心治理语义：
- * 1. 精准匹配 Nacos 等注册中心服务实例元数据中的 {@code metadata.tag}；
- * 2. 携带灰度标签流量严格调度至对应灰度节点，未染色流量调度至基线默认实例；
- * 3. 当灰度节点全部下线或未配置对应标签时，在 {@code fallbackToDefault=true} 下平滑降级至基线默认实例，杜绝 503 报警。</p>
+ * <ol>
+ *     <li>精准匹配 Nacos 等注册中心服务实例元数据中的 {@code metadata.tag}（兼容 {@code traffic-tag}、{@code traffic.tag}、{@code gray}，自动 trim）；</li>
+ *     <li>携带有效灰度标签流量严格调度至对应灰度节点；未染色或携带基线标识（{@code default/baseline/none}）流量调度至基线默认实例；</li>
+ *     <li>配合前置 {@link RoutableHealthServiceInstanceListSupplier}，当灰度节点全部下线或不健康时，
+ *     在 {@code fallbackToDefault=true} 下自动平滑降级至健康基线实例，杜绝僵尸节点引发 503。</li>
+ * </ol>
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-28
@@ -55,10 +60,10 @@ public class GrayServiceInstanceListSupplier extends DelegatingServiceInstanceLi
      * 根据流量染色标签过滤目标服务实例
      *
      * @param instances 原始可用服务实例列表
-     * @param tag       染色标签 (可为 null)
+     * @param tag       染色标签（可为 null）
      * @return 过滤或平滑降级后的服务实例列表
      */
-    public List<ServiceInstance> filterByTag(List<ServiceInstance> instances, String tag) {
+    public List<ServiceInstance> filterByTag(List<ServiceInstance> instances, @Nullable String tag) {
         if (instances == null || instances.isEmpty()) {
             return Collections.emptyList();
         }
@@ -68,8 +73,8 @@ public class GrayServiceInstanceListSupplier extends DelegatingServiceInstanceLi
             return instances;
         }
 
-        // 2. 若请求携带了灰度染色标签
-        if (StringUtils.hasText(tag)) {
+        // 2. 若请求携带了非基线灰度染色标签
+        if (StringUtils.hasText(tag) && !isBaselineTag(tag.trim())) {
             String trimmedTag = tag.trim();
             List<ServiceInstance> taggedInstances = instances.stream()
                     .filter(inst -> matchTag(inst, trimmedTag))
@@ -81,7 +86,7 @@ public class GrayServiceInstanceListSupplier extends DelegatingServiceInstanceLi
                 return Collections.unmodifiableList(taggedInstances);
             }
 
-            // 灰度节点全部下线或不存在
+            // 灰度节点全部下线或不健康
             if (properties.isFallbackToDefault()) {
                 log.warn("[GatewayGray] 灰度节点全部下线或未配置对应标签，触发平滑降级至基线实例 [serviceId={}, tag={}]",
                         getServiceId(), trimmedTag);
@@ -93,13 +98,10 @@ public class GrayServiceInstanceListSupplier extends DelegatingServiceInstanceLi
             }
         }
 
-        // 3. 未携带灰度标签的普通基线流量，优先路由至基线实例
+        // 3. 未携带灰度标签或携带基线标识的普通流量，优先路由至基线实例
         return filterBaselineInstances(instances);
     }
 
-    /**
-     * 过滤基线默认实例 (未配置 tag 或 tag 为 default / baseline 的实例)
-     */
     private List<ServiceInstance> filterBaselineInstances(List<ServiceInstance> instances) {
         List<ServiceInstance> baselineInstances = instances.stream()
                 .filter(this::isBaselineInstance)
@@ -113,27 +115,30 @@ public class GrayServiceInstanceListSupplier extends DelegatingServiceInstanceLi
         return instances;
     }
 
-    /**
-     * 判定实例是否匹配指定的灰度标签
-     */
     private boolean matchTag(ServiceInstance instance, String targetTag) {
         String instanceTag = extractInstanceTag(instance);
-        return targetTag != null && targetTag.equalsIgnoreCase(instanceTag);
+        return targetTag != null && instanceTag != null && targetTag.equalsIgnoreCase(instanceTag);
     }
 
-    /**
-     * 判定实例是否为基线实例
-     */
     private boolean isBaselineInstance(ServiceInstance instance) {
         String tag = extractInstanceTag(instance);
-        return !StringUtils.hasText(tag)
-                || "default".equalsIgnoreCase(tag)
-                || "baseline".equalsIgnoreCase(tag);
+        return isBaselineTag(tag);
     }
 
     /**
-     * 从服务实例元数据中提取灰度染色标签 (兼容 tag / traffic-tag / traffic.tag)
+     * 判断标签是否属于基线默认语义（空、{@code default}、{@code baseline} 或 {@code none}）
      */
+    public static boolean isBaselineTag(@Nullable String tag) {
+        if (!StringUtils.hasText(tag)) {
+            return true;
+        }
+        String trimmed = tag.trim();
+        return "default".equalsIgnoreCase(trimmed)
+                || "baseline".equalsIgnoreCase(trimmed)
+                || "none".equalsIgnoreCase(trimmed);
+    }
+
+    @Nullable
     private String extractInstanceTag(ServiceInstance instance) {
         if (instance == null || instance.getMetadata() == null) {
             return null;
@@ -149,12 +154,10 @@ public class GrayServiceInstanceListSupplier extends DelegatingServiceInstanceLi
         if (!StringUtils.hasText(tag)) {
             tag = meta.get("gray");
         }
-        return tag;
+        return StringUtils.hasText(tag) ? tag.trim() : null;
     }
 
-    /**
-     * 从负载均衡请求上下文中提取灰度染色标签
-     */
+    @Nullable
     private String extractTagFromRequest(Request<?> request) {
         if (request == null) {
             return null;

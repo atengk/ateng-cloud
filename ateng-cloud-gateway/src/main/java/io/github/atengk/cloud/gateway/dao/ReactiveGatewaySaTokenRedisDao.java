@@ -24,10 +24,9 @@ import java.util.concurrent.TimeoutException;
 /**
  * 网关分布式 Sa-Token 响应式 Redis 会话与数据持久层实现（基于 {@link ReactiveStringRedisTemplate}）
  *
- * <p>当网关仅装配 {@link ReactiveStringRedisTemplate}（未提供同步 {@code StringRedisTemplate}）时作为回退实现生效：
- * 与 {@code ateng-boot-satoken} {@code SaTokenRedisDao} 保持 100% 线协议兼容（零自定义前缀、纯净 JSON 载荷、
- * {@code SET KEEPTTL} 与 {@code SCAN} 游标扫描），并通过有界超时的 {@code CompletableFuture#get}
- * 适配同步 {@link SaTokenDao} 契约，避免 {@code Mono.block()} 在 Reactor Netty 非阻塞线程抛出异常。</p>
+ * <p>与 {@code ateng-boot-satoken:1.2.2} 保持 100% 线协议一致，且配合 {@code SaTokenGatewayFilter}
+ * 异步卸载至 {@code Schedulers.boundedElastic()} 执行，彻底避免 Netty/Lettuce EventLoop 阻塞与自死锁；
+ * {@link #searchData} 对 {@code keyword} 执行 Redis Glob 元字符转义并受 {@link #DEFAULT_MAX_SCAN_KEYS} 硬上限保护。</p>
  *
  * @author Ateng
  * @since 2026-11-28
@@ -35,21 +34,30 @@ import java.util.concurrent.TimeoutException;
 public class ReactiveGatewaySaTokenRedisDao implements SaTokenDaoByObjectFollowString, SaTokenDao {
 
     private static final long DEFAULT_TIMEOUT_MILLIS = 3000L;
+    public static final int DEFAULT_MAX_SCAN_KEYS = GatewaySaTokenRedisDao.DEFAULT_MAX_SCAN_KEYS;
 
     private final ReactiveStringRedisTemplate reactiveStringRedisTemplate;
     private final long operationTimeoutMillis;
+    private final int maxScanKeys;
 
     public ReactiveGatewaySaTokenRedisDao(ReactiveStringRedisTemplate reactiveStringRedisTemplate) {
-        this(reactiveStringRedisTemplate, Duration.ofMillis(DEFAULT_TIMEOUT_MILLIS));
+        this(reactiveStringRedisTemplate, Duration.ofMillis(DEFAULT_TIMEOUT_MILLIS), DEFAULT_MAX_SCAN_KEYS);
     }
 
     public ReactiveGatewaySaTokenRedisDao(ReactiveStringRedisTemplate reactiveStringRedisTemplate, Duration operationTimeout) {
+        this(reactiveStringRedisTemplate, operationTimeout, DEFAULT_MAX_SCAN_KEYS);
+    }
+
+    public ReactiveGatewaySaTokenRedisDao(ReactiveStringRedisTemplate reactiveStringRedisTemplate,
+                                          Duration operationTimeout,
+                                          int maxScanKeys) {
         this.reactiveStringRedisTemplate = Objects.requireNonNull(
                 reactiveStringRedisTemplate, "reactiveStringRedisTemplate 不能为空");
         long millis = (operationTimeout != null && !operationTimeout.isNegative() && !operationTimeout.isZero())
                 ? operationTimeout.toMillis()
                 : DEFAULT_TIMEOUT_MILLIS;
         this.operationTimeoutMillis = Math.max(1L, millis);
+        this.maxScanKeys = maxScanKeys > 0 ? maxScanKeys : DEFAULT_MAX_SCAN_KEYS;
     }
 
     @Override
@@ -112,7 +120,6 @@ public class ReactiveGatewaySaTokenRedisDao implements SaTokenDaoByObjectFollowS
             return SaTokenDao.NOT_VALUE_EXPIRE;
         }
         Duration expire = await(reactiveStringRedisTemplate.getExpire(key), "getTimeout");
-        // Spring Data Redis ReactiveRedisTemplate.getExpire: -2 映射 Mono.empty() -> null; -1 映射 Duration.ZERO
         if (expire == null || expire.isNegative()) {
             return SaTokenDao.NOT_VALUE_EXPIRE;
         }
@@ -125,7 +132,11 @@ public class ReactiveGatewaySaTokenRedisDao implements SaTokenDaoByObjectFollowS
 
     @Override
     public void updateTimeout(String key, long timeout) {
-        if (key == null) {
+        if (key == null || timeout <= SaTokenDao.NOT_VALUE_EXPIRE) {
+            return;
+        }
+        if (timeout == 0L) {
+            await(reactiveStringRedisTemplate.delete(key), "deleteOnZeroTimeout");
             return;
         }
         if (timeout == SaTokenDao.NEVER_EXPIRE) {
@@ -140,12 +151,17 @@ public class ReactiveGatewaySaTokenRedisDao implements SaTokenDaoByObjectFollowS
 
     @Override
     public List<String> searchData(String prefix, String keyword, int start, int size, boolean sortType) {
-        String matchPattern = (prefix != null ? prefix : "") + "*" + (keyword != null ? keyword : "") + "*";
+        String safePrefix = prefix != null ? prefix : "";
+        String escapedKeyword = GatewaySaTokenRedisDao.escapeRedisGlob(keyword);
+        String matchPattern = escapedKeyword.isEmpty()
+                ? safePrefix + "*"
+                : safePrefix + "*" + escapedKeyword + "*";
         ScanOptions scanOptions = ScanOptions.scanOptions().match(matchPattern).count(1000).build();
         List<String> keys = await(
                 reactiveStringRedisTemplate.scan(scanOptions)
                         .filter(key -> key != null && !key.isBlank())
                         .distinct()
+                        .take(maxScanKeys)
                         .collectList(),
                 "searchData"
         );
@@ -178,7 +194,6 @@ public class ReactiveGatewaySaTokenRedisDao implements SaTokenDaoByObjectFollowS
         if (raw == null) {
             return new byte[0];
         }
-        // 统一使用 UTF-8 编码对齐 StringRedisTemplate 默认 StringRedisSerializer
         return raw.getBytes(StandardCharsets.UTF_8);
     }
 }

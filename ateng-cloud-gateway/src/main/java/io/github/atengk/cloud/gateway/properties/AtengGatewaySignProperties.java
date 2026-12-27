@@ -6,6 +6,7 @@ import io.github.atengk.cloud.gateway.sign.enums.GatewaySignCanonicalMode;
 import org.springframework.util.unit.DataSize;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -65,9 +66,24 @@ public class AtengGatewaySignProperties {
     private DataSize maxBodySize = DataSize.ofMegabytes(2);
 
     /**
-     * 时间戳允许的最大时钟偏差 (默认 5 分钟)
+     * 时间戳允许的最大时钟偏差（过去方向最大有效期，默认 5 分钟）
      */
     private Duration timestampThreshold = Duration.ofMinutes(5);
+
+    /**
+     * 客户端时间戳允许的最大未来时钟偏移（默认 30s，对齐 ateng-boot-web 防止提前签发超长期签名）
+     */
+    private Duration futureTimestampSkew = Duration.ofSeconds(30);
+
+    /**
+     * 分布式 Redis Nonce 校验单次网络操作超时时间（默认 3s，防 Redis 故障悬挂 Netty 链路）
+     */
+    private Duration nonceRedisTimeout = Duration.ofSeconds(3);
+
+    /**
+     * 是否将非对称验签/回签（RSA / SM2）卸载至有界并发调度器执行以保护 Netty EventLoop（默认 true）
+     */
+    private boolean asyncVerifyEnabled = true;
 
     /**
      * 内存 Nonce 防重放校验器最大缓存容量上限 (默认 100,000，防止高频随机 Nonce 洪泛攻击引发 OOM)
@@ -249,6 +265,30 @@ public class AtengGatewaySignProperties {
         this.timestampThreshold = timestampThreshold;
     }
 
+    public Duration getFutureTimestampSkew() {
+        return futureTimestampSkew;
+    }
+
+    public void setFutureTimestampSkew(Duration futureTimestampSkew) {
+        this.futureTimestampSkew = futureTimestampSkew;
+    }
+
+    public Duration getNonceRedisTimeout() {
+        return nonceRedisTimeout;
+    }
+
+    public void setNonceRedisTimeout(Duration nonceRedisTimeout) {
+        this.nonceRedisTimeout = nonceRedisTimeout;
+    }
+
+    public boolean isAsyncVerifyEnabled() {
+        return asyncVerifyEnabled;
+    }
+
+    public void setAsyncVerifyEnabled(boolean asyncVerifyEnabled) {
+        this.asyncVerifyEnabled = asyncVerifyEnabled;
+    }
+
     public int getNonceMaxCapacity() {
         return nonceMaxCapacity;
     }
@@ -334,7 +374,7 @@ public class AtengGatewaySignProperties {
     }
 
     public void setApps(Map<String, SignAppProperties> apps) {
-        this.apps = apps;
+        this.apps = apps != null ? apps : new LinkedHashMap<>();
     }
 
     public String getHeaderAppId() {
@@ -374,7 +414,7 @@ public class AtengGatewaySignProperties {
     }
 
     public void setIncludePaths(List<String> includePaths) {
-        this.includePaths = includePaths;
+        this.includePaths = includePaths != null ? includePaths : new ArrayList<>();
     }
 
     public List<String> getExcludePaths() {
@@ -382,7 +422,7 @@ public class AtengGatewaySignProperties {
     }
 
     public void setExcludePaths(List<String> excludePaths) {
-        this.excludePaths = excludePaths;
+        this.excludePaths = excludePaths != null ? excludePaths : new ArrayList<>();
     }
 
     public String getTrustedAppIdHeader() {
@@ -473,6 +513,31 @@ public class AtengGatewaySignProperties {
          * 应用专属 SM2 加签私钥
          */
         private String sm2PrivateKey;
+
+        /**
+         * 平滑轮转备选对称密钥（主密钥验签失败时自动尝试次密钥，实现零中断密钥轮换）
+         */
+        private String secondarySecretKey;
+
+        /**
+         * 平滑轮转备选通用验签公钥
+         */
+        private String secondaryPublicKey;
+
+        /**
+         * 平滑轮转备选 RSA 验签公钥
+         */
+        private String secondaryRsaPublicKey;
+
+        /**
+         * 平滑轮转备选 SM2 验签公钥
+         */
+        private String secondarySm2PublicKey;
+
+        /**
+         * 应用凭据过期时间（ISO-8601 UTC 时间戳，如 {@code 2027-01-01T00:00:00Z}；超过后返回 HTTP 403 拒止）
+         */
+        private Instant expireAt;
 
         public boolean isEnabled() {
             return enabled;
@@ -568,6 +633,46 @@ public class AtengGatewaySignProperties {
 
         public void setSm2PrivateKey(String sm2PrivateKey) {
             this.sm2PrivateKey = sm2PrivateKey;
+        }
+
+        public String getSecondarySecretKey() {
+            return secondarySecretKey;
+        }
+
+        public void setSecondarySecretKey(String secondarySecretKey) {
+            this.secondarySecretKey = secondarySecretKey;
+        }
+
+        public String getSecondaryPublicKey() {
+            return secondaryPublicKey;
+        }
+
+        public void setSecondaryPublicKey(String secondaryPublicKey) {
+            this.secondaryPublicKey = secondaryPublicKey;
+        }
+
+        public String getSecondaryRsaPublicKey() {
+            return secondaryRsaPublicKey;
+        }
+
+        public void setSecondaryRsaPublicKey(String secondaryRsaPublicKey) {
+            this.secondaryRsaPublicKey = secondaryRsaPublicKey;
+        }
+
+        public String getSecondarySm2PublicKey() {
+            return secondarySm2PublicKey;
+        }
+
+        public void setSecondarySm2PublicKey(String secondarySm2PublicKey) {
+            this.secondarySm2PublicKey = secondarySm2PublicKey;
+        }
+
+        public Instant getExpireAt() {
+            return expireAt;
+        }
+
+        public void setExpireAt(Instant expireAt) {
+            this.expireAt = expireAt;
         }
     }
 }

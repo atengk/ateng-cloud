@@ -2,6 +2,7 @@ package io.github.atengk.cloud.gateway.properties;
 
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -43,19 +44,29 @@ public class AtengGatewayTenantProperties {
     private boolean allowSuperAdminSwitch = false;
 
     /**
-     * 允许执行跨租户切换的平台租户标识白名单 (默认空集合表示不额外限制超管会话归属租户；非空时须同时命中平台租户与超管身份)
+     * 允许执行跨租户切换的平台租户标识白名单（默认空集合；当 {@link #failClosedWhenPlatformTenantsEmpty} 为 true 时须显式配置平台租户或提供自定义 {@code GatewayTenantSwitchValidator}）
      */
     private List<String> platformTenantIds = new ArrayList<>();
 
     /**
-     * 判定为超级管理员的通用角色编码集合 (默认 ["admin", "super_admin"]，下游业务可按需收紧覆盖)
+     * 当 {@link #platformTenantIds} 为空且未注册自定义 {@code GatewayTenantSwitchValidator} 时，是否执行 Fail-Closed 拒绝跨租户切换（默认 true，防止普通租户管理员横向越权）
      */
-    private List<String> superAdminRoles = new ArrayList<>(Arrays.asList("admin", "super_admin"));
+    private boolean failClosedWhenPlatformTenantsEmpty = true;
 
     /**
-     * 判定为超级管理员的通配权限编码集合 (默认 ["*", "*:*:*"])
+     * 判定为超级管理员的平台级角色编码集合（默认 ["super_admin"]，已移除宽泛通用角色 "admin" 以防普通租户管理员横向越权）
+     */
+    private List<String> superAdminRoles = new ArrayList<>(Arrays.asList("super_admin"));
+
+    /**
+     * 判定为超级管理员的通配权限编码集合（默认 ["*", "*:*:*"]）
      */
     private List<String> superAdminPermissions = new ArrayList<>(Arrays.asList("*", "*:*:*"));
+
+    /**
+     * 自定义响应式 {@code GatewayTenantSwitchValidator} 校验器单次调用超时上限（默认 3s，防止外部库/缓存挂起）
+     */
+    private Duration switchValidateTimeout = Duration.ofSeconds(3);
 
     public boolean isEnabled() {
         return enabled;
@@ -105,6 +116,14 @@ public class AtengGatewayTenantProperties {
         this.platformTenantIds = platformTenantIds != null ? platformTenantIds : new ArrayList<>();
     }
 
+    public boolean isFailClosedWhenPlatformTenantsEmpty() {
+        return failClosedWhenPlatformTenantsEmpty;
+    }
+
+    public void setFailClosedWhenPlatformTenantsEmpty(boolean failClosedWhenPlatformTenantsEmpty) {
+        this.failClosedWhenPlatformTenantsEmpty = failClosedWhenPlatformTenantsEmpty;
+    }
+
     public List<String> getSuperAdminRoles() {
         return superAdminRoles;
     }
@@ -119,5 +138,13 @@ public class AtengGatewayTenantProperties {
 
     public void setSuperAdminPermissions(List<String> superAdminPermissions) {
         this.superAdminPermissions = superAdminPermissions != null ? superAdminPermissions : new ArrayList<>();
+    }
+
+    public Duration getSwitchValidateTimeout() {
+        return switchValidateTimeout;
+    }
+
+    public void setSwitchValidateTimeout(Duration switchValidateTimeout) {
+        this.switchValidateTimeout = switchValidateTimeout;
     }
 }

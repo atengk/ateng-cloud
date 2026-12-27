@@ -1,6 +1,6 @@
 # sample-cloud-gateway 响应式微服务 API 网关体验工程
 
-> 专注于演示与自验 `ateng-cloud-gateway` 核心微服务网关特性（零信任安全鉴权、统一规范多算法签名防重放、边缘 API 混合加解密与 `Encrypt-then-Sign`、双轨动态路由、金丝雀灰度与复合负载均衡、弹性防雪崩重试及 429 限流转译）在纯响应式 WebFlux/Netty 场景下的开箱使用。
+> 专注于演示与自验 `ateng-cloud-gateway` 核心微服务网关特性（两阶段 15 层安全与治理管道、零信任安全鉴权、统一规范 `STANDARD_V2` 多算法签名防重放、边缘 `STRICT` AAD/HKDF 混合加解密与 `Encrypt-then-Sign`、动态路径级 CORS、同 ID 遮蔽双轨动态路由、可路由健康前置复合灰度链、弹性防雪崩重试、429/403 限流转译及 `/actuator/health` + `/actuator/atengGateway` 六维观测）在纯响应式 WebFlux/Netty 场景下的开箱使用。
 
 ---
 
@@ -68,16 +68,21 @@ mvn spring-boot:run -pl ateng-cloud-samples/sample-cloud-gateway -Dspring-boot.r
 | **SSE 流式零缓冲直通** | `GatewayResilienceController#orderEvents` | `GET /api/resilience/order-events` | `curl -N -H "Accept: text/event-stream" "http://localhost:9000/api/resilience/order-events"` |
 | **受管业务异常保真透传** | `GatewayResilienceController#businessError` | `GET /api/resilience/business-error` | `curl "http://localhost:9000/api/resilience/business-error"` |
 | **系统未知异常脱敏兜底** | `GatewayResilienceController#serverError` | `GET /api/resilience/server-error` | `curl "http://localhost:9000/api/resilience/server-error"` |
-| **全景健康与路由运维诊断** | `GatewayPanoramaEndpoint#report` | `GET /actuator/atengGateway` | `curl "http://localhost:9000/actuator/atengGateway"` |
+| **响应式健康探针联动** | `GatewayHealthIndicator#health` | `GET /actuator/health` | `curl "http://localhost:9000/actuator/health"` |
+| **全景健康与六维运维诊断** | `GatewayPanoramaEndpoint#report` | `GET /actuator/atengGateway` | `curl "http://localhost:9000/actuator/atengGateway"` |
 
 ---
 
 ## 4. 全真自动化回归命令
 
 ```bash
+# 1. 离线全量回归（零外部中间件依赖）
 mvn test -pl ateng-cloud-gateway,ateng-cloud-samples/sample-cloud-gateway -am -T 1C -nsu -B
+
+# 2. Local 真实 Nacos 集群双模联调（需先配置 application-local.yml）
+mvn test -pl ateng-cloud-samples/sample-cloud-gateway -Dspring.profiles.active=local -nsu -B
 ```
 
-- 回归用例涵盖 `SampleGatewayHttpBoundaryE2EIntegrationTest`（真实 Netty 代理 `X-Trace-Id` 严格单值、2MB 边界与异常透传）、`SampleGatewayExceptionIntegrationTest`（短路异常响应单值 `X-Trace-Id` 及错误信封校验）、`SampleGatewayWebSocketIntegrationTest`（WebSocket 握手短票据原子消费与身份注入、Query 参数与子协议 Bearer 剥离、`GatewayCryptoFilter` 绕行、租户锁定及 `1MB` 大帧配置与 200KB 代理穿透）、`SampleGatewayDynamicCorsAndProtocolIntegrationTest`（动态路径级 CORS 预检/拒止/公开只读剥离凭证、全局加解密与签名排除下 `form-urlencoded` 零污染透传及 `globalcors` 向后兼容）与 `SampleGatewayTenantAllowHeaderPathsIntegrationTest`（路径级匿名租户头放行 `allowHeaderPaths`、`HeaderSanitize → SaToken → Tenant` 联动透传与未命中剥离、空白剥离、非法格式/超长/多值冲突 `400` 拦截及登录态/纯匿名通道隔离）。
+- 回归用例涵盖 `SampleGatewayHttpBoundaryE2EIntegrationTest`（真实 Netty 代理 `X-Trace-Id` 严格单值、2MB 边界与异常透传）、`SampleGatewayExceptionIntegrationTest`（短路异常响应单值 `X-Trace-Id` 及错误信封校验）、`SampleGatewayWebSocketIntegrationTest`（RFC 6455 WebSocket 握手短票据原子消费与身份注入、Query 参数与子协议 Bearer 剥离、`GatewayCryptoFilter` 绕行、租户锁定及 `1MB` 大帧配置与 200KB 代理穿透）、`SampleGatewayDynamicCorsAndProtocolIntegrationTest`（动态路径级 CORS 预检/拒止/公开只读剥离凭证、全局加解密与签名排除下 `form-urlencoded` 零污染透传及 `globalcors` 向后兼容）、`SampleGatewayTenantAllowHeaderPathsIntegrationTest`（路径级匿名租户头放行与防跨越隔离）以及 `SampleGatewayLocalMiddlewareDualModeIntegrationTest`（`/actuator/health` `atengGateway` 健康组件与 `/actuator/atengGateway` `observability` 指标快照验证，及 `local` 环境下直连真实 Nacos 服务注册发现、动态路由热更与 `[]` 快照守卫回滚并 `@AfterEach` 零残留清理）。
 
 > 详细原理机制、配置清单与扩展定制，请参阅核心 Starter 文档：[ateng-cloud-gateway README](../../ateng-cloud-gateway/README.md)。

@@ -6,7 +6,7 @@ import io.github.atengk.cloud.gateway.properties.AtengGatewaySignProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayTenantProperties;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.springframework.cloud.gateway.filter.GatewayFilterChain;
+import org.springframework.web.server.WebFilterChain;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import reactor.core.publisher.Mono;
@@ -45,7 +45,7 @@ class GatewayHeaderSanitizeFilterTest {
                 .build();
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
             assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
             assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_IGNORE_TENANT));
@@ -78,7 +78,7 @@ class GatewayHeaderSanitizeFilterTest {
                 .build();
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
             assertEquals("public-tenant-100", ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
             assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.SAME_TOKEN));
@@ -104,7 +104,7 @@ class GatewayHeaderSanitizeFilterTest {
                 .build();
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
             assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
             assertEquals("target-tenant-888", ex.getAttribute(GatewayConstants.ATTR_REQUESTED_TENANT_ID));
@@ -144,7 +144,7 @@ class GatewayHeaderSanitizeFilterTest {
                 .build();
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             assertEquals("real-app-01", ex.getRequest().getHeaders().getFirst("X-Open-App"));
             assertEquals("1700000000000", ex.getRequest().getHeaders().getFirst("X-Open-Ts"));
             assertEquals("nonce-1", ex.getRequest().getHeaders().getFirst("X-Open-Nonce"));
@@ -205,14 +205,14 @@ class GatewayHeaderSanitizeFilterTest {
             return Mono.empty();
         }).block();
 
-        // 4. 向后兼容：allowHeader=true 且 tenant.enabled=false 时仍保持既有免剥离行为
+        // 4. 安全加固：即使 allowHeader=true，只要 tenant.enabled=false（无租户校验防线），仍须物理剥离 X-Tenant-Id 防未校验头裸透下游
         tenantProperties.setAllowHeader(true);
-        MockServerWebExchange legacyGlobalExchange = MockServerWebExchange.from(
+        MockServerWebExchange disabledGlobalExchange = MockServerWebExchange.from(
                 MockServerHttpRequest.get("/admin/auth/login")
                         .header(GatewayConstants.X_TENANT_ID, "1001")
                         .build());
-        filter.filter(legacyGlobalExchange, ex -> {
-            assertEquals("1001", ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
+        filter.filter(disabledGlobalExchange, ex -> {
+            assertNull(ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TENANT_ID));
             return Mono.empty();
         }).block();
     }

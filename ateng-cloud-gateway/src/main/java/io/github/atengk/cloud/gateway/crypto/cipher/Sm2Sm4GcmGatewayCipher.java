@@ -1,13 +1,17 @@
 package io.github.atengk.cloud.gateway.crypto.cipher;
 
 import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.concurrent.ConcurrentLruCache;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.CryptoUtil;
+import io.github.atengk.boot.core.util.DigestUtil;
 import io.github.atengk.boot.core.util.Sm2Util;
 import io.github.atengk.cloud.gateway.crypto.enums.GatewayCryptoAlgorithm;
 import io.github.atengk.cloud.gateway.crypto.model.GatewayCipherInput;
 import io.github.atengk.cloud.gateway.crypto.model.GatewayCipherResult;
 import io.github.atengk.cloud.gateway.spi.GatewayApiCipher;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.math.BigInteger;
 import java.util.Base64;
@@ -16,13 +20,20 @@ import java.util.Base64;
  * 国密 SM2 + SM4-128-GCM 混合加解密执行引擎
  *
  * <p>依托 {@code ateng-boot-core} 纯 JDK 17 内置的国密椭圆曲线加密（{@code Sm2Util}）与
- * 轻量级 SM4-GCM 认证加密（{@code CryptoUtil#encryptSm4Gcm}/{@code decryptSm4Gcm}），
- * 零外部 BouncyCastle 依赖完成等保国密信道防护。</p>
+ * 轻量级 SM4-GCM 认证加密，内置 {@link ConcurrentLruCache} 解析公钥点/私钥标量缓存，
+ * 并统一折叠 400 客户端解密失败文案、脱敏 500 服务端异常文案，零外部 BouncyCastle 依赖。</p>
  *
  * @author Ateng
  * @since 2026-11-27
  */
 public class Sm2Sm4GcmGatewayCipher implements GatewayApiCipher {
+
+    private static final Logger log = LoggerFactory.getLogger(Sm2Sm4GcmGatewayCipher.class);
+
+    private final ConcurrentLruCache<String, Sm2Util.Sm2Point> publicKeyCache =
+            new ConcurrentLruCache<>(GatewayCipherSupport.KEY_CACHE_CAPACITY);
+    private final ConcurrentLruCache<String, BigInteger> privateKeyCache =
+            new ConcurrentLruCache<>(GatewayCipherSupport.KEY_CACHE_CAPACITY);
 
     @Override
     public boolean supports(GatewayCryptoAlgorithm algorithm) {
@@ -34,7 +45,8 @@ public class Sm2Sm4GcmGatewayCipher implements GatewayApiCipher {
         String resolvedPub = GatewayCipherSupport.requireClientPublicKey(clientPublicKey);
         byte[] sessionKey = CryptoUtil.generateSm4Key();
         try {
-            Sm2Util.Sm2Point publicKey = Sm2Util.parsePublicKey(resolvedPub);
+            Sm2Util.Sm2Point publicKey = publicKeyCache.computeIfAbsent(
+                    DigestUtil.sha256Hex(resolvedPub), k -> Sm2Util.parsePublicKey(resolvedPub));
             byte[] iv = CryptoUtil.generateGcmIv();
             byte[] data = plainBytes != null ? plainBytes : new byte[0];
             byte[] cipherBytes = aad != null
@@ -51,7 +63,7 @@ public class Sm2Sm4GcmGatewayCipher implements GatewayApiCipher {
         } catch (Exception ex) {
             throw new BusinessException(
                     CommonResultCode.INTERNAL_SERVER_ERROR,
-                    "SM2-SM4-GCM 出站响应混合加密失败: " + ex.getMessage(),
+                    "SM2-SM4-GCM 出站响应混合加密失败",
                     ex);
         } finally {
             GatewayCipherSupport.wipe(sessionKey);
@@ -74,7 +86,8 @@ public class Sm2Sm4GcmGatewayCipher implements GatewayApiCipher {
         String resolvedPriv = GatewayCipherSupport.requireServerPrivateKey(serverPrivateKey);
         BigInteger privateKey;
         try {
-            privateKey = Sm2Util.parsePrivateKey(resolvedPriv);
+            privateKey = privateKeyCache.computeIfAbsent(
+                    DigestUtil.sha256Hex(resolvedPriv), k -> Sm2Util.parsePrivateKey(resolvedPriv));
         } catch (Exception ex) {
             throw new BusinessException(
                     CommonResultCode.INTERNAL_SERVER_ERROR,
@@ -87,30 +100,30 @@ public class Sm2Sm4GcmGatewayCipher implements GatewayApiCipher {
         try {
             sessionKey = Sm2Util.decrypt(wrappedKey, privateKey);
             if (!isValidSm4KeyLength(sessionKey)) {
+                log.debug("[GatewayCrypto] 解封后的 SM4 会话密钥长度非法: len={}",
+                        sessionKey != null ? sessionKey.length : 0);
                 GatewayCipherSupport.wipe(sessionKey);
                 throw new BusinessException(
                         CommonResultCode.BAD_REQUEST,
-                        "解封后的 SM4 会话密钥长度非法，预期 16 字节");
+                        GatewayCipherSupport.UNIFORM_DECRYPT_FAILURE_MSG);
             }
             return sessionKey;
         } catch (BusinessException ex) {
             throw ex;
         } catch (Exception ex) {
+            log.debug("[GatewayCrypto] SM2 会话密钥解封失败: {}", ex.getMessage());
             GatewayCipherSupport.wipe(sessionKey);
             throw new BusinessException(
                     CommonResultCode.BAD_REQUEST,
-                    "SM2 会话密钥信封解封失败",
+                    GatewayCipherSupport.UNIFORM_DECRYPT_FAILURE_MSG,
                     ex);
         }
     }
 
     @Override
     public byte[] decryptWithSessionKey(byte[] cipherBytes, byte[] sessionKey, String iv, byte[] aad) {
-        if (cipherBytes == null || cipherBytes.length == 0) {
-            throw new BusinessException(CommonResultCode.BAD_REQUEST, "请求加密密文内容为空");
-        }
-        if (!isValidSm4KeyLength(sessionKey)) {
-            throw new BusinessException(CommonResultCode.BAD_REQUEST, "SM4 会话密钥长度非法");
+        if (cipherBytes == null || cipherBytes.length == 0 || !isValidSm4KeyLength(sessionKey)) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST, GatewayCipherSupport.UNIFORM_DECRYPT_FAILURE_MSG);
         }
         byte[] ivBytes = GatewayCipherSupport.decodeGcmIvStrict(iv);
         try {
@@ -120,9 +133,10 @@ public class Sm2Sm4GcmGatewayCipher implements GatewayApiCipher {
         } catch (BusinessException ex) {
             throw ex;
         } catch (Exception ex) {
+            log.debug("[GatewayCrypto] SM4-GCM 密文解密或认证标签校验失败: {}", ex.getMessage());
             throw new BusinessException(
                     CommonResultCode.BAD_REQUEST,
-                    "SM4-GCM 请求密文解密或完整性校验失败",
+                    GatewayCipherSupport.UNIFORM_DECRYPT_FAILURE_MSG,
                     ex);
         }
     }
@@ -148,7 +162,7 @@ public class Sm2Sm4GcmGatewayCipher implements GatewayApiCipher {
         } catch (Exception ex) {
             throw new BusinessException(
                     CommonResultCode.INTERNAL_SERVER_ERROR,
-                    "SM4-GCM 复用会话密钥响应加密失败: " + ex.getMessage(),
+                    "SM4-GCM 复用会话密钥响应加密失败",
                     ex);
         }
     }

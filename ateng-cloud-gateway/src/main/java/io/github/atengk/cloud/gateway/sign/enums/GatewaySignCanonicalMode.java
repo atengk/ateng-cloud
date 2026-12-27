@@ -15,8 +15,15 @@ public enum GatewaySignCanonicalMode {
     LEGACY,
 
     /**
-     * 统一规范待签串协议（100% 对齐 {@code ateng-boot-web} {@code SignCanonicalUtil}）：
+     * 统一规范待签串协议 V1（100% 对齐 {@code ateng-boot-web} {@code SignCanonicalUtil} V1）：
      * {@code Method\nURI\nTimestamp\nNonce\nSortedQueryString\nBodySha256}
      */
-    STANDARD
+    STANDARD,
+
+    /**
+     * 统一规范待签串协议 V2（100% 对齐 {@code ateng-boot-web} {@code SignCanonicalVersion.V2}）：
+     * {@code V2\nAppId\nMethod\nURI\nTimestamp\nNonce\nRfc3986SortedQueryString\nBodySha256}，
+     * 绑定 {@code appId} 并对 Query 键值执行 RFC 3986 编码，彻底杜绝跨应用重放与 Query 边界/换行碰撞
+     */
+    STANDARD_V2
 }

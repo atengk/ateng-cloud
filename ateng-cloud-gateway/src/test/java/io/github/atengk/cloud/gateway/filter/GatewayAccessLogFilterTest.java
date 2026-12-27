@@ -6,7 +6,7 @@ import io.github.atengk.cloud.gateway.properties.AtengGatewaySecurityProperties;
 import io.github.atengk.cloud.gateway.util.GatewayQuerySanitizer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.springframework.cloud.gateway.filter.GatewayFilterChain;
+import org.springframework.web.server.WebFilterChain;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
@@ -44,7 +44,7 @@ public class GatewayAccessLogFilterTest {
         exchange.getAttributes().put(GatewayConstants.ATTR_CLIENT_IP, "192.168.1.100");
 
         AtomicBoolean executed = new AtomicBoolean(false);
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             executed.set(true);
             return Mono.empty();
         };
@@ -65,7 +65,7 @@ public class GatewayAccessLogFilterTest {
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
         AtomicBoolean executed = new AtomicBoolean(false);
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             executed.set(true);
             return Mono.empty();
         };
@@ -90,7 +90,7 @@ public class GatewayAccessLogFilterTest {
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
         AtomicBoolean executed = new AtomicBoolean(false);
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             executed.set(true);
             return Mono.empty();
         };
@@ -114,7 +114,7 @@ public class GatewayAccessLogFilterTest {
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
         AtomicBoolean executed = new AtomicBoolean(false);
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             executed.set(true);
             return Mono.empty();
         };
@@ -139,7 +139,7 @@ public class GatewayAccessLogFilterTest {
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
         AtomicBoolean executed = new AtomicBoolean(false);
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             executed.set(true);
             try {
                 Thread.sleep(5);

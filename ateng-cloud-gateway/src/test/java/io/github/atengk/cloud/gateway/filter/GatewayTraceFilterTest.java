@@ -7,7 +7,7 @@ import io.github.atengk.cloud.gateway.constant.GatewayConstants;
 import io.github.atengk.cloud.gateway.handler.GatewayGlobalExceptionHandler;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.springframework.cloud.gateway.filter.GatewayFilterChain;
+import org.springframework.web.server.WebFilterChain;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
@@ -43,7 +43,7 @@ class GatewayTraceFilterTest {
         AtomicBoolean chainCalled = new AtomicBoolean(false);
         AtomicReference<String> ctxAttrTraceId = new AtomicReference<>();
         AtomicReference<String> ctxHeaderTraceId = new AtomicReference<>();
-        GatewayFilterChain chain = ex -> Mono.deferContextual(ctx -> {
+        WebFilterChain chain = ex -> Mono.deferContextual(ctx -> {
             chainCalled.set(true);
             assertFalse(ex.getResponse().getHeaders().containsKey(GatewayConstants.X_TRACE_ID));
             String traceIdAttr = ex.getAttribute(GatewayConstants.ATTR_TRACE_ID);
@@ -76,7 +76,7 @@ class GatewayTraceFilterTest {
                 .build();
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             assertEquals(existingTraceId, ex.getAttribute(GatewayConstants.ATTR_TRACE_ID));
             assertEquals(existingTraceId, ex.getRequest().getHeaders().getFirst(GatewayConstants.X_TRACE_ID));
             return Mono.empty();
@@ -97,7 +97,7 @@ class GatewayTraceFilterTest {
                 .build();
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             assertEquals("4bf92f3577b34da6a3ce929d0e0e4736", ex.getAttribute(GatewayConstants.ATTR_TRACE_ID));
             return Mono.empty();
         };
@@ -117,7 +117,7 @@ class GatewayTraceFilterTest {
                 .build();
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             ex.getResponse().getHeaders().add(GatewayConstants.X_TRACE_ID, existingTraceId);
             return Mono.empty();
         };
@@ -137,7 +137,7 @@ class GatewayTraceFilterTest {
                 .build();
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
-        GatewayFilterChain chain = ex -> {
+        WebFilterChain chain = ex -> {
             ex.getResponse().getHeaders().add("x-trace-id", "downstream-a");
             ex.getResponse().getHeaders().addAll(GatewayConstants.X_TRACE_ID, List.of("downstream-b", "downstream-c"));
             return Mono.empty();

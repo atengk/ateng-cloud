@@ -49,13 +49,13 @@
    - 流量染色入口（Traffic Tag Ingress）：按“HTTP 标头 `X-Traffic-Tag` 优先，URL 参数 `traffic_tag` 兜底”提取灰度标识，规范重注入下游请求头；
    - 绑定 Reactor `ContextView` 与 `ServerWebExchange` 属性，通过响应式钩子提供日志追踪支持，严禁常驻底层静态 ThreadLocal 以杜绝 EventLoop 线程污染；出站 `X-Trace-Id` 响应头禁止在转发前预写，统一在 `beforeCommit` 阶段以网关权威值无条件 `set` 归一为单值，防止 Spring Cloud Gateway `NettyRoutingFilter` 以 `addAll` 合并下游 `TraceFilter` 响应头时产生多值重复叠加。
 
-7. **SpringDoc 动态微服务契约聚合与三模生产守卫 (Multi-Mode OpenAPI Guard)**：
+7. **SpringDoc 动态微服务契约聚合与四模生产守卫 (Multi-Mode OpenAPI Guard)**：
    - 集成 `springdoc-openapi-starter-webflux-ui`，统一文档入口为 `/docs`（兼容 `/swagger-ui.html`），自动通过 Nacos 注册表发现各微服务 `/v3/api-docs` 并生成一站式聚合下拉菜单；
-   - 安全链物理解耦：在 Sa-Token 白名单中放行 `/docs/**` 与 API 文档资源，由独立的 `OpenApiGuardFilter` 实施安全管控；
-   - 内置可插拔安全守卫（`ateng.cloud.gateway.openapi.guard-mode`）：支持 `DISABLED`（生产一键 404 切断）、`BASIC`（HTTP Basic Auth 保护）、`SA_TOKEN`（需持有管理员登录态与权限）及 `PUBLIC`（开发免密直访）。
+   - 安全链物理解耦：在 Sa-Token 白名单中放行 `/docs/**` 与 API 文档资源，由边缘 `WebFilter` 层的 `OpenApiGuardFilter` 实施安全管控；
+   - **安全默认态（Secure-by-Default）**：`ateng.cloud.gateway.openapi.guard-mode` 默认为 **`DISABLED`**（生产零暴露一键 404 切断，含精确 `/docs` 与 `/docs/**` 防误伤 `/docs-service`），可按需显式切换为 `BASIC`（UTF-8 解码 + `MessageDigest.isEqual` 常量时间认证挑战，且启动期强校验非空用户名密码）、`SA_TOKEN`（登录态与角色/权限守卫）或 `PUBLIC`（仅开发期免密直访）。
 
 8. **单点收口 CORS 与响应头出站自动去重 (CORS Header Deduplication)**：
-   - 跨域策略集中收敛于网关单点治理，出站管道默认装配 `DedupeResponseHeader=Access-Control-Allow-Origin Access-Control-Allow-Credentials, RETAIN_FIRST`，彻底杜绝下游重复写入导致的跨域报错。
+   - 跨域策略集中收敛于网关单点治理，由 `GatewaySecurityHeadersFilter` 在 `beforeCommit` 阶段对重复的 `Access-Control-Allow-Origin`（含逗号拼接多值）与 `Access-Control-Allow-Credentials` 执行权威去重（保留首项），并阻断非法 `ACAO: *` 与 `ACAC: true` 并存，彻底杜绝下游重复写入导致的浏览器端跨域报错。
 
 9. **真实客户端 IP 安全解析与反向代理防欺诈 (Trusted Proxy Hop & Real IP)**：
    - 实现 `ClientIpResolver`，支持基于配置的可信反向代理跳数（`ateng.cloud.gateway.security.trusted-proxy-count: 1`）从右往左安全倒推解析真实客户端 IP；
@@ -90,9 +90,9 @@
     - 遵循“写请求绝对禁止重试不变量”：对 POST、PUT、PATCH、DELETE 等非幂等写请求，无论发生读取超时还是任何异常，坚决零重试（Retry = 0）；
     - 仅对纯读请求（GET、HEAD）且发生 `ConnectException` / `ConnectTimeoutException`（TCP 握手尚未建立）时，允许在不同服务实例间受控重试 1 次；严禁配置 `SERVER_ERROR` 状态码触发重试，防止下游已接收处理中的慢查询或业务异常引发重试风暴与级联雪崩。
 
-17. **等保三级与 OWASP 安全响应头强化 (Security Headers Hardening)**：
-    - 出站管道默认装配 `GatewaySecurityHeadersFilter`（支持一键开闭与定制，配置收敛于顶层 `ateng.cloud.gateway.security-headers.*`）；
-    - 自动注入 `X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`X-XSS-Protection: 1; mode=block`、`Strict-Transport-Security` 及 `Referrer-Policy`（并对 `text/event-stream` 响应按 `sse-anti-buffering-enabled=true` 自动补全 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`），满足金融政企等保三级安全合规与大模型流式推流体验。
+17. **现代 OWASP 安全响应头强化与指纹擦除 (Security Headers Hardening)**：
+    - 出站管道最前沿默认装配 `GatewaySecurityHeadersFilter`（`WebFilter`，支持一键开闭与定制，配置收敛于顶层 `ateng.cloud.gateway.security-headers.*`）；
+    - 自动注入 `X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`X-XSS-Protection: 0`（现代 OWASP 基线，消除旧浏览器 XSS Auditor 侧信道风险）、按 RFC 6797 §7.2 仅在 HTTPS 安全连接（含可信反代 `X-Forwarded-Proto: https`）下发的 `Strict-Transport-Security`、`Referrer-Policy` 及可选 `CSP`/`Permissions-Policy`/`COOP`/`CORP`/`COEP`，默认擦除 `Server` 与 `X-Powered-By` 技术栈指纹头，并对 `text/event-stream` 响应按 `sse-anti-buffering-enabled=true` 自动补全 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`。
 
 18. **开放接口防篡改签名与有界 Nonce 防重放防线 SPI (API Sign & Bounded Nonce Replay Defense SPI)**：
     - 提供可选的 `GatewaySignGuardFilter`，针对开放路由实施时间戳（Timestamp）时钟偏差校验、Nonce 唯一性防重放及 HMAC-SHA256 签名防篡改校验；
@@ -120,10 +120,10 @@
     - 针对 POST/PUT/PATCH 请求，依托响应式缓存获取请求体字节并计算 SHA-256 十六进制摘要（`bodyHash`），以 `&bodyHash={bodyHash}` 混入规范签名串，无 Body 或 GET 请求安全忽略以向后完全兼容；
     - 杜绝大报文字符串在内存中多次分配，兼顾极高抗篡改性与 Netty 事件循环内存安全。
 
-23. **网关全景健康与双轨动态路由运维诊断端点 (Gateway Panorama Diagnostics)**：
-    - 暴露非阻塞响应式 Actuator 端点 `@Endpoint(id = "atengGateway")`（同时注册兼容别名路由 `/actuator/atengGateway` 与 `/actuator/ateng-gateway`）；
-    - 输出五大核心维度的只读聚合报告（`dynamicRoute`、`grayLoadBalancer`、`edgeSecurity`、`signGuard`、`cryptoGuard`）；
-    - 恪守生产零泄密红线，IP 黑白名单、AppKey 与加密密钥版本仅暴露规则/版本数量与运行态健康状态，绝不暴露内部明细拓扑或任何密钥内容。
+23. **网关六维全景运维诊断端点与健康检查指示器 (Gateway Panorama Diagnostics & HealthIndicator)**：
+    - 通过 `AtengGatewayActuatorAutoConfiguration`（显式 `@AutoConfiguration(beforeName = "WebEndpointAutoConfiguration")`）暴露非阻塞响应式 Actuator 端点 `@Endpoint(id = "atengGateway")`（默认 `/actuator/atengGateway`；仅显式开启 `endpoint.hyphenated-path=true` 时经原生 `PathMapper` 映射 `/actuator/ateng-gateway`）及响应式健康指示器 `GatewayHealthIndicator`（`/actuator/health` 暴露 `atengGateway` 组件，动态路由降级保活默认上报 `UP + degraded=true`，支持 `health.down-on-route-degraded=true` 切换强报警 `DOWN`）；
+    - 全景端点输出六大核心维度的只读聚合报告（`dynamicRoute`、`grayLoadBalancer`、`edgeSecurity`、`signGuard`、`cryptoGuard`、`observability`），整合 `GatewayMetricsManager` 低基数 Micrometer 指标与无锁治理计数；
+    - 恪守生产零泄密红线，IP 黑白名单、AppKey 与加密密钥版本仅暴露规则/版本数量与运行态健康状态，错误信息经 CRLF 清洗与 256 字符截断，绝不暴露内部明细拓扑或任何密钥内容。
 
 24. **响应式访问审计安全脱敏与超长防撑爆保护 (Sanitized Query Audit)**：
     - `GatewayAccessLogFilter` 提供可选的 Query 参数审计（`ateng.cloud.gateway.access-log.include-query=false`）；
@@ -172,6 +172,13 @@
     - **高优先级 `WebFilter` 层位、RFC 6454 规范化与预检/响应协同**：动态 CORS 承载于高优先级 `WebFilter`（紧随 `GatewaySecurityHeadersFilter` 之后、`RoutePredicateHandlerMapping` 与全部 `GlobalFilter` 之前），既使合法 `OPTIONS` 预检短路返回 `HTTP 200 OK`（`Content-Length: 0`）零侵入鉴权/验签/加解密链路，又通过前置写入权威 CORS 头避免与 `globalcors` 冲突并在 `beforeCommit` 锁定最终标头（同时保持与 `GatewaySecurityHeadersFilter` 增量追加 `Access-Control-Expose-Headers` 无缝协同）；依托 `CorsUtils.isCorsRequest` 豁免同源及无 `Origin` 非浏览器请求，默认拒收 `Origin: null`、非 `http`/`https` 协议源与含 CRLF/空白的非法源，按 RFC 6454 规范化（scheme/host 大小写、`:80`/`:443` 默认端口与尾斜杠）精确比对，对 `Vary` 执行大小写不敏感增量去重合并（含预检请求头）；`allowedHeaders` 含 `"*"` 且带凭证时按 Fetch 规范清洗回显入站 `Access-Control-Request-Headers`，普通非预检 `OPTIONS` 原样放行；
     - **轻量配置属性与有界 Fail-Closed 503**：新增 `ateng.cloud.gateway.cors.*`（`AtengGatewayCorsProperties`），包含 `enabled`、`resolve-timeout`（默认 `3s`）、`fail-closed-on-error`（默认 `true`，SPI 异常或超时返回标准 JSON `HTTP 503` 与签名 Nonce/WS 票据容错口径对齐；`false` 时记录 WARN 并退让后续链路，绝不降级放通 `*`）、默认 `max-age`（`1h`）以及作为低优先级兜底装配（`Ordered.LOWEST_PRECEDENCE`）的声明式规则列表 `rules`（支持 `public-read-only: true` 一行适配 `/.well-known/**`，多规则碰撞按 `AntPathMatcher.getPatternComparator` 最具体模式优先仲裁）；
     - **零泄密开放协议全景诊断增强**：`GatewayPanoramaReport.EdgeSecurityReport` 保留原有构造器兼容并增量暴露 `excludePathsCount`、`anonymousOnlyPathsCount`、`overlappingExcludeAndAnonymousCount`、`dynamicCorsEnabled`、`dynamicCorsProviderCount` 与非敏感结构化 `protocolBoundaryWarnings`（覆盖 `exclude-paths`/`anonymous-only-paths` 重叠、全局 `crypto`/`sign` 缺少排除配置及空 CORS 规则提醒，严格遵守零路径明文泄密红线），并配套端到端验证开放协议路径下 `application/x-www-form-urlencoded` 参数、`Authorization: Basic` 与下游 RFC 6749 错误体零污染透传。
+
+33. **全维度生产安全加固、两阶段管道重构与跨栈契约字节级对齐（2026-12 深度演进）**：
+    - **两阶段单调无碰撞管道（9 `WebFilter` + 6 `GlobalFilter`）**：将 `Trace(+1)`、`AccessLog(+2)`、`PathValidation(+3)`、`ClientIp(+4)`、`IpFilter(+5)`、`HeaderSanitize(+6)` 统一升阶为路由前 `WebFilter`，严格位于 `DynamicCors(+7)`、`OpenApiGuard(+8)` 与路由匹配之前，彻底消除跨阶段顺序倒置与 `AccessLog` 对 400/401/403/404/429/cancel/WS 握手的审计盲区；
+    - **零外部依赖启动期强校验与连接池/优雅停机基线**：通过 `AtengGatewayPropertiesValidator` 校验全量 15 组网关属性；在 `AtengGatewayEnvironmentPostProcessor`（双注册于 `META-INF/spring.factories` 与 `AutoConfiguration` 配套机制）注入 Reactor Netty 连接池空闲/存活驱逐参数（`max-idle-time: 20s`、`max-life-time: 60s`、`eviction-interval: 10s`、`acquire-timeout: 5s`）与优雅停机基线（`server.shutdown=graceful`、`timeout-per-shutdown-phase=30s`）；
+    - **边缘入口与鉴权纵深加固**：统一使用 `GatewayPathNormalizer` 抵御单/双层百分号编码、矩阵参数、单点段与反斜杠绕过；`ClientIpResolver` 支持 `trusted-proxy-cidrs` 物理代理身份鉴权与 `sanitize-forwarded-for=true` 清洗伪造 XFF；`GatewayIpFilter` 支持非阻塞 `ReactiveIpFilterProvider` SPI（有界超时 + Fail-Closed 503）；`SaTokenGatewayFilter` 将 WS 升级判定收紧为严格 RFC 6455 四要素、增加 `Same-Token` 短时本地缓存并卸载阻塞 Sa-Token/Redis 路径至 `boundedElastic`；`GatewayTenantFilter` 超管切换在 `platform-tenant-ids` 为空时默认 Fail-Closed 并为 `GatewayTenantSwitchValidator` 绑定有界超时；`GatewaySaTokenRedisDao` 采用 `SET XX KEEPTTL` + 毫秒级 `PTTL/PSETEX` 与 Cluster 分片安全 `SCAN`；
+    - **API 签名与边缘混合加解密跨栈字节级对齐**：签名链路改用有界 `DataBufferUtils.join` 消除 Chunked OOM，确立“先验签后消费 Nonce”、分离过去/未来时间窗口防 `Long.MIN_VALUE` 溢出、`STANDARD_V2`（8 行含 `appId` + RFC 3986 Query）与 `DELETE` 带体摘要、主备双密钥轮转与 `expireAt` 过期拒止、单调时钟最小堆 $O(1)$ 抗洪泛 Nonce 及异步 CPU 卸载与 `ConcurrentLruCache` 密钥缓存；加解密链路支持 `GatewayCryptoAadMode`（`NONE`/`STANDARD`/`STRICT` `v2:<len>:<val>;` 定长前缀）、`REQUEST_SESSION_KEY` 下 HKDF 方向子密钥派生与响应随机 IV 防撞、默认 `allow-client-algorithm-override=false`、400 解密预言机文案折叠、响应侧真实 `Content-Type` Fail-Closed 根治伪造 `Accept: text/event-stream` 泄露 JSON 明文、入站协商 `Accept-Encoding: identity` 防止下游 Gzip 破坏加解密/回签、剥离上游 `ETag`、`apps.<appId>` 按应用隔离密钥与 Encrypt-then-Sign 4/3 Base64 膨胀缓冲适配；
+    - **动态路由、复合 LB、限流、重试与异常闭环**：`NacosRouteDefinitionRepository` 增设 `allow-empty-routes=false`、`max-content-size`、`max-route-count`、`FAIL_ON_TRAILING_TOKENS`、先注册监听器再拉初值、`NacosConnectionEvent` 断线重连自愈与 `save`/`delete` 持久化失败原子回滚；新增 `ShadowAwarePropertiesRouteDefinitionLocator` 确保 Nacos 同 `routeId` 确定性遮蔽主 YAML 同名路由；复合 LB 链升级为 `Discovery → [Caching(尊重 cache.enabled，父容器 BPP 对齐 3s)] → NonHttpDubbo → RoutableHealth(剔除不健康/零权重僵尸节点 + 重试死节点避让) → Gray → ZonePreference → NacosWarmup`，并与 `ateng-cloud-traffic`/`ateng-cloud-nacos` 共存零冲突；`ApiKeyResolver` 实施 RESTful `:id` 归一化与 `{}` 清洗；`AtengRetryGatewayFilterFactory` 尊重 `retries=0` 与 `routeId`/`backoff` 并纳入 `NoRouteToHostException`；`GatewayGlobalExceptionHandler` 将 `NotFoundException`/429/504 置于通用 `ResponseStatusException` 之前以屏蔽内部微服务名泄露、支持 64 层+环检测异常链、覆盖 Sa-Token 扩展异常/Resilience4j/DNS 与原生 `globalcors` 错误响应兜底。
 
 ## Consequences
 

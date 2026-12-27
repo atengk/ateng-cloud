@@ -25,7 +25,7 @@ _Avoid_: 报文限制, 内存防爆, 请求体大小拦截
 _Avoid_: 响应式MDC, WebFlux追踪, 线程变量传递
 
 **Multi-Mode OpenAPI Guard**:
-网关聚合下游微服务接口文档时的多模安全防护机制，支持 DISABLED（一键 404 切断）、BASIC（HTTP Basic 挑战）、SA_TOKEN（登录态权限守卫）与 PUBLIC（免密直访）的可插拔安全防线。
+网关聚合下游微服务接口文档时的多模安全防护机制，默认处于 `DISABLED`（生产零暴露一键 404 切断）安全态，按需可切换 `BASIC`（HTTP Basic 常量时间认证挑战）、`SA_TOKEN`（登录态与角色权限守卫）或 `PUBLIC`（开发期免密直访）。
 _Avoid_: Swagger守卫, 文档保护, 接口文档拦截
 
 **Last-Known Good Snapshot**:
@@ -41,11 +41,11 @@ _Avoid_: 灰度标提取, 染色入站解析, 泳道标签读取
 _Avoid_: 跨域去重, 响应头过滤, CORS覆盖
 
 **Trusted Proxy Hop**:
-依靠配置的可信反向代理跳数（默认 1）从右往左安全倒推解析客户端真实公网 IP 的防御性解析机制，防止恶意客户端伪造 `X-Forwarded-For` 首部进行 IP 欺诈。
+优先依据可信代理 CIDR 网段白名单（`trusted-proxy-cidrs`）校验物理对端代理身份并自右向左剥离代理跳、未配 CIDR 时回退可信跳数（`trusted-proxy-count`，默认 `1`）安全倒推客户端真实公网 IP，并默认同步单值覆写 `X-Real-IP` 与 `X-Forwarded-For`（`sanitize-forwarded-for=true`）的防御性解析机制。
 _Avoid_: 真实IP解析, XFF解析, IP获取
 
 **Multi-Dimensional Rate Limiting**:
-网关基于 Redis 令牌桶算法，在入站流量处按真实 IP（`IpKeyResolver`）、用户 ID（`UserKeyResolver`）、API 路径（`ApiKeyResolver`）或可配置 HTTP 请求头（`HeaderKeyResolver`，支持 `X-App-Key` / `Header + ":" + Path` 与缺失回退 IP）等多维 Key 实施的分布式流量限流防刷机制，触发时统一响应 HTTP 429。
+网关基于 Redis 令牌桶算法，在入站流量处按真实 IP（`IpKeyResolver`）、多账号用户标识（`UserKeyResolver`）、RESTful 动态段归一化与大括号防 HashTag 槽倾斜的 API 路径（`ApiKeyResolver`，如 `/api/orders/:id`）或可配置 HTTP 请求头（`HeaderKeyResolver`，优先复用已验签受信 `ATTR_SIGN_APP_ID`）等多维 Key 实施的分布式流量限流防刷机制，触发时精准转译网关自身 429 与空键 403 为标准 `Result` JSON。
 _Avoid_: 接口限流, 访问频率限制, 网关防刷
 
 **Streaming Passthrough**:
@@ -53,27 +53,27 @@ _Avoid_: 接口限流, 访问频率限制, 网关防刷
 _Avoid_: 流式缓冲, 长连接转发, SSE代理
 
 **IP Guard SPI**:
-支持基于本地配置与外部动态源（Redis/Nacos）扩展的 IP 黑白名单多级防御 SPI，命中黑名单时在网关层直接 403 熔断。
+支持基于本地配置与非阻塞 `ReactiveIpFilterProvider`（有界超时与 Fail-Closed 503）及旧版同步 `IpFilterProvider`（卸载至 `boundedElastic`）扩展的 IP/CIDR 黑白名单边缘防卫 SPI，运行于路由前 `WebFilter` 阶段，命中黑名单时直接 403 熔断。
 _Avoid_: 黑白名单拦截, IP封禁, 访问控制过滤
 
 **Reactive Access Audit**:
-基于 Reactor 生命周期 `doFinally` 钩子异步计算并在请求结束时输出紧凑结构化访问日志与慢请求告警的非阻塞审计机制。
+位于 `WebFilter` 前沿的响应式无阻塞访问审计机制，依托 `doFinally` 捕获包括 400/401/403/404/429/cancel 在内的全量请求结果与耗时，结合单调时钟与 `GatewayMetricsManager` 联动慢请求告警与全维度指标统计。
 _Avoid_: 访问日志, 请求耗时统计, 网关日志记录
 
 **Path Traversal Defense**:
-网关在路由转发前对请求 URI 执行的严格规范化与恶意路径穿越拦截机制，自动折叠多斜杠，对包含 `..`、`%2e%2e` 或空字节的请求直接以 HTTP 400 熔断。
+基于 `GatewayPathNormalizer` 在 `WebFilter` 阶段执行的 RFC 3986 单层路径规范化与恶意字符拦截机制，折叠多重斜杠并熔断 `..`、单点段 `/./`、反斜杠、`%2f`/`%5c`/`%3b`、矩阵参数 `;`、多层编码 `%25xx`、空字节与控制字符（HTTP 400），产出全局共享 `ATTR_NORMALIZED_PATH`。
 _Avoid_: 路径穿越拦截, 路径清洗, URI规范化
 
 **Retry Storm Defense**:
-针对非幂等写请求（POST/PUT/PATCH/DELETE 等）无论任何异常坚决实行零重试，仅对纯读请求（GET/HEAD）在 TCP 握手建连失败（`ConnectException` / `ConnectTimeoutException`）时受控重试 1 次（严禁对下游已接收处理的 HTTP 5xx 状态码或读超时触发重试）的网关级防雪崩重试纪律。
+针对非幂等写请求（POST/PUT/PATCH/DELETE 等）无论任何异常坚决实行零重试，严格尊重显式 `retries=0` 与原有 `routeId`/`backoff`，仅对纯读请求（GET/HEAD）在 TCP 建连异常（`ConnectException` / `ConnectTimeoutException` / `NoRouteToHostException`）时受控重试 1 次并联动 `RoutableHealthServiceInstanceListSupplier` 避让已失败死节点的防雪崩纪律。
 _Avoid_: 容错重试, 弹性重试机制, 失败轮询
 
 **Security Headers Hardening**:
-网关出站管道默认自动注入符合 OWASP 及等保合规规范的安全响应头（`X-Content-Type-Options`、`X-Frame-Options`、`X-XSS-Protection`、`HSTS` 等），并对 `text/event-stream` SSE 响应自动补全代理防缓冲标头（`X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`）的边界加固机制。
+网关出站管道默认注入现代 OWASP 安全响应头（`X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`X-XSS-Protection: 0`、仅 HTTPS 安全连接下发的 `Strict-Transport-Security`、`Referrer-Policy` 及可选 `CSP`/`Permissions-Policy`/`COOP`/`CORP`/`COEP`），主动擦除 `Server`/`X-Powered-By` 指纹头，并执行 CORS 去重与 `text/event-stream` 防缓冲补全的边界加固机制。
 _Avoid_: 安全响应头, 响应头加固, 等保响应头
 
 **API Sign & Replay Defense**:
-基于时间戳防偏、可选 `STANDARD` 六行规范待签串（或 `LEGACY` 兼容串）、`HMAC_SHA256`/`RSA`/`SM2` 多算法签验、禁止缺失头静态回退开关（`allow-default-app-id-fallback`）、应用启停/IP白名单/路径授权的 HTTP 401/403 分级拒止、验签主体受信请求头下游透传（`GatewaySignContextPropagator` 配合 `GatewayHeaderSanitizeFilter` 先洗后注）、可选出站响应回签以及分布式 Redis 原子写入或有界内存滑动窗口 Nonce 唯一性校验的开放接口双向防篡改防重放防御机制，防止公网开放接口请求与回包参数被篡改或恶意重放。
+基于严格纯数字时间戳与分离式过去/未来时钟窗口、先验签后消费 Nonce、支持 `LEGACY`/`STANDARD`/`STANDARD_V2`（8 行含 `appId` + RFC 3986 排序 Query 与 `ateng-boot-web` 字节级对齐）、`DELETE` 带体摘要、`HMAC_SHA256`/`RSA`/`SM2` 多算法（含主备双密钥平滑轮转与 `expireAt` 过期拒止）、有界 `DataBufferUtils.join` 防 Chunked OOM、单调时钟最小堆 $O(1)$ 满载 Fail-Closed 或分布式 Redis 原子防重放，以及可选出站响应回签（自动协商 `Accept-Encoding: identity`）的开放接口双向防篡改防重放防线。
 _Avoid_: 签名校验, 接口验签, 防重放拦截
 
 **Canary Gray LoadBalancing**:
@@ -81,7 +81,7 @@ _Avoid_: 签名校验, 接口验签, 防重放拦截
 _Avoid_: 灰度负载均衡, 金丝雀路由, 标签路由
 
 **Composite LoadBalancing Chain**:
-网关构建的将非 HTTP Dubbo 协议剥离防线、金丝雀灰度隔离、可用区就近亲和与启动预热加权选择器按“协议剥离先于业务隔离、业务隔离优先于拓扑亲和”次序动态嵌套的复合责任链调度机制。
+网关构建的将非 HTTP Dubbo 协议剥离防线、可路由健康与重试死节点避让前置级（`RoutableHealthServiceInstanceListSupplier`）、金丝雀灰度隔离、可用区就近亲和与启动预热加权选择器按“协议剥离 → 可路由健康 → 业务灰度 → 拓扑亲和”次序动态嵌套的复合责任链调度机制。
 _Avoid_: 组合负载均衡, 责任链负载, 混合路由
 
 **Dynamic Traffic Tag Resolver**:
@@ -177,7 +177,7 @@ _Avoid_: Sign-then-Encrypt, 解密后验签, 共享CachedRequestBody缓存
 _Avoid_: 单一全局静态密钥, 无版本覆盖更新, 停机全网换钥
 
 **Crypto Additional Authenticated Data (AAD)**:
-将当次请求的不可篡改上下文元信息（`appId|keyId|algorithm`）绑定写入 AEAD 对称分组加密（GCM）附加认证数据段，防止攻击者跨应用或跨密钥版本截取并替换合法密文信封进行重放的上下文密码绑定防线。
+支持 `NONE`、`STANDARD`（`appId|keyId|algorithm`）与 `STRICT`（`v2:<len>:<val>;` 定长前缀绑定 `direction|method|uri|appId|keyId|algorithm`，与 `ateng-boot-web` 字节级对齐）三级 AEAD 附加认证数据绑定，并可协同 `REQUEST_SESSION_KEY` 模式下的 HKDF 双向子密钥派生（HKDF-SHA256 / HKDF-SM3）与响应随机 IV 防撞，彻底杜绝跨应用/跨端点/跨方向密文重放。
 _Avoid_: 上下文脱离密文, 仅靠业务字段判重, 手工拼接明文校验码
 
 **WebSocket Handshake Ticket**:
@@ -197,5 +197,25 @@ _Avoid_: 放开 HTTP 2MB 限制, 无界 WS 帧缓存
 _Avoid_: 全局匿名放行, 覆盖exclude-paths, 跳过全部安全头清洗
 
 **Dynamic Path-Scoped CORS**:
-面向多第三方前端接入的网关边缘响应式动态跨域治理机制：按请求路径与运行时注册的允许来源白名单异步校验跨站 `Origin` 并锁定权威 CORS 响应头（严禁通配来源与凭证并存），未命中策略或未注册扩展时平滑退让至网关静态全局 CORS 配置。
+面向多第三方前端接入的网关边缘响应式动态跨域治理机制：按请求路径与运行时注册的允许来源白名单异步校验跨站 `Origin` 并锁定权威 CORS 响应头（严禁通配来源与凭证并存），兼容非凭证 `*, Authorization` 预检、无 `Origin` 补写 `Vary: Origin` 防 CDN 投毒、可信反代同源判定及 Nacos 规则热更，未命中策略或未注册扩展时平滑退让至网关静态全局 CORS 配置。
 _Avoid_: 全局放开CORS, 同步CorsSource, 通配Origin凭证
+
+**Two-Stage Filter Pipeline**:
+网关严格划分的“阶段 1：9 个边缘 `WebFilter`（安全响应头 → 链路追踪 → 全量访问审计 → 路径规范化 → 真实 IP → IP 拦截 → 敏感头清洗 → 动态 CORS → OpenAPI 守卫）+ 阶段 2：6 个路由后 `GlobalFilter`（API 签名 → Sa-Token 鉴权 → 边缘混合加解密 → 多租户隔离 → 流量染色 → 限流 429/403 转译）”两阶段单调无碰撞管道拓扑，确保访问审计零盲区与边缘安全先于任何控制面组件。
+_Avoid_: 混排过滤器, GlobalFilter审计, 跨阶段倒置
+
+**Routable Health Pre-Filter**:
+由 `RoutableHealthServiceInstanceListSupplier` 承担的可路由实例前置筛选机制，在灰度路由之前剔除 `nacos.healthy=false` / `nacos.weight<=0` 的僵尸节点并优先避让 `AtengRetry` 记录的建连失败死节点，彻底杜绝僵尸灰度节点阻断基线降级。
+_Avoid_: 灰度后健康过滤, 死节点重复命中
+
+**Shadow-Aware Route Locator**:
+由 `ShadowAwarePropertiesRouteDefinitionLocator` 实现的主配置静态路由遮蔽定位器，在 Nacos 动态路由快照包含同名 `routeId` 时确定性屏蔽主 YAML 同名路由，杜绝同名路由并存歧义，并在 Nacos 删除该路由后无缝恢复主配置兜底。
+_Avoid_: 双份同名路由并存, @Primary冲突覆盖
+
+**Gateway Observability & Health**:
+由类隔离无强依赖的 `GatewayMetricsManager`（低基数 Micrometer 指标与无锁 `LongAdder` 计数）、纯内存无锁 `GatewayHealthIndicator`（`/actuator/health` 联动 `atengGateway` 组件，路由降级默认 `UP + degraded=true` 防 K8s 误摘除）与六维 `/actuator/atengGateway` 全景诊断端点共同构成的统一可观测防线。
+_Avoid_: 阻塞健康探针, 动态路径指标标签
+
+**Startup Fail-Fast Validator**:
+由 `AtengGatewayPropertiesValidator` 在启动初始化阶段零外部校验框架依赖执行的全量 15 组网关配置边界强校验机制，第一时间阻断非法容量、超时、CIDR、标头碰撞、CORS 通配凭证互斥与 `BASIC` 空凭据等高危误配。
+_Avoid_: 运行期NPE, 静默容忍非法配置

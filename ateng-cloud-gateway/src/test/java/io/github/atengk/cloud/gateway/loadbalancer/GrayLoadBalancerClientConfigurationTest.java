@@ -49,12 +49,11 @@ class GrayLoadBalancerClientConfigurationTest {
             );
 
     @Test
-    @DisplayName("默认装配：网关客户端子上下文自动创建复合责任链提供者与 3s 缓存属性")
+    @DisplayName("默认装配：网关客户端子上下文按 Zone -> Gray -> RoutableHealth -> NonHttpDubbo 顺序嵌套且无重复缓存属性 Bean")
     void testDefaultChildContextBeans() {
         runner.run(context -> {
-            assertThat(context).hasSingleBean(LoadBalancerCacheProperties.class);
-            LoadBalancerCacheProperties cacheProperties = context.getBean(LoadBalancerCacheProperties.class);
-            assertThat(cacheProperties.getTtl()).isEqualTo(Duration.ofSeconds(3));
+            // LoadBalancerCacheProperties 由父容器 BeanPostProcessor 全局对齐 3s，子上下文不再重复注册
+            assertThat(context).doesNotHaveBean(LoadBalancerCacheProperties.class);
 
             assertThat(context).hasSingleBean(ServiceInstanceListSupplier.class);
             ServiceInstanceListSupplier supplier = context.getBean(ServiceInstanceListSupplier.class);
@@ -63,10 +62,12 @@ class GrayLoadBalancerClientConfigurationTest {
 
             ZonePreferenceServiceInstanceListSupplier zoneSupplier = (ZonePreferenceServiceInstanceListSupplier) supplier;
             assertThat(zoneSupplier.resolveTargetZone()).isEqualTo("zone-a");
-            // 第二层为 GrayServiceInstanceListSupplier，前置委托层为 NonHttpDubboServiceInstanceListSupplier
+            // 第二层为 GrayServiceInstanceListSupplier -> 第三层为 RoutableHealthServiceInstanceListSupplier -> 第四层为 NonHttpDubbo
             assertThat(zoneSupplier.getDelegate()).isInstanceOf(GrayServiceInstanceListSupplier.class);
             GrayServiceInstanceListSupplier graySupplier = (GrayServiceInstanceListSupplier) zoneSupplier.getDelegate();
-            assertThat(graySupplier.getDelegate()).isInstanceOf(NonHttpDubboServiceInstanceListSupplier.class);
+            assertThat(graySupplier.getDelegate()).isInstanceOf(RoutableHealthServiceInstanceListSupplier.class);
+            RoutableHealthServiceInstanceListSupplier healthSupplier = (RoutableHealthServiceInstanceListSupplier) graySupplier.getDelegate();
+            assertThat(healthSupplier.getDelegate()).isInstanceOf(NonHttpDubboServiceInstanceListSupplier.class);
 
             // 选择器为 NacosWarmupLoadBalancer
             assertThat(context).hasSingleBean(ReactorLoadBalancer.class);
@@ -96,14 +97,50 @@ class GrayLoadBalancerClientConfigurationTest {
                     assertThat(supplier).isInstanceOf(ZonePreferenceServiceInstanceListSupplier.class);
                     ZonePreferenceServiceInstanceListSupplier zoneSupplier = (ZonePreferenceServiceInstanceListSupplier) supplier;
                     assertThat(zoneSupplier.getDelegate()).isInstanceOf(GrayServiceInstanceListSupplier.class);
+                    GrayServiceInstanceListSupplier graySupplier = (GrayServiceInstanceListSupplier) zoneSupplier.getDelegate();
+                    assertThat(graySupplier.getDelegate()).isInstanceOf(RoutableHealthServiceInstanceListSupplier.class);
 
                     // 选择器依然唯一且为 NacosWarmupLoadBalancer
                     assertThat(context).hasSingleBean(ReactorLoadBalancer.class);
                     assertThat(context.getBean(ReactorLoadBalancer.class)).isInstanceOf(NacosWarmupLoadBalancer.class);
+                });
+    }
 
-                    // 缓存 TTL 依然收敛为 3s
-                    assertThat(context).hasSingleBean(LoadBalancerCacheProperties.class);
-                    assertThat(context.getBean(LoadBalancerCacheProperties.class).getTtl()).isEqualTo(Duration.ofSeconds(3));
+    @Test
+    @DisplayName("僵尸灰度节点前置剔除：灰度池节点 nacos.healthy=false 或 weight=0 时自动平滑降级健康基线实例")
+    void testZombieGrayNodeFilteredBeforeGrayAllowsFallbackToHealthyBaseline() {
+        ServiceInstance zombieGray = new DefaultServiceInstance(
+                "gray-zombie", "test-service", "10.0.0.11", 8080, false,
+                Map.of("tag", "canary", "zone", "zone-a", "nacos.healthy", "false", "nacos.weight", "1.0"));
+        ServiceInstance zeroWeightGray = new DefaultServiceInstance(
+                "gray-zero", "test-service", "10.0.0.12", 8080, false,
+                Map.of("tag", "canary", "zone", "zone-a", "nacos.healthy", "true", "nacos.weight", "0"));
+        ServiceInstance healthyBaseline = new DefaultServiceInstance(
+                "baseline-ok", "test-service", "10.0.0.13", 8080, false,
+                Map.of("zone", "zone-a", "nacos.healthy", "true", "nacos.weight", "1.0"));
+
+        ReactiveDiscoveryClient discoveryClient = stubReactiveDiscoveryClient(
+                "test-service", List.of(zombieGray, zeroWeightGray, healthyBaseline));
+
+        new ApplicationContextRunner()
+                .withUserConfiguration(GrayLoadBalancerClientConfiguration.class)
+                .withBean(AtengGatewayProperties.class, AtengGatewayProperties::new)
+                .withBean(AtengNacosProperties.class, AtengNacosProperties::new)
+                .withBean(ReactiveDiscoveryClient.class, () -> discoveryClient)
+                .withBean(LoadBalancerClientFactory.class, () -> mock(LoadBalancerClientFactory.class))
+                .withPropertyValues(
+                        "spring.cloud.loadbalancer.client.name=test-service",
+                        "loadbalancer.client.name=test-service",
+                        "spring.cloud.loadbalancer.zone=zone-a",
+                        "spring.cloud.loadbalancer.cache.enabled=false"
+                )
+                .run(context -> {
+                    ServiceInstanceListSupplier supplier = context.getBean(ServiceInstanceListSupplier.class);
+                    // 携带 canary 灰度标，但所有 canary 节点均不健康/零权重，RoutableHealth 先行剔除，Gray 触发基线降级命中 baseline-ok
+                    List<ServiceInstance> selected = supplier.get(new DefaultRequest<>("canary")).blockFirst();
+                    assertThat(selected)
+                            .extracting(ServiceInstance::getInstanceId)
+                            .containsExactly("baseline-ok");
                 });
     }
 

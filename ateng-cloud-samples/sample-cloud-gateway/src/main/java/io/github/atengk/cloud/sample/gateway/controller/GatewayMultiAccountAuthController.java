@@ -181,7 +181,7 @@ public class GatewayMultiAccountAuthController {
                 headerMap.get(GatewayConstants.X_TENANT_ID.toLowerCase()),
                 headerMap.get(GatewayConstants.SAME_TOKEN.toLowerCase()),
                 headerMap.get(GatewayConstants.X_TRAFFIC_TAG.toLowerCase()),
-                headerMap.get("x-client-ip"),
+                headerMap.get(GatewayConstants.X_REAL_IP.toLowerCase()),
                 headerMap
         );
     }

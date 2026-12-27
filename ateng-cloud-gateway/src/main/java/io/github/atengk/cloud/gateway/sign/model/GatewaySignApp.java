@@ -1,7 +1,9 @@
 package io.github.atengk.cloud.gateway.sign.model;
 
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -12,7 +14,7 @@ import java.util.Map;
 /**
  * 网关开放接口验签应用主体上下文模型
  *
- * <p>封装开放应用标识、启停状态、当前生效算法密钥、归属租户标识、IP/路径访问授权边界及
+ * <p>封装开放应用标识、启停状态、当前生效主/备轮转密钥、过期时间、归属租户标识、IP/路径访问授权边界及
  * 验签通过后待透传至下游微服务的受信扩展请求头，支撑静态配置与数据库/KMS 动态应用主体双模统一建模。</p>
  *
  * @author Ateng
@@ -23,7 +25,11 @@ public final class GatewaySignApp {
     private final String appId;
     private final boolean enabled;
     private final String verifyKey;
+    @Nullable
+    private final String secondaryVerifyKey;
     private final String signKey;
+    @Nullable
+    private final Instant expireAt;
     private final String tenantId;
     private final List<String> ipWhitelist;
     private final List<String> allowedPaths;
@@ -33,7 +39,9 @@ public final class GatewaySignApp {
         this.appId = builder.appId;
         this.enabled = builder.enabled;
         this.verifyKey = builder.verifyKey;
+        this.secondaryVerifyKey = builder.secondaryVerifyKey;
         this.signKey = builder.signKey;
+        this.expireAt = builder.expireAt;
         this.tenantId = builder.tenantId;
         this.ipWhitelist = normalizeList(builder.ipWhitelist);
         this.allowedPaths = normalizeList(builder.allowedPaths);
@@ -56,8 +64,25 @@ public final class GatewaySignApp {
         return verifyKey;
     }
 
+    @Nullable
+    public String getSecondaryVerifyKey() {
+        return secondaryVerifyKey;
+    }
+
     public String getSignKey() {
         return signKey;
+    }
+
+    @Nullable
+    public Instant getExpireAt() {
+        return expireAt;
+    }
+
+    /**
+     * 判断当前应用凭据是否已过有效期
+     */
+    public boolean isExpired() {
+        return expireAt != null && Instant.now().isAfter(expireAt);
     }
 
     public String getTenantId() {
@@ -110,7 +135,9 @@ public final class GatewaySignApp {
         private final String appId;
         private boolean enabled = true;
         private String verifyKey;
+        private String secondaryVerifyKey;
         private String signKey;
+        private Instant expireAt;
         private String tenantId;
         private Collection<String> ipWhitelist;
         private Collection<String> allowedPaths;
@@ -130,8 +157,18 @@ public final class GatewaySignApp {
             return this;
         }
 
+        public Builder secondaryVerifyKey(@Nullable String secondaryVerifyKey) {
+            this.secondaryVerifyKey = StringUtils.hasText(secondaryVerifyKey) ? secondaryVerifyKey.trim() : null;
+            return this;
+        }
+
         public Builder signKey(String signKey) {
             this.signKey = StringUtils.hasText(signKey) ? signKey.trim() : null;
+            return this;
+        }
+
+        public Builder expireAt(@Nullable Instant expireAt) {
+            this.expireAt = expireAt;
             return this;
         }
 

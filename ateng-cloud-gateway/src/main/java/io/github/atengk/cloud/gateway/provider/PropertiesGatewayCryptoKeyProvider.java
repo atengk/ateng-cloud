@@ -4,20 +4,24 @@ import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.cloud.gateway.crypto.enums.GatewayCryptoAlgorithm;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayCryptoProperties;
+import io.github.atengk.cloud.gateway.properties.AtengGatewayCryptoProperties.CryptoAppProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayCryptoProperties.CryptoKeyVersionProperties;
 import io.github.atengk.cloud.gateway.spi.GatewayCryptoKeyProvider;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 import reactor.core.publisher.Mono;
 
 import java.util.Map;
 
 /**
- * 基于 {@link AtengGatewayCryptoProperties} 配置字典的多版本密钥提供者默认实现
+ * 基于 {@link AtengGatewayCryptoProperties} 配置字典的多应用与多版本密钥提供者默认实现
  *
- * <p>严格校验密钥版本号存在性与启用状态：
+ * <p>严格校验应用隔离与密钥版本号存在性/启用状态：
  * <ul>
- *     <li>若配置了 {@code keys} 多版本映射：缺失对应 {@code keyId} 或 {@code enabled=false} 时 Fail-Closed 返回 HTTP 400；</li>
- *     <li>若未配置 {@code keys} 但客户端传入了与 {@code activeKeyId} 不一致的 {@code keyId}，同样返回 HTTP 400；</li>
+ *     <li><b>多应用隔离优先</b>：当 {@code apps} 中配置了当前 {@code appId} 时，严格在该应用域内检索密钥
+ *     （禁用返回 403，未配置不跨应用泄露密钥）；未命中 {@code apps} 时平滑回退至顶层全局密钥配置；</li>
+ *     <li><b>客户端 vs 服务端错码精准区分</b>：客户端显式传入未知/禁用 {@code keyId} 返回 HTTP 400；
+ *     客户端未传 {@code keyId} 但服务端自身 {@code activeKeyId} 配置失当时准确返回 HTTP 500；</li>
  *     <li>按当前算法专属字段优先、通用字段兜底提取密钥；若服务端未配置对应密钥则返回 HTTP 500。</li>
  * </ul>
  * </p>
@@ -35,15 +39,18 @@ public class PropertiesGatewayCryptoKeyProvider implements GatewayCryptoKeyProvi
 
     @Override
     public Mono<String> getDecryptPrivateKey(String appId, String keyId, GatewayCryptoAlgorithm algorithm) {
-        return resolveKey(keyId, algorithm, true);
+        return resolveKey(appId, keyId, algorithm, true);
     }
 
     @Override
     public Mono<String> getEncryptPublicKey(String appId, String keyId, GatewayCryptoAlgorithm algorithm) {
-        return resolveKey(keyId, algorithm, false);
+        return resolveKey(appId, keyId, algorithm, false);
     }
 
-    private Mono<String> resolveKey(String keyId, GatewayCryptoAlgorithm algorithm, boolean privateKey) {
+    private Mono<String> resolveKey(@Nullable String appId,
+                                    @Nullable String keyId,
+                                    @Nullable GatewayCryptoAlgorithm algorithm,
+                                    boolean privateKey) {
         if (properties == null) {
             return Mono.error(new BusinessException(
                     CommonResultCode.INTERNAL_SERVER_ERROR,
@@ -53,13 +60,50 @@ public class PropertiesGatewayCryptoKeyProvider implements GatewayCryptoKeyProvi
                 ? algorithm
                 : (properties.getAlgorithm() != null ? properties.getAlgorithm() : GatewayCryptoAlgorithm.RSA_AES_GCM);
 
+        String normalizedAppId = StringUtils.hasText(appId) ? appId.trim() : null;
+        CryptoAppProperties appProps = (normalizedAppId != null && properties.getApps() != null)
+                ? properties.getApps().get(normalizedAppId)
+                : null;
+
+        if (appProps != null) {
+            if (!appProps.isEnabled()) {
+                return Mono.error(new BusinessException(
+                        CommonResultCode.FORBIDDEN,
+                        "当前应用加解密配置已禁用"));
+            }
+            String appActiveKeyId = StringUtils.hasText(appProps.getActiveKeyId())
+                    ? appProps.getActiveKeyId().trim()
+                    : (StringUtils.hasText(properties.getActiveKeyId()) ? properties.getActiveKeyId().trim() : "v1");
+            return resolveInScope(
+                    appProps.getKeys(),
+                    appActiveKeyId,
+                    keyId,
+                    targetAlg,
+                    privateKey,
+                    () -> resolveFromApp(appProps, targetAlg, privateKey));
+        }
+
         String activeKeyId = StringUtils.hasText(properties.getActiveKeyId())
                 ? properties.getActiveKeyId().trim()
                 : "v1";
+        return resolveInScope(
+                properties.getKeys(),
+                activeKeyId,
+                keyId,
+                targetAlg,
+                privateKey,
+                () -> resolveFromProperties(targetAlg, privateKey));
+    }
+
+    private Mono<String> resolveInScope(@Nullable Map<String, CryptoKeyVersionProperties> versions,
+                                        String activeKeyId,
+                                        @Nullable String keyId,
+                                        GatewayCryptoAlgorithm targetAlg,
+                                        boolean privateKey,
+                                        java.util.function.Supplier<String> directKeySupplier) {
         boolean hasExplicitKeyId = StringUtils.hasText(keyId);
         String effectiveKeyId = hasExplicitKeyId ? keyId.trim() : activeKeyId;
 
-        Map<String, CryptoKeyVersionProperties> versions = properties.getKeys();
         if (versions != null && !versions.isEmpty()) {
             CryptoKeyVersionProperties version = versions.get(effectiveKeyId);
             if (version == null) {
@@ -85,13 +129,14 @@ public class PropertiesGatewayCryptoKeyProvider implements GatewayCryptoKeyProvi
                     "未知的加密密钥版本: " + effectiveKeyId));
         }
 
-        String resolved = resolveFromProperties(targetAlg, privateKey);
+        String resolved = directKeySupplier.get();
         if (!StringUtils.hasText(resolved)) {
             return Mono.error(missingKeyException(targetAlg, effectiveKeyId, privateKey));
         }
         return Mono.just(resolved.trim());
     }
 
+    @Nullable
     private String resolveFromVersion(CryptoKeyVersionProperties version,
                                       GatewayCryptoAlgorithm algorithm,
                                       boolean privateKey) {
@@ -109,6 +154,25 @@ public class PropertiesGatewayCryptoKeyProvider implements GatewayCryptoKeyProvi
                 version.getClientPublicKey());
     }
 
+    @Nullable
+    private String resolveFromApp(CryptoAppProperties appProps,
+                                  GatewayCryptoAlgorithm algorithm,
+                                  boolean privateKey) {
+        if (privateKey) {
+            return selectByAlgorithm(
+                    algorithm,
+                    appProps.getRsaServerPrivateKey(),
+                    appProps.getSm2ServerPrivateKey(),
+                    appProps.getServerPrivateKey());
+        }
+        return selectByAlgorithm(
+                algorithm,
+                appProps.getRsaClientPublicKey(),
+                appProps.getSm2ClientPublicKey(),
+                appProps.getClientPublicKey());
+    }
+
+    @Nullable
     private String resolveFromProperties(GatewayCryptoAlgorithm algorithm, boolean privateKey) {
         if (privateKey) {
             return selectByAlgorithm(
@@ -124,10 +188,11 @@ public class PropertiesGatewayCryptoKeyProvider implements GatewayCryptoKeyProvi
                 properties.getClientPublicKey());
     }
 
+    @Nullable
     private static String selectByAlgorithm(GatewayCryptoAlgorithm algorithm,
-                                            String rsaSpecific,
-                                            String sm2Specific,
-                                            String fallbackGeneral) {
+                                            @Nullable String rsaSpecific,
+                                            @Nullable String sm2Specific,
+                                            @Nullable String fallbackGeneral) {
         if (algorithm == GatewayCryptoAlgorithm.SM2_SM4_GCM) {
             return StringUtils.hasText(sm2Specific) ? sm2Specific : fallbackGeneral;
         }

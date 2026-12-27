@@ -1,6 +1,7 @@
 package io.github.atengk.cloud.gateway.properties;
 
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
+import io.github.atengk.cloud.gateway.crypto.enums.GatewayCryptoAadMode;
 import io.github.atengk.cloud.gateway.crypto.enums.GatewayCryptoAlgorithm;
 import io.github.atengk.cloud.gateway.crypto.enums.GatewayCryptoResponseKeyMode;
 import org.springframework.util.unit.DataSize;
@@ -49,9 +50,35 @@ public class AtengGatewayCryptoProperties {
     private DataSize maxBodySize = DataSize.ofMegabytes(2);
 
     /**
-     * 是否将 {@code appId|keyId|algorithm} 绑定为 AEAD 关联认证数据（AAD）防标头替换攻击（默认 false）
+     * 是否将 {@code appId|keyId|algorithm} 绑定为 AEAD 关联认证数据（AAD）防标头替换攻击（默认 false；
+     * 与 {@link #aadMode} 兼容联动：未显式指定 {@code aadMode} 时，{@code true -> STANDARD}，{@code false -> NONE}）
      */
     private boolean bindAad = false;
+
+    /**
+     * AEAD 附加认证数据（AAD）绑定模式（NONE / STANDARD / STRICT；STRICT 使用定长前缀编码绑定方向+Method+URI+appId+keyId+algorithm）
+     */
+    private GatewayCryptoAadMode aadMode;
+
+    /**
+     * 在 {@code REQUEST_SESSION_KEY} 模式下是否使用 HKDF-SHA256 派生独立的请求/响应方向子密钥（默认 false 兼容旧版直接复用会话密钥）
+     */
+    private boolean hkdfDirectionKeyEnabled = false;
+
+    /**
+     * 是否允许客户端通过 {@code X-Encrypt-Alg} 请求头覆盖服务端默认加密套件（默认 false，防止客户端降级或强切软实现消耗 CPU）
+     */
+    private boolean allowClientAlgorithmOverride = false;
+
+    /**
+     * 对 HTTP 200 OK 空体（0 字节）响应是否仍执行加密封装（默认 true 保持既有网关客户端兼容；设为 false 对齐 ateng-boot-web 跳过空体加密）
+     */
+    private boolean encryptEmptyResponse = true;
+
+    /**
+     * 是否将非对称密钥解封/封装与软国密 SM2/SM4 加解密卸载至有界并发调度器保护 Netty EventLoop（默认 true）
+     */
+    private boolean asyncCryptoEnabled = true;
 
     /**
      * 是否启用入站请求体自动解密（默认 true）
@@ -134,6 +161,11 @@ public class AtengGatewayCryptoProperties {
     private Map<String, CryptoKeyVersionProperties> keys = new LinkedHashMap<>();
 
     /**
+     * 多应用独立密钥隔离映射表（Key 为 {@code appId}；命中应用时优先查询该应用下的版本或专属密钥，未配置时平滑回退顶层全局密钥）
+     */
+    private Map<String, CryptoAppProperties> apps = new LinkedHashMap<>();
+
+    /**
      * 应用标识请求头名称（默认 X-App-Id）
      */
     private String headerAppId = GatewayConstants.X_APP_ID;
@@ -214,6 +246,56 @@ public class AtengGatewayCryptoProperties {
         this.bindAad = bindAad;
     }
 
+    public GatewayCryptoAadMode getAadMode() {
+        return aadMode;
+    }
+
+    public void setAadMode(GatewayCryptoAadMode aadMode) {
+        this.aadMode = aadMode;
+    }
+
+    /**
+     * 计算当前生效的 AAD 绑定模式（显式 {@code aadMode} 优先，否则按历史 {@code bindAad} 兼容推导）
+     */
+    public GatewayCryptoAadMode resolveEffectiveAadMode() {
+        if (aadMode != null) {
+            return aadMode;
+        }
+        return bindAad ? GatewayCryptoAadMode.STANDARD : GatewayCryptoAadMode.NONE;
+    }
+
+    public boolean isHkdfDirectionKeyEnabled() {
+        return hkdfDirectionKeyEnabled;
+    }
+
+    public void setHkdfDirectionKeyEnabled(boolean hkdfDirectionKeyEnabled) {
+        this.hkdfDirectionKeyEnabled = hkdfDirectionKeyEnabled;
+    }
+
+    public boolean isAllowClientAlgorithmOverride() {
+        return allowClientAlgorithmOverride;
+    }
+
+    public void setAllowClientAlgorithmOverride(boolean allowClientAlgorithmOverride) {
+        this.allowClientAlgorithmOverride = allowClientAlgorithmOverride;
+    }
+
+    public boolean isEncryptEmptyResponse() {
+        return encryptEmptyResponse;
+    }
+
+    public void setEncryptEmptyResponse(boolean encryptEmptyResponse) {
+        this.encryptEmptyResponse = encryptEmptyResponse;
+    }
+
+    public boolean isAsyncCryptoEnabled() {
+        return asyncCryptoEnabled;
+    }
+
+    public void setAsyncCryptoEnabled(boolean asyncCryptoEnabled) {
+        this.asyncCryptoEnabled = asyncCryptoEnabled;
+    }
+
     public boolean isDecryptEnabled() {
         return decryptEnabled;
     }
@@ -259,7 +341,7 @@ public class AtengGatewayCryptoProperties {
     }
 
     public void setIncludePaths(List<String> includePaths) {
-        this.includePaths = includePaths;
+        this.includePaths = includePaths != null ? includePaths : new ArrayList<>();
     }
 
     public List<String> getExcludePaths() {
@@ -267,7 +349,7 @@ public class AtengGatewayCryptoProperties {
     }
 
     public void setExcludePaths(List<String> excludePaths) {
-        this.excludePaths = excludePaths;
+        this.excludePaths = excludePaths != null ? excludePaths : new ArrayList<>();
     }
 
     public List<String> getDecryptIncludePaths() {
@@ -275,7 +357,7 @@ public class AtengGatewayCryptoProperties {
     }
 
     public void setDecryptIncludePaths(List<String> decryptIncludePaths) {
-        this.decryptIncludePaths = decryptIncludePaths;
+        this.decryptIncludePaths = decryptIncludePaths != null ? decryptIncludePaths : new ArrayList<>();
     }
 
     public List<String> getEncryptIncludePaths() {
@@ -283,7 +365,7 @@ public class AtengGatewayCryptoProperties {
     }
 
     public void setEncryptIncludePaths(List<String> encryptIncludePaths) {
-        this.encryptIncludePaths = encryptIncludePaths;
+        this.encryptIncludePaths = encryptIncludePaths != null ? encryptIncludePaths : new ArrayList<>();
     }
 
     public String getServerPrivateKey() {
@@ -339,7 +421,15 @@ public class AtengGatewayCryptoProperties {
     }
 
     public void setKeys(Map<String, CryptoKeyVersionProperties> keys) {
-        this.keys = keys;
+        this.keys = keys != null ? keys : new LinkedHashMap<>();
+    }
+
+    public Map<String, CryptoAppProperties> getApps() {
+        return apps;
+    }
+
+    public void setApps(Map<String, CryptoAppProperties> apps) {
+        this.apps = apps != null ? apps : new LinkedHashMap<>();
     }
 
     public String getHeaderAppId() {
@@ -479,6 +569,97 @@ public class AtengGatewayCryptoProperties {
 
         public void setSm2ClientPublicKey(String sm2ClientPublicKey) {
             this.sm2ClientPublicKey = sm2ClientPublicKey;
+        }
+    }
+
+    /**
+     * 多应用独立加解密密钥隔离配置项（支持为不同 {@code appId} 配置独立激活版本与密钥对）
+     *
+     * @author Ateng
+     * @since 2026-12-27
+     */
+    public static class CryptoAppProperties {
+
+        private boolean enabled = true;
+        private String activeKeyId;
+        private String serverPrivateKey;
+        private String clientPublicKey;
+        private String rsaServerPrivateKey;
+        private String rsaClientPublicKey;
+        private String sm2ServerPrivateKey;
+        private String sm2ClientPublicKey;
+        private Map<String, CryptoKeyVersionProperties> keys = new LinkedHashMap<>();
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getActiveKeyId() {
+            return activeKeyId;
+        }
+
+        public void setActiveKeyId(String activeKeyId) {
+            this.activeKeyId = activeKeyId;
+        }
+
+        public String getServerPrivateKey() {
+            return serverPrivateKey;
+        }
+
+        public void setServerPrivateKey(String serverPrivateKey) {
+            this.serverPrivateKey = serverPrivateKey;
+        }
+
+        public String getClientPublicKey() {
+            return clientPublicKey;
+        }
+
+        public void setClientPublicKey(String clientPublicKey) {
+            this.clientPublicKey = clientPublicKey;
+        }
+
+        public String getRsaServerPrivateKey() {
+            return rsaServerPrivateKey;
+        }
+
+        public void setRsaServerPrivateKey(String rsaServerPrivateKey) {
+            this.rsaServerPrivateKey = rsaServerPrivateKey;
+        }
+
+        public String getRsaClientPublicKey() {
+            return rsaClientPublicKey;
+        }
+
+        public void setRsaClientPublicKey(String rsaClientPublicKey) {
+            this.rsaClientPublicKey = rsaClientPublicKey;
+        }
+
+        public String getSm2ServerPrivateKey() {
+            return sm2ServerPrivateKey;
+        }
+
+        public void setSm2ServerPrivateKey(String sm2ServerPrivateKey) {
+            this.sm2ServerPrivateKey = sm2ServerPrivateKey;
+        }
+
+        public String getSm2ClientPublicKey() {
+            return sm2ClientPublicKey;
+        }
+
+        public void setSm2ClientPublicKey(String sm2ClientPublicKey) {
+            this.sm2ClientPublicKey = sm2ClientPublicKey;
+        }
+
+        public Map<String, CryptoKeyVersionProperties> getKeys() {
+            return keys;
+        }
+
+        public void setKeys(Map<String, CryptoKeyVersionProperties> keys) {
+            this.keys = keys != null ? keys : new LinkedHashMap<>();
         }
     }
 }

@@ -22,7 +22,8 @@ import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
  *
  * <p>严格隔离可选依赖 {@link ReactiveStringRedisTemplate}，在 RedisReactiveAutoConfiguration 之后、
  * {@link AtengGatewayAutoConfiguration} 之前装配：仅当容器存在 {@link ReactiveStringRedisTemplate}
- * 且用户未显式提供自定义 {@link ReactiveGatewayNonceValidator} 或 {@link GatewayNonceValidator} Bean 时生效。</p>
+ * 且用户未显式提供自定义 {@link ReactiveGatewayNonceValidator} 或 {@link GatewayNonceValidator} Bean 时生效，
+ * 并透传配置的 {@code nonce-redis-timeout} 有界操作超时。</p>
  *
  * @author Ateng
  * @since 2026-11-27
@@ -37,13 +38,6 @@ import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 @ConditionalOnProperty(prefix = "ateng.cloud.gateway", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class AtengGatewaySignRedisAutoConfiguration {
 
-    /**
-     * 条件装配基于响应式 Redis 的非阻塞 Nonce 防重放校验器
-     *
-     * @param redisTemplate 响应式 Redis 字符串模板
-     * @param properties    网关配置属性
-     * @return RedisReactiveGatewayNonceValidator
-     */
     @Bean
     @ConditionalOnBean(ReactiveStringRedisTemplate.class)
     @ConditionalOnMissingBean({ReactiveGatewayNonceValidator.class, GatewayNonceValidator.class})
@@ -61,7 +55,8 @@ public class AtengGatewaySignRedisAutoConfiguration {
                 redisTemplate,
                 signProps.getNoncePrefix(),
                 signProps.isNonceFailOpen(),
-                fallbackValidator
+                fallbackValidator,
+                signProps.getNonceRedisTimeout()
         );
     }
 }

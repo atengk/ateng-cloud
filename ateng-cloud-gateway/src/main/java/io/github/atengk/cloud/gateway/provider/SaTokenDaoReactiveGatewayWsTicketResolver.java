@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.util.StringUtils;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -52,56 +53,59 @@ public class SaTokenDaoReactiveGatewayWsTicketResolver implements ReactiveGatewa
 
     @Override
     public Mono<GatewayWsTicketPrincipal> resolveAndConsume(ServerWebExchange exchange, String ticket, String loginType) {
-        return Mono.defer(() -> {
-            String storeKey = GatewayWsTicketSupport.buildStoreKey(ticket, securityProperties);
-            if (!StringUtils.hasText(storeKey)) {
-                return Mono.empty();
-            }
-            SaTokenDao dao = resolveDaoSafely();
-            if (dao == null) {
-                return Mono.empty();
-            }
+        String storeKey = GatewayWsTicketSupport.buildStoreKey(ticket, securityProperties);
+        if (!StringUtils.hasText(storeKey)) {
+            return Mono.empty();
+        }
+        boolean compositeEnabled = securityProperties.isCompositeLoginIdEnabled();
+        String compositeDelimiter = securityProperties.getCompositeLoginIdDelimiter();
 
-            boolean compositeEnabled = securityProperties.isCompositeLoginIdEnabled();
-            ReentrantLock lock = CONSUME_LOCKS[Math.floorMod(storeKey.hashCode(), CONSUME_LOCK_STRIPES)];
-            lock.lock();
-            try {
-                if (dao instanceof SaTokenDaoByObjectFollowString) {
-                    String rawStored = dao.get(storeKey);
-                    if (!StringUtils.hasText(rawStored)) {
-                        return Mono.empty();
+        return Mono.fromCallable(() -> {
+                    SaTokenDao dao = resolveDaoSafely();
+                    if (dao == null) {
+                        return null;
                     }
-                    dao.delete(storeKey);
-                    GatewayWsTicketPrincipal principal = GatewayWsTicketSupport.parseRawPayload(
-                            rawStored, objectMapper, compositeEnabled);
-                    return principal != null ? Mono.just(principal) : Mono.empty();
-                }
+                    ReentrantLock lock = CONSUME_LOCKS[Math.floorMod(storeKey.hashCode(), CONSUME_LOCK_STRIPES)];
+                    lock.lock();
+                    try {
+                        if (dao instanceof SaTokenDaoByObjectFollowString) {
+                            String rawStored = dao.get(storeKey);
+                            if (!StringUtils.hasText(rawStored)) {
+                                return null;
+                            }
+                            dao.delete(storeKey);
+                            return GatewayWsTicketSupport.parseRawPayload(
+                                    rawStored, objectMapper, compositeEnabled, compositeDelimiter);
+                        }
 
-                Object rawObj = dao.getObject(storeKey);
-                if (rawObj != null) {
-                    dao.deleteObject(storeKey);
-                    GatewayWsTicketPrincipal principal = GatewayWsTicketSupport.parseObjectPayload(
-                            rawObj, objectMapper, compositeEnabled);
-                    return principal != null ? Mono.just(principal) : Mono.empty();
-                }
+                        Object rawObj = dao.getObject(storeKey);
+                        if (rawObj != null) {
+                            dao.deleteObject(storeKey);
+                            return GatewayWsTicketSupport.parseObjectPayload(
+                                    rawObj, objectMapper, compositeEnabled, compositeDelimiter);
+                        }
 
-                String rawStr = dao.get(storeKey);
-                if (!StringUtils.hasText(rawStr)) {
-                    return Mono.empty();
-                }
-                dao.delete(storeKey);
-                GatewayWsTicketPrincipal principal = GatewayWsTicketSupport.parseRawPayload(
-                        rawStr, objectMapper, compositeEnabled);
-                return principal != null ? Mono.just(principal) : Mono.empty();
-            } finally {
-                if (lock.isHeldByCurrentThread()) {
-                    lock.unlock();
-                }
-            }
-        }).onErrorMap(ex -> !(ex instanceof BusinessException), ex -> {
-            log.error("[GatewayWsTicket] SaTokenDao 兜底核销 WS 短票据异常: {}", ex.getMessage(), ex);
-            return new BusinessException(CommonResultCode.SERVICE_UNAVAILABLE, "票据校验存储服务暂不可用", ex);
-        });
+                        String rawStr = dao.get(storeKey);
+                        if (!StringUtils.hasText(rawStr)) {
+                            return null;
+                        }
+                        dao.delete(storeKey);
+                        return GatewayWsTicketSupport.parseRawPayload(
+                                rawStr, objectMapper, compositeEnabled, compositeDelimiter);
+                    } finally {
+                        if (lock.isHeldByCurrentThread()) {
+                            lock.unlock();
+                        }
+                    }
+                })
+                .subscribeOn(Schedulers.boundedElastic())
+                .timeout(GatewayWsTicketSupport.resolveOperationTimeout(securityProperties))
+                .flatMap(principal -> principal != null ? Mono.just(principal) : Mono.empty())
+                .onErrorMap(ex -> !(ex instanceof BusinessException), ex -> {
+                    log.error("[GatewayWsTicket] SaTokenDao 兜底核销 WS 短票据异常: key={}",
+                            GatewayWsTicketSupport.maskStoreKey(storeKey), ex);
+                    return new BusinessException(CommonResultCode.SERVICE_UNAVAILABLE, "票据校验存储服务暂不可用", ex);
+                });
     }
 
     private static SaTokenDao resolveDaoSafely() {

@@ -36,9 +36,19 @@ public class AtengGatewayOpenApiProperties {
     private String requiredPermission;
 
     /**
-     * 生产安全守卫模式 (DISABLED: 404熔断 | BASIC: HTTP Basic Auth | SA_TOKEN: 角色鉴权 | PUBLIC: 免密直访)
+     * 生产安全守卫模式 (默认 DISABLED 安全优先：404 熔断 | BASIC: HTTP Basic Auth | SA_TOKEN: 登录/角色鉴权 | PUBLIC: 开发免密直访)
      */
-    private GuardMode guardMode = GuardMode.PUBLIC;
+    private GuardMode guardMode = GuardMode.DISABLED;
+
+    /**
+     * SA_TOKEN 守卫模式下绑定的账号体系标识（为空时优先按路径命中 {@code security.login-type-mappings}，否则回退 {@code security.default-login-type}）
+     */
+    private String loginType;
+
+    /**
+     * BASIC 守卫认证通过后，是否物理剥离入站 {@code Authorization: Basic ...} 标头防凭据泄露至下游服务（默认 true）
+     */
+    private boolean stripBasicAuthorizationHeader = true;
 
     /**
      * HTTP Basic Auth 挑战认证凭据 (当 guardMode 为 BASIC 时生效)
@@ -66,8 +76,15 @@ public class AtengGatewayOpenApiProperties {
     }
 
     public static class BasicAuthProperties {
-        private String username = "admin";
-        private String password = "admin";
+        /**
+         * Basic 认证用户名（生产严禁硬编码弱口令，启用 BASIC 模式时必须显式配置非空用户名）
+         */
+        private String username;
+
+        /**
+         * Basic 认证密码（生产严禁硬编码弱口令，启用 BASIC 模式时必须显式配置非空密码）
+         */
+        private String password;
 
         public String getUsername() {
             return username;
@@ -134,11 +151,27 @@ public class AtengGatewayOpenApiProperties {
         this.guardMode = guardMode;
     }
 
+    public String getLoginType() {
+        return loginType;
+    }
+
+    public void setLoginType(String loginType) {
+        this.loginType = loginType;
+    }
+
+    public boolean isStripBasicAuthorizationHeader() {
+        return stripBasicAuthorizationHeader;
+    }
+
+    public void setStripBasicAuthorizationHeader(boolean stripBasicAuthorizationHeader) {
+        this.stripBasicAuthorizationHeader = stripBasicAuthorizationHeader;
+    }
+
     public BasicAuthProperties getBasicAuth() {
         return basicAuth;
     }
 
     public void setBasicAuth(BasicAuthProperties basicAuth) {
-        this.basicAuth = basicAuth;
+        this.basicAuth = basicAuth != null ? basicAuth : new BasicAuthProperties();
     }
 }

@@ -63,16 +63,18 @@ public class SyncRedisReactiveGatewayWsTicketResolver implements ReactiveGateway
             return Mono.empty();
         }
         boolean compositeEnabled = securityProperties.isCompositeLoginIdEnabled();
+        String compositeDelimiter = securityProperties.getCompositeLoginIdDelimiter();
 
         return Mono.fromCallable(() -> {
                     String rawStored = stringRedisTemplate.execute(CONSUME_SCRIPT, Collections.singletonList(storeKey));
-                    return GatewayWsTicketSupport.parseRawPayload(rawStored, objectMapper, compositeEnabled);
+                    return GatewayWsTicketSupport.parseRawPayload(rawStored, objectMapper, compositeEnabled, compositeDelimiter);
                 })
                 .subscribeOn(Schedulers.boundedElastic())
                 .timeout(GatewayWsTicketSupport.resolveOperationTimeout(securityProperties))
                 .flatMap(principal -> principal != null ? Mono.just(principal) : Mono.empty())
                 .onErrorMap(ex -> !(ex instanceof BusinessException), ex -> {
-                    log.error("[GatewayWsTicket] 同步 Redis 原子核销 WS 短票据异常: key={}", storeKey, ex);
+                    log.error("[GatewayWsTicket] 同步 Redis 原子核销 WS 短票据异常: key={}",
+                            GatewayWsTicketSupport.maskStoreKey(storeKey), ex);
                     return new BusinessException(CommonResultCode.SERVICE_UNAVAILABLE, "票据校验存储服务暂不可用", ex);
                 });
     }

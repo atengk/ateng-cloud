@@ -1,13 +1,17 @@
 package io.github.atengk.cloud.gateway.crypto.cipher;
 
 import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.concurrent.ConcurrentLruCache;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.CryptoUtil;
+import io.github.atengk.boot.core.util.DigestUtil;
 import io.github.atengk.boot.core.util.RsaUtil;
 import io.github.atengk.cloud.gateway.crypto.enums.GatewayCryptoAlgorithm;
 import io.github.atengk.cloud.gateway.crypto.model.GatewayCipherInput;
 import io.github.atengk.cloud.gateway.crypto.model.GatewayCipherResult;
 import io.github.atengk.cloud.gateway.spi.GatewayApiCipher;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.security.PrivateKey;
 import java.security.PublicKey;
@@ -16,15 +20,21 @@ import java.util.Base64;
 /**
  * RSA-OAEP-SHA256 + AES-256-GCM 国际混合加解密执行引擎
  *
- * <p>基于 JDK 17 原生 JCA 密码服务（零额外三方密码库依赖），通过 {@code RsaUtil} 与 {@code CryptoUtil}
- * 分别完成会话密钥非对称封装与 AEAD 对称载荷加解密，并在生成/解封后第一时间擦除临时对称密钥明文。</p>
+ * <p>基于 JDK 17 原生 JCA 密码服务（零额外三方密码库依赖），内置 {@link ConcurrentLruCache} 解析公私钥缓存，
+ * 并在所有 400 客户端解密失败路径折叠错误文案消除解密预言机侧信道、对 500 服务端异常脱敏隐藏底层堆栈文案。</p>
  *
  * @author Ateng
  * @since 2026-11-27
  */
 public class RsaAesGcmGatewayCipher implements GatewayApiCipher {
 
+    private static final Logger log = LoggerFactory.getLogger(RsaAesGcmGatewayCipher.class);
     private static final int AES_KEY_BITS = 256;
+
+    private final ConcurrentLruCache<String, PublicKey> publicKeyCache =
+            new ConcurrentLruCache<>(GatewayCipherSupport.KEY_CACHE_CAPACITY);
+    private final ConcurrentLruCache<String, PrivateKey> privateKeyCache =
+            new ConcurrentLruCache<>(GatewayCipherSupport.KEY_CACHE_CAPACITY);
 
     @Override
     public boolean supports(GatewayCryptoAlgorithm algorithm) {
@@ -36,7 +46,8 @@ public class RsaAesGcmGatewayCipher implements GatewayApiCipher {
         String resolvedPub = GatewayCipherSupport.requireClientPublicKey(clientPublicKey);
         byte[] sessionKey = CryptoUtil.generateKey(AES_KEY_BITS);
         try {
-            PublicKey publicKey = RsaUtil.parsePublicKey(resolvedPub);
+            PublicKey publicKey = publicKeyCache.computeIfAbsent(
+                    DigestUtil.sha256Hex(resolvedPub), k -> RsaUtil.parsePublicKey(resolvedPub));
             byte[] iv = CryptoUtil.generateGcmIv();
             byte[] data = plainBytes != null ? plainBytes : new byte[0];
             byte[] cipherBytes = aad != null
@@ -53,7 +64,7 @@ public class RsaAesGcmGatewayCipher implements GatewayApiCipher {
         } catch (Exception ex) {
             throw new BusinessException(
                     CommonResultCode.INTERNAL_SERVER_ERROR,
-                    "RSA-AES-GCM 出站响应混合加密失败: " + ex.getMessage(),
+                    "RSA-AES-GCM 出站响应混合加密失败",
                     ex);
         } finally {
             GatewayCipherSupport.wipe(sessionKey);
@@ -76,7 +87,8 @@ public class RsaAesGcmGatewayCipher implements GatewayApiCipher {
         String resolvedPriv = GatewayCipherSupport.requireServerPrivateKey(serverPrivateKey);
         PrivateKey privateKey;
         try {
-            privateKey = RsaUtil.parsePrivateKey(resolvedPriv);
+            privateKey = privateKeyCache.computeIfAbsent(
+                    DigestUtil.sha256Hex(resolvedPriv), k -> RsaUtil.parsePrivateKey(resolvedPriv));
         } catch (Exception ex) {
             throw new BusinessException(
                     CommonResultCode.INTERNAL_SERVER_ERROR,
@@ -89,30 +101,30 @@ public class RsaAesGcmGatewayCipher implements GatewayApiCipher {
         try {
             sessionKey = RsaUtil.decryptOaep(wrappedKey, privateKey);
             if (!isValidAesKeyLength(sessionKey)) {
+                log.debug("[GatewayCrypto] 解封后的 AES 会话密钥长度非法: len={}",
+                        sessionKey != null ? sessionKey.length : 0);
                 GatewayCipherSupport.wipe(sessionKey);
                 throw new BusinessException(
                         CommonResultCode.BAD_REQUEST,
-                        "解封后的 AES 会话密钥长度非法");
+                        GatewayCipherSupport.UNIFORM_DECRYPT_FAILURE_MSG);
             }
             return sessionKey;
         } catch (BusinessException ex) {
             throw ex;
         } catch (Exception ex) {
+            log.debug("[GatewayCrypto] RSA-OAEP 会话密钥解封失败: {}", ex.getMessage());
             GatewayCipherSupport.wipe(sessionKey);
             throw new BusinessException(
                     CommonResultCode.BAD_REQUEST,
-                    "RSA 会话密钥信封解封失败",
+                    GatewayCipherSupport.UNIFORM_DECRYPT_FAILURE_MSG,
                     ex);
         }
     }
 
     @Override
     public byte[] decryptWithSessionKey(byte[] cipherBytes, byte[] sessionKey, String iv, byte[] aad) {
-        if (cipherBytes == null || cipherBytes.length == 0) {
-            throw new BusinessException(CommonResultCode.BAD_REQUEST, "请求加密密文内容为空");
-        }
-        if (!isValidAesKeyLength(sessionKey)) {
-            throw new BusinessException(CommonResultCode.BAD_REQUEST, "AES 会话密钥长度非法");
+        if (cipherBytes == null || cipherBytes.length == 0 || !isValidAesKeyLength(sessionKey)) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST, GatewayCipherSupport.UNIFORM_DECRYPT_FAILURE_MSG);
         }
         byte[] ivBytes = GatewayCipherSupport.decodeGcmIvStrict(iv);
         try {
@@ -122,9 +134,10 @@ public class RsaAesGcmGatewayCipher implements GatewayApiCipher {
         } catch (BusinessException ex) {
             throw ex;
         } catch (Exception ex) {
+            log.debug("[GatewayCrypto] AES-GCM 密文解密或认证标签校验失败: {}", ex.getMessage());
             throw new BusinessException(
                     CommonResultCode.BAD_REQUEST,
-                    "AES-GCM 请求密文解密或完整性校验失败",
+                    GatewayCipherSupport.UNIFORM_DECRYPT_FAILURE_MSG,
                     ex);
         }
     }
@@ -150,7 +163,7 @@ public class RsaAesGcmGatewayCipher implements GatewayApiCipher {
         } catch (Exception ex) {
             throw new BusinessException(
                     CommonResultCode.INTERNAL_SERVER_ERROR,
-                    "AES-GCM 复用会话密钥响应加密失败: " + ex.getMessage(),
+                    "AES-GCM 复用会话密钥响应加密失败",
                     ex);
         }
     }

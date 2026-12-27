@@ -60,9 +60,54 @@ public final class GatewayConstants {
     public static final String SA_SAME_TOKEN = "SA-SAME-TOKEN";
 
     /**
+     * Sa-Token 内部同源凭证下划线大写变体标头
+     */
+    public static final String SA_SAME_TOKEN_UNDERSCORE = "SA_SAME_TOKEN";
+
+    /**
      * Seata 分布式事务全局 XID 透传标头
      */
     public static final String TX_XID = "TX_XID";
+
+    /**
+     * Seata 分布式事务全局 XID 连字符变体标头
+     */
+    public static final String TX_XID_HYPHEN = "TX-XID";
+
+    /**
+     * Seata 分布式事务分支类型透传标头
+     */
+    public static final String TX_BRANCH_TYPE = "TX_BRANCH_TYPE";
+
+    /**
+     * 微服务间调用源标识标头（与 Feign / Dubbo / Sentinel AtengRequestOriginParser 对齐）
+     */
+    public static final String X_ORIGIN_SERVICE = "X-Origin-Service";
+
+    /**
+     * 网关权威调用方身份标识标头（供下游 Sentinel AtengRequestOriginParser 授权溯源消费）
+     */
+    public static final String X_GATEWAY_CALLER = "X-Gateway-Caller";
+
+    /**
+     * 国际化语种透传标头
+     */
+    public static final String ACCEPT_LANGUAGE = MessageHeaderConstants.ACCEPT_LANGUAGE;
+
+    /**
+     * W3C Trace Context 标准追踪标头
+     */
+    public static final String W3C_TRACEPARENT = "traceparent";
+
+    /**
+     * W3C Trace Context 扩展状态标头
+     */
+    public static final String W3C_TRACESTATE = "tracestate";
+
+    /**
+     * MDC 链路追踪标识标准键名
+     */
+    public static final String MDC_TRACE_ID = "traceId";
 
     /**
      * 灰度全链路泳道染色标签标头
@@ -149,6 +194,16 @@ public final class GatewayConstants {
      */
     public static final String SEC_WEBSOCKET_PROTOCOL = "Sec-WebSocket-Protocol";
 
+    /**
+     * WebSocket RFC 6455 握手密钥请求头名称
+     */
+    public static final String SEC_WEBSOCKET_KEY = "Sec-WebSocket-Key";
+
+    /**
+     * WebSocket RFC 6455 协议版本请求头名称
+     */
+    public static final String SEC_WEBSOCKET_VERSION = "Sec-WebSocket-Version";
+
     // --- Exchange Attributes 键名 ---
 
     /**
@@ -202,9 +257,29 @@ public final class GatewayConstants {
     public static final String ATTR_SIGN_APP_ID = "ateng.gateway.signAppId";
 
     /**
-     * 挂载在 ServerWebExchange Attributes 中的请求入站开始时间戳 (毫秒)
+     * 挂载在 ServerWebExchange Attributes 中的请求入站单调时钟起点（纳秒，System.nanoTime）
      */
     public static final String ATTR_START_TIME = "ateng.gateway.startTime";
+
+    /**
+     * 挂载在 ServerWebExchange Attributes 中的安全解码并折叠斜杠后的规范路径键
+     */
+    public static final String ATTR_NORMALIZED_PATH = "ateng.gateway.normalizedPath";
+
+    /**
+     * 挂载在 ServerWebExchange Attributes 中的访问日志单次记录防重标记键
+     */
+    public static final String ATTR_ACCESS_LOGGED = "ateng.gateway.accessLogged";
+
+    /**
+     * 挂载在 ServerWebExchange Attributes 中的出站响应已激活边缘混合加密标记键（供外层回签识别 Base64 膨胀系数）
+     */
+    public static final String ATTR_CRYPTO_RESPONSE_ACTIVE = "ateng.gateway.cryptoResponseActive";
+
+    /**
+     * 挂载在 ServerWebExchange Attributes 中的建连重试已失败服务实例集合键（供 LoadBalancer 跨实例重试避让死节点）
+     */
+    public static final String ATTR_RETRY_EXCLUDED_INSTANCES = "ateng.gateway.retryExcludedInstances";
 
     /**
      * 挂载在 ServerWebExchange Attributes 中的 WebSocket 短票据认证完成标记键
@@ -233,80 +308,82 @@ public final class GatewayConstants {
      */
     public static final String PREFIX_GATEWAY_DEFAULT_FILTERS_COMPACT = "spring.cloud.gateway.defaultfilters";
 
-    // --- 全局过滤器执行顺序基线 ---
+    // --- 阶段一：WebFilter 边缘统一准入管道执行顺序基线（全部先于 RoutePredicateHandlerMapping 与 GlobalFilter 执行） ---
 
     /**
-     * OWASP 与等保三级出站安全响应头强化过滤器执行顺序 (最高优先级注册 beforeCommit 钩子)
+     * OWASP 与等保三级出站安全响应头强化 WebFilter 执行顺序（最高优先级注册 beforeCommit 钩子）
      */
     public static final int ORDER_SECURITY_HEADERS = Ordered.HIGHEST_PRECEDENCE;
 
     /**
-     * 路径规范化与目录穿越防卫过滤器执行顺序
+     * 响应式无锁链路追踪 Trace WebFilter 执行顺序（确保 OpenAPI / CORS / 404 / 4xx 均携带规范 X-Trace-Id）
      */
-    public static final int ORDER_PATH_VALIDATION = Ordered.HIGHEST_PRECEDENCE + 1;
+    public static final int ORDER_TRACE = Ordered.HIGHEST_PRECEDENCE + 1;
 
     /**
-     * 响应式链路追踪 traceId 生成与透传过滤器执行顺序
+     * 响应式访问日志审计与慢请求度量 WebFilter 执行顺序（覆盖全部早退拦截、404、WebSocket 与正常路由）
      */
-    public static final int ORDER_TRACE = Ordered.HIGHEST_PRECEDENCE + 2;
+    public static final int ORDER_ACCESS_LOG = Ordered.HIGHEST_PRECEDENCE + 2;
 
     /**
-     * 外部入站敏感标头物理剥离清洗过滤器执行顺序
+     * URI 规范化与目录穿越防卫 WebFilter 执行顺序（产出规范路径供后续安全防线共享）
      */
-    public static final int ORDER_HEADER_SANITIZE = Ordered.HIGHEST_PRECEDENCE + 3;
+    public static final int ORDER_PATH_VALIDATION = Ordered.HIGHEST_PRECEDENCE + 3;
 
     /**
-     * 真实公网客户端 IP 解析过滤器执行顺序
+     * 真实公网客户端 IP 解析 WebFilter 执行顺序
      */
     public static final int ORDER_CLIENT_IP = Ordered.HIGHEST_PRECEDENCE + 4;
 
     /**
-     * IP 黑白名单防卫过滤器执行顺序
+     * IP 黑白名单防卫 WebFilter 执行顺序（在动态 CORS SPI、OpenAPI、Actuator 与路由前拦截恶意 IP）
      */
     public static final int ORDER_IP_FILTER = Ordered.HIGHEST_PRECEDENCE + 5;
 
     /**
-     * 开放平台 OpenAPI 接入防卫过滤器执行顺序
+     * 外部入站敏感标头物理剥离清洗 WebFilter 执行顺序（在动态扩展、路由与鉴权前抹平伪造内部头）
      */
-    public static final int ORDER_OPENAPI_GUARD = Ordered.HIGHEST_PRECEDENCE + 6;
+    public static final int ORDER_HEADER_SANITIZE = Ordered.HIGHEST_PRECEDENCE + 6;
 
     /**
-     * 响应式动态路径级 CORS 来源校验 WebFilter 执行顺序（置于安全响应头与 OpenAPI 守卫之后、路由匹配与全部 GlobalFilter 之前）
+     * 响应式动态路径级 CORS 来源校验 WebFilter 执行顺序（先于 OpenAPI 守卫以确保文档 401/404 亦带 CORS 头）
      */
     public static final int ORDER_DYNAMIC_CORS = Ordered.HIGHEST_PRECEDENCE + 7;
 
     /**
-     * 请求签名校验与防重放防卫过滤器执行顺序 (置于集中鉴权之前)
+     * 开放平台 OpenAPI / Swagger 聚合接口文档安全守卫 WebFilter 执行顺序
+     */
+    public static final int ORDER_OPENAPI_GUARD = Ordered.HIGHEST_PRECEDENCE + 8;
+
+    // --- 阶段二：GlobalFilter 路由级微服务治理管道执行顺序基线 ---
+
+    /**
+     * 请求签名校验与防重放防卫 GlobalFilter 执行顺序（置于集中鉴权之前，与内层加密构成 Encrypt-then-Sign）
      */
     public static final int ORDER_SIGN_GUARD = -101;
 
     /**
-     * Sa-Token 反应式集中鉴权过滤器执行顺序
+     * Sa-Token 反应式集中鉴权 GlobalFilter 执行顺序
      */
     public static final int ORDER_SA_TOKEN = -100;
 
     /**
-     * 边缘 API 报文混合加解密防窃听过滤器执行顺序 (位于 Sa-Token 鉴权之后、多租户之前)
+     * 边缘 API 报文混合加解密防窃听 GlobalFilter 执行顺序（位于 Sa-Token 鉴权之后、多租户之前）
      */
     public static final int ORDER_CRYPTO = -95;
 
     /**
-     * 多租户入站解析与防跨越过滤器执行顺序 (紧随鉴权之后)
+     * 多租户入站解析与防跨越 GlobalFilter 执行顺序（紧随鉴权与加解密之后）
      */
     public static final int ORDER_TENANT = -90;
 
     /**
-     * 全链路灰度染色标签解析过滤器执行顺序 (置于集中鉴权与多租户解析之后，确保决议器可基于受信任身份与租户执行动态染色)
+     * 全链路灰度染色标签解析 GlobalFilter 执行顺序（置于集中鉴权与多租户解析之后，确保决议器可基于受信身份与租户染色）
      */
     public static final int ORDER_TRAFFIC_TAG = ORDER_TENANT + 10;
 
     /**
-     * 网关限流异常标准 JSON 响应收敛过滤器执行顺序
+     * 网关限流异常标准 JSON 响应收敛 GlobalFilter 执行顺序
      */
     public static final int ORDER_RATE_LIMIT_RESPONSE = -20;
-
-    /**
-     * 访问日志轻量审计与慢请求告警过滤器执行顺序
-     */
-    public static final int ORDER_ACCESS_LOG = Ordered.LOWEST_PRECEDENCE;
 }

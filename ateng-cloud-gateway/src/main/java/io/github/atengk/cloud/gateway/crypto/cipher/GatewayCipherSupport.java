@@ -10,29 +10,36 @@ import java.util.Arrays;
 import java.util.Base64;
 
 /**
- * 网关混合加解密算法公共辅助工具（包内共享防重复与统一 Fail-Fast 校验）
+ * 网关混合加解密算法公共辅助工具（包内共享防重复、统一 Fail-Fast 校验与解密预言机折叠文案）
  *
  * @author Ateng
  * @since 2026-11-27
  */
 final class GatewayCipherSupport {
 
+    /**
+     * 客户端 400 解密失败统一对外脱敏文案（防 Padding / Key-Length / Tag 区分预言机攻击）
+     */
+    static final String UNIFORM_DECRYPT_FAILURE_MSG = "请求密文解密或完整性校验失败";
+
+    static final int KEY_CACHE_CAPACITY = 256;
+
     private GatewayCipherSupport() {
     }
 
     /**
-     * 严格解码客户端 Base64 文本（空值或非法格式抛出 HTTP 400 BusinessException）
+     * 严格解码客户端 Base64 文本（空值或非法格式统一折叠返回 HTTP 400 防预言机泄露）
      */
     static byte[] decodeBase64Strict(String encoded, String fieldName) {
         if (!StringUtils.hasText(encoded)) {
-            throw new BusinessException(CommonResultCode.BAD_REQUEST, "缺少必要加密参数: " + fieldName);
+            throw new BusinessException(CommonResultCode.BAD_REQUEST, UNIFORM_DECRYPT_FAILURE_MSG);
         }
         try {
             return Base64.getDecoder().decode(encoded.trim());
         } catch (IllegalArgumentException ex) {
             throw new BusinessException(
                     CommonResultCode.BAD_REQUEST,
-                    "加密参数 Base64 格式非法: " + fieldName,
+                    UNIFORM_DECRYPT_FAILURE_MSG,
                     ex);
         }
     }
@@ -45,7 +52,7 @@ final class GatewayCipherSupport {
         if (iv.length != CryptoUtil.DEFAULT_GCM_IV_SIZE) {
             throw new BusinessException(
                     CommonResultCode.BAD_REQUEST,
-                    "加密向量长度非法，预期 12 字节，实际: " + iv.length);
+                    UNIFORM_DECRYPT_FAILURE_MSG);
         }
         return iv;
     }
@@ -79,7 +86,7 @@ final class GatewayCipherSupport {
      */
     static GatewayCipherInput requireCipherInput(GatewayCipherInput input) {
         if (input == null || input.cipherBytes() == null || input.cipherBytes().length == 0) {
-            throw new BusinessException(CommonResultCode.BAD_REQUEST, "请求加密密文内容为空");
+            throw new BusinessException(CommonResultCode.BAD_REQUEST, UNIFORM_DECRYPT_FAILURE_MSG);
         }
         return input;
     }

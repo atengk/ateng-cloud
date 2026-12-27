@@ -31,7 +31,10 @@ import org.springframework.web.server.WebFilter;
  * @since 2026-11-13
  */
 @AutoConfiguration
-@AutoConfigureAfter(AtengTrafficAutoConfiguration.class)
+@AutoConfigureAfter(
+        value = AtengTrafficAutoConfiguration.class,
+        name = "io.github.atengk.cloud.gateway.autoconfigure.AtengGatewayAutoConfiguration"
+)
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.REACTIVE)
 @ConditionalOnClass({WebFilter.class, WebClient.class})
 @ConditionalOnProperty(prefix = TrafficConstants.PROPERTIES_PREFIX, name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -40,6 +43,7 @@ public class AtengTrafficReactiveAutoConfiguration {
 
     /**
      * 注册 WebFlux 响应式入站流量染色评估与双通道绑定过滤器 Bean
+     * （当响应式网关 {@code GatewayTrafficTagFilter} 已激活时自动退让，避免与网关零信任边缘清洗管线冲突）
      *
      * @param properties             流量治理配置属性
      * @param ruleMatcherProvider    规则匹配引擎提供者
@@ -48,7 +52,10 @@ public class AtengTrafficReactiveAutoConfiguration {
      * @return ReactiveTrafficContextWebFilter
      */
     @Bean
-    @ConditionalOnMissingBean
+    @ConditionalOnMissingBean(type = {
+            "io.github.atengk.cloud.traffic.reactive.ReactiveTrafficContextWebFilter",
+            "io.github.atengk.cloud.gateway.filter.GatewayTrafficTagFilter"
+    })
     public ReactiveTrafficContextWebFilter reactiveTrafficContextWebFilter(
             AtengTrafficProperties properties,
             ObjectProvider<TrafficRuleMatcher> ruleMatcherProvider,

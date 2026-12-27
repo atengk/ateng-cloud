@@ -1,23 +1,32 @@
 package io.github.atengk.cloud.gateway.sign.signer;
 
+import io.github.atengk.boot.core.concurrent.ConcurrentLruCache;
+import io.github.atengk.boot.core.util.DigestUtil;
 import io.github.atengk.boot.core.util.Sm2Util;
 import io.github.atengk.cloud.gateway.sign.enums.GatewaySignAlgorithm;
 import io.github.atengk.cloud.gateway.spi.GatewayApiSigner;
 import org.springframework.util.StringUtils;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 
 /**
  * 基于纯 JDK 17 原生国密 SM2 (GB/T 32918.2-2016) / SM3 的网关非对称签名器
  *
- * <p>底层椭圆曲线运算、密钥解析与签验直接复用 {@link Sm2Util}，兼容 ASN.1 DER 与 Raw 64B 签名格式，零 Bouncy Castle 依赖。</p>
+ * <p>底层椭圆曲线运算、密钥解析与签验直接复用 {@link Sm2Util}，内置基于 {@link ConcurrentLruCache} 的
+ * 有界解析公钥点/私钥标量缓存，兼容 ASN.1 DER 与 Raw 64B 签名格式，零 Bouncy Castle 依赖。</p>
  *
  * @author Ateng
  * @since 2026-11-27
  */
 public class Sm2GatewaySigner implements GatewayApiSigner {
 
+    private static final int KEY_CACHE_CAPACITY = 256;
+
     private final byte[] userId;
+    private final ConcurrentLruCache<String, Sm2Util.Sm2Point> publicKeyCache = new ConcurrentLruCache<>(KEY_CACHE_CAPACITY);
+    private final ConcurrentLruCache<String, BigInteger> privateKeyCache = new ConcurrentLruCache<>(KEY_CACHE_CAPACITY);
 
     /**
      * 使用国标默认用户标识 {@code 1234567812345678} 构造签名器
@@ -55,7 +64,11 @@ public class Sm2GatewaySigner implements GatewayApiSigner {
             throw new IllegalArgumentException("待签名数据与 SM2 私钥不能为空");
         }
         try {
-            return Sm2Util.signBase64(data, signKey, this.userId);
+            String trimmedKey = signKey.trim();
+            BigInteger privateKey = privateKeyCache.computeIfAbsent(
+                    DigestUtil.sha256Hex(trimmedKey), k -> Sm2Util.parsePrivateKey(trimmedKey));
+            byte[] signatureBytes = Sm2Util.sign(data.getBytes(StandardCharsets.UTF_8), privateKey, this.userId);
+            return Base64.getEncoder().encodeToString(signatureBytes);
         } catch (IllegalArgumentException e) {
             throw e;
         } catch (Exception e) {
@@ -68,6 +81,14 @@ public class Sm2GatewaySigner implements GatewayApiSigner {
         if (!StringUtils.hasText(data) || !StringUtils.hasText(signature) || !StringUtils.hasText(verifyKey)) {
             return false;
         }
-        return Sm2Util.verifyBase64(data, signature.trim(), verifyKey, this.userId);
+        try {
+            String trimmedKey = verifyKey.trim();
+            Sm2Util.Sm2Point publicKey = publicKeyCache.computeIfAbsent(
+                    DigestUtil.sha256Hex(trimmedKey), k -> Sm2Util.parsePublicKey(trimmedKey));
+            byte[] signatureBytes = Base64.getDecoder().decode(signature.trim());
+            return Sm2Util.verify(data.getBytes(StandardCharsets.UTF_8), signatureBytes, publicKey, this.userId);
+        } catch (Exception e) {
+            return false;
+        }
     }
 }

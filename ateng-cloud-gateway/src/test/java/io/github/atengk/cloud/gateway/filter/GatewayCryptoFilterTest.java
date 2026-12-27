@@ -559,6 +559,8 @@ class GatewayCryptoFilterTest {
         MockServerHttpRequest wsGetReq = MockServerHttpRequest.get("/ws/realtime")
                 .header(HttpHeaders.UPGRADE, "WebSocket")
                 .header(HttpHeaders.CONNECTION, "Upgrade")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("Sec-WebSocket-Version", "13")
                 .build();
         MockServerWebExchange wsGetExchange = MockServerWebExchange.from(wsGetReq);
         AtomicBoolean wsDownstreamCalled = new AtomicBoolean(false);
@@ -571,7 +573,20 @@ class GatewayCryptoFilterTest {
         assertTrue(wsDownstreamCalled.get());
         assertEquals(HttpStatus.SWITCHING_PROTOCOLS, wsGetExchange.getResponse().getStatusCode());
 
-        // 2. CLIENT_PUBLIC_KEY + required=true + encryptError=true 下 GET + Upgrade: websocket 直接透传且不加密响应
+        // 1.5 伪造单头 Upgrade: websocket 的 GET（缺 RFC 6455 Sec-WebSocket-Key/Version）不得绕过强制加密
+        MockServerHttpRequest forgedGetUpgradeReq = MockServerHttpRequest.get("/api/crypto/spa/profile")
+                .header(HttpHeaders.UPGRADE, "websocket")
+                .build();
+        MockServerWebExchange forgedGetExchange = MockServerWebExchange.from(forgedGetUpgradeReq);
+        AtomicBoolean forgedGetCalled = new AtomicBoolean(false);
+        spaFilter.filter(forgedGetExchange, ex -> {
+            forgedGetCalled.set(true);
+            return Mono.empty();
+        }).block();
+        assertFalse(forgedGetCalled.get(), "仅携带单头 Upgrade: websocket 伪造的 GET 请求必须被阻断");
+        assertEquals(HttpStatus.BAD_REQUEST, forgedGetExchange.getResponse().getStatusCode());
+
+        // 2. CLIENT_PUBLIC_KEY + required=true + encryptError=true 下完整 RFC 6455 GET WS 握手直接透传且不加密响应
         AtengGatewayCryptoProperties pubProps = baseProperties(serverKp, clientKp);
         pubProps.setIncludePaths(List.of());
         pubProps.setRequired(true);
@@ -579,7 +594,12 @@ class GatewayCryptoFilterTest {
         GatewayCryptoFilter pubFilter = createFilter(pubProps);
 
         MockServerWebExchange pubWsExchange = MockServerWebExchange.from(
-                MockServerHttpRequest.get("/ws/screen").header(HttpHeaders.UPGRADE, "websocket").build());
+                MockServerHttpRequest.get("/ws/screen")
+                        .header(HttpHeaders.UPGRADE, "websocket")
+                        .header(HttpHeaders.CONNECTION, "Upgrade")
+                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header("Sec-WebSocket-Version", "13")
+                        .build());
         pubFilter.filter(pubWsExchange, ex -> {
             ex.getResponse().setStatusCode(HttpStatus.BAD_REQUEST);
             return ex.getResponse().writeWith(Mono.just(

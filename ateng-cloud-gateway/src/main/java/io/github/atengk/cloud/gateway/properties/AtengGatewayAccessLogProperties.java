@@ -37,6 +37,16 @@ public class AtengGatewayAccessLogProperties {
      */
     private List<String> maskKeys = new ArrayList<>();
 
+    /**
+     * 访问日志中保留的 Query 脱敏串最大字符长度（默认 256，超出截断防日志撑爆）
+     */
+    private int maxQueryLength = 256;
+
+    /**
+     * 是否在访问日志中附加脱敏截断后的 User-Agent（默认 false）
+     */
+    private boolean includeUserAgent = false;
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -58,7 +68,7 @@ public class AtengGatewayAccessLogProperties {
     }
 
     public void setExcludePaths(List<String> excludePaths) {
-        this.excludePaths = excludePaths;
+        this.excludePaths = excludePaths != null ? excludePaths : new ArrayList<>();
     }
 
     public boolean isIncludeQuery() {
@@ -74,6 +84,22 @@ public class AtengGatewayAccessLogProperties {
     }
 
     public void setMaskKeys(List<String> maskKeys) {
-        this.maskKeys = maskKeys;
+        this.maskKeys = maskKeys != null ? maskKeys : new ArrayList<>();
+    }
+
+    public int getMaxQueryLength() {
+        return maxQueryLength;
+    }
+
+    public void setMaxQueryLength(int maxQueryLength) {
+        this.maxQueryLength = maxQueryLength;
+    }
+
+    public boolean isIncludeUserAgent() {
+        return includeUserAgent;
+    }
+
+    public void setIncludeUserAgent(boolean includeUserAgent) {
+        this.includeUserAgent = includeUserAgent;
     }
 }

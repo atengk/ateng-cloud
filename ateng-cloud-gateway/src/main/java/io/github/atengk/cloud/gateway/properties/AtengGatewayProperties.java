@@ -113,6 +113,34 @@ public class AtengGatewayProperties {
     @NestedConfigurationProperty
     private AtengGatewayCorsProperties cors = new AtengGatewayCorsProperties();
 
+    /**
+     * 下游 Netty HTTP 客户端连接池保活与驱逐基线配置
+     */
+    @NestedConfigurationProperty
+    private AtengGatewayHttpClientPoolProperties httpClientPool = new AtengGatewayHttpClientPoolProperties();
+
+    /**
+     * 是否自动注入优雅停机默认基线（server.shutdown=graceful，默认 true）
+     */
+    private boolean gracefulShutdownEnabled = true;
+
+    /**
+     * 优雅停机单阶段等待排空超时时间（默认 30s）
+     */
+    private Duration shutdownTimeout = Duration.ofSeconds(30);
+
+    /**
+     * 网关 Micrometer 低基数指标采集配置
+     */
+    @NestedConfigurationProperty
+    private AtengGatewayMetricsProperties metrics = new AtengGatewayMetricsProperties();
+
+    /**
+     * 网关响应式 Actuator 健康探针配置
+     */
+    @NestedConfigurationProperty
+    private AtengGatewayHealthProperties health = new AtengGatewayHealthProperties();
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -150,7 +178,7 @@ public class AtengGatewayProperties {
     }
 
     public void setSecurity(AtengGatewaySecurityProperties security) {
-        this.security = security;
+        this.security = security != null ? security : new AtengGatewaySecurityProperties();
     }
 
     public AtengGatewaySecurityHeadersProperties getSecurityHeaders() {
@@ -158,7 +186,7 @@ public class AtengGatewayProperties {
     }
 
     public void setSecurityHeaders(AtengGatewaySecurityHeadersProperties securityHeaders) {
-        this.securityHeaders = securityHeaders;
+        this.securityHeaders = securityHeaders != null ? securityHeaders : new AtengGatewaySecurityHeadersProperties();
     }
 
     public AtengGatewayDynamicRouteProperties getDynamicRoute() {
@@ -166,7 +194,7 @@ public class AtengGatewayProperties {
     }
 
     public void setDynamicRoute(AtengGatewayDynamicRouteProperties dynamicRoute) {
-        this.dynamicRoute = dynamicRoute;
+        this.dynamicRoute = dynamicRoute != null ? dynamicRoute : new AtengGatewayDynamicRouteProperties();
     }
 
     public AtengGatewayTrafficProperties getTraffic() {
@@ -174,7 +202,7 @@ public class AtengGatewayProperties {
     }
 
     public void setTraffic(AtengGatewayTrafficProperties traffic) {
-        this.traffic = traffic;
+        this.traffic = traffic != null ? traffic : new AtengGatewayTrafficProperties();
     }
 
     public AtengGatewayAccessLogProperties getAccessLog() {
@@ -182,7 +210,7 @@ public class AtengGatewayProperties {
     }
 
     public void setAccessLog(AtengGatewayAccessLogProperties accessLog) {
-        this.accessLog = accessLog;
+        this.accessLog = accessLog != null ? accessLog : new AtengGatewayAccessLogProperties();
     }
 
     public AtengGatewayOpenApiProperties getOpenapi() {
@@ -190,7 +218,7 @@ public class AtengGatewayProperties {
     }
 
     public void setOpenapi(AtengGatewayOpenApiProperties openapi) {
-        this.openapi = openapi;
+        this.openapi = openapi != null ? openapi : new AtengGatewayOpenApiProperties();
     }
 
     public AtengGatewayRateLimiterProperties getRateLimiter() {
@@ -198,7 +226,7 @@ public class AtengGatewayProperties {
     }
 
     public void setRateLimiter(AtengGatewayRateLimiterProperties rateLimiter) {
-        this.rateLimiter = rateLimiter;
+        this.rateLimiter = rateLimiter != null ? rateLimiter : new AtengGatewayRateLimiterProperties();
     }
 
     public AtengGatewaySignProperties getSign() {
@@ -206,7 +234,7 @@ public class AtengGatewayProperties {
     }
 
     public void setSign(AtengGatewaySignProperties sign) {
-        this.sign = sign;
+        this.sign = sign != null ? sign : new AtengGatewaySignProperties();
     }
 
     public AtengGatewayCryptoProperties getCrypto() {
@@ -214,7 +242,7 @@ public class AtengGatewayProperties {
     }
 
     public void setCrypto(AtengGatewayCryptoProperties crypto) {
-        this.crypto = crypto;
+        this.crypto = crypto != null ? crypto : new AtengGatewayCryptoProperties();
     }
 
     public AtengGatewayTenantProperties getTenant() {
@@ -222,7 +250,7 @@ public class AtengGatewayProperties {
     }
 
     public void setTenant(AtengGatewayTenantProperties tenant) {
-        this.tenant = tenant;
+        this.tenant = tenant != null ? tenant : new AtengGatewayTenantProperties();
     }
 
     public AtengGatewayEndpointProperties getEndpoint() {
@@ -230,7 +258,7 @@ public class AtengGatewayProperties {
     }
 
     public void setEndpoint(AtengGatewayEndpointProperties endpoint) {
-        this.endpoint = endpoint;
+        this.endpoint = endpoint != null ? endpoint : new AtengGatewayEndpointProperties();
     }
 
     public AtengGatewayWebSocketProperties getWebsocket() {
@@ -247,5 +275,45 @@ public class AtengGatewayProperties {
 
     public void setCors(AtengGatewayCorsProperties cors) {
         this.cors = cors != null ? cors : new AtengGatewayCorsProperties();
+    }
+
+    public AtengGatewayHttpClientPoolProperties getHttpClientPool() {
+        return httpClientPool;
+    }
+
+    public void setHttpClientPool(AtengGatewayHttpClientPoolProperties httpClientPool) {
+        this.httpClientPool = httpClientPool != null ? httpClientPool : new AtengGatewayHttpClientPoolProperties();
+    }
+
+    public boolean isGracefulShutdownEnabled() {
+        return gracefulShutdownEnabled;
+    }
+
+    public void setGracefulShutdownEnabled(boolean gracefulShutdownEnabled) {
+        this.gracefulShutdownEnabled = gracefulShutdownEnabled;
+    }
+
+    public Duration getShutdownTimeout() {
+        return shutdownTimeout;
+    }
+
+    public void setShutdownTimeout(Duration shutdownTimeout) {
+        this.shutdownTimeout = shutdownTimeout;
+    }
+
+    public AtengGatewayMetricsProperties getMetrics() {
+        return metrics;
+    }
+
+    public void setMetrics(AtengGatewayMetricsProperties metrics) {
+        this.metrics = metrics != null ? metrics : new AtengGatewayMetricsProperties();
+    }
+
+    public AtengGatewayHealthProperties getHealth() {
+        return health;
+    }
+
+    public void setHealth(AtengGatewayHealthProperties health) {
+        this.health = health != null ? health : new AtengGatewayHealthProperties();
     }
 }

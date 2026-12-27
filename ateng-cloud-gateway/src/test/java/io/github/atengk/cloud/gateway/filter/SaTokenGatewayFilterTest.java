@@ -474,6 +474,8 @@ class SaTokenGatewayFilterTest {
                 MockServerHttpRequest.get("/ws/realtime?ticket=tk-valid-1&room=screen-a&lang=zh")
                         .header("Upgrade", "websocket")
                         .header("Connection", "Upgrade")
+                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header("Sec-WebSocket-Version", "13")
                         .build());
         ServerWebExchange passedExchange = executeAndCaptureExchange(filter, firstExchange);
         assertEquals("u-9527", passedExchange.getRequest().getHeaders().getFirst(GatewayConstants.X_USER_ID));
@@ -490,6 +492,8 @@ class SaTokenGatewayFilterTest {
                 MockServerHttpRequest.get("/ws/realtime?ticket=tk-valid-1&room=screen-a")
                         .header("Upgrade", "websocket")
                         .header("Connection", "Upgrade")
+                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header("Sec-WebSocket-Version", "13")
                         .build());
         ResponseStatusException replayEx = assertThrows(ResponseStatusException.class,
                 () -> executeAndCaptureExchange(filter, replayExchange));
@@ -518,6 +522,9 @@ class SaTokenGatewayFilterTest {
         MockServerWebExchange invalidWhitelistWs = MockServerWebExchange.from(
                 MockServerHttpRequest.get("/ws/public/stream?ws_ticket=invalid-tk")
                         .header("Upgrade", "WebSocket")
+                        .header("Connection", "Upgrade")
+                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header("Sec-WebSocket-Version", "13")
                         .build());
         ResponseStatusException ex1 = assertThrows(ResponseStatusException.class,
                 () -> executeAndCaptureExchange(filter, invalidWhitelistWs));
@@ -527,6 +534,9 @@ class SaTokenGatewayFilterTest {
         MockServerWebExchange crossTypeWs = MockServerWebExchange.from(
                 MockServerHttpRequest.get("/ws/admin/live?ticket=tk-member")
                         .header("Upgrade", "websocket")
+                        .header("Connection", "Upgrade")
+                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header("Sec-WebSocket-Version", "13")
                         .build());
         ResponseStatusException ex2 = assertThrows(ResponseStatusException.class,
                 () -> executeAndCaptureExchange(filter, crossTypeWs));
@@ -536,6 +546,9 @@ class SaTokenGatewayFilterTest {
         MockServerWebExchange cleanWhitelistWs = MockServerWebExchange.from(
                 MockServerHttpRequest.get("/ws/public/stream")
                         .header("Upgrade", "websocket")
+                        .header("Connection", "Upgrade")
+                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header("Sec-WebSocket-Version", "13")
                         .build());
         ServerWebExchange passedWhitelist = executeAndCaptureExchange(filter, cleanWhitelistWs);
         assertNull(passedWhitelist.getAttribute(GatewayConstants.ATTR_WS_TICKET_AUTHENTICATED));
@@ -563,6 +576,9 @@ class SaTokenGatewayFilterTest {
             MockServerWebExchange exchange = MockServerWebExchange.from(
                     MockServerHttpRequest.get("/public/ws/notice?ticket=tk-999")
                             .header("Upgrade", "websocket")
+                            .header("Connection", "Upgrade")
+                            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                            .header("Sec-WebSocket-Version", "13")
                             .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "bearer, raw.jwt.secret, realtime.v1")
                             .build());
             exchange.getAttributes().put(GatewayConstants.ATTR_USER_ID, "stale-user");
@@ -593,6 +609,9 @@ class SaTokenGatewayFilterTest {
         MockServerWebExchange ex1 = MockServerWebExchange.from(
                 MockServerHttpRequest.get("/ws/chat")
                         .header("Upgrade", "websocket")
+                        .header("Connection", "Upgrade")
+                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header("Sec-WebSocket-Version", "13")
                         .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "bearer, eyJhbGciOiJIUzI1NiJ9.payload.sig, realtime.v1")
                         .build());
         ServerWebExchange passed1 = executeAndCaptureExchange(enabledFilter, ex1);
@@ -603,6 +622,9 @@ class SaTokenGatewayFilterTest {
         MockServerWebExchange ex2 = MockServerWebExchange.from(
                 MockServerHttpRequest.get("/ws/chat")
                         .header("Upgrade", "websocket")
+                        .header("Connection", "Upgrade")
+                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header("Sec-WebSocket-Version", "13")
                         .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig, custom.v2")
                         .build());
         ServerWebExchange passed2 = executeAndCaptureExchange(enabledFilter, ex2);
@@ -613,15 +635,21 @@ class SaTokenGatewayFilterTest {
         MockServerWebExchange ex3 = MockServerWebExchange.from(
                 MockServerHttpRequest.get("/ws/chat")
                         .header("Upgrade", "websocket")
+                        .header("Connection", "Upgrade")
+                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header("Sec-WebSocket-Version", "13")
                         .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "Bearer.eyJtoken")
                         .build());
         ServerWebExchange passed3 = executeAndCaptureExchange(enabledFilter, ex3);
         assertFalse(passed3.getRequest().getHeaders().containsKey(GatewayConstants.SEC_WEBSOCKET_PROTOCOL));
 
-        // 边界 4：非 GET Upgrade 请求（如普通 HTTP POST）不触发剥离
+        // 边界 4：非 GET Upgrade 请求（如普通 HTTP POST）或伪造单头 Upgrade: websocket 均不触发剥离
         MockServerWebExchange nonWsEx = MockServerWebExchange.from(
                 MockServerHttpRequest.method(HttpMethod.POST, "/ws/chat")
                         .header("Upgrade", "websocket")
+                        .header("Connection", "Upgrade")
+                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header("Sec-WebSocket-Version", "13")
                         .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "Bearer.eyJtoken, realtime.v1")
                         .build());
         ServerWebExchange passedNonWs = executeAndCaptureExchange(enabledFilter, nonWsEx);
@@ -637,6 +665,9 @@ class SaTokenGatewayFilterTest {
         MockServerWebExchange untouchedEx = MockServerWebExchange.from(
                 MockServerHttpRequest.get("/ws/chat")
                         .header("Upgrade", "websocket")
+                        .header("Connection", "Upgrade")
+                        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .header("Sec-WebSocket-Version", "13")
                         .header(GatewayConstants.SEC_WEBSOCKET_PROTOCOL, "bearer, secret.token, realtime.v1")
                         .build());
         ServerWebExchange passedUntouched = executeAndCaptureExchange(disabledFilter, untouchedEx);

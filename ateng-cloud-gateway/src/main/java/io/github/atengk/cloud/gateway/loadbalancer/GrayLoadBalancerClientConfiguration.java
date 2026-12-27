@@ -14,7 +14,6 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.cloud.client.ServiceInstance;
 import org.springframework.cloud.client.discovery.ReactiveDiscoveryClient;
-import org.springframework.cloud.loadbalancer.cache.LoadBalancerCacheProperties;
 import org.springframework.cloud.loadbalancer.config.LoadBalancerZoneConfig;
 import org.springframework.cloud.loadbalancer.core.ReactorLoadBalancer;
 import org.springframework.cloud.loadbalancer.core.RoundRobinLoadBalancer;
@@ -28,18 +27,20 @@ import org.springframework.core.env.Environment;
 import org.springframework.util.ClassUtils;
 import org.springframework.util.StringUtils;
 
-import java.time.Duration;
-
 /**
  * 响应式网关复合负载均衡责任链与客户端子上下文装配配置
  *
  * <p>核心治理语义与拓扑顺序不变量：
- * 1. 消除与 Nacos 模块在 Spring Cloud LoadBalancer 客户端子上下文中的 Bean 竞争；
- * 2. 复合责任链严格按：{@code DiscoveryClient} ➔ {@code Caching} (3s) ➔ {@code NonHttpDubboFilter} ➔ {@code Gray} ➔ {@code ZonePreference} ➔ {@code NacosWarmupLoadBalancer} 嵌套；
- * 3. 协议剥离前置：先剔除同名 Nacos 服务下非 HTTP 的纯 Dubbo 应用级 RPC 实例，防止全灰度 HTTP 场景误选 Dubbo 为基线节点；
- * 4. 业务隔离级优先于拓扑亲和级：先按流量染色标签锁定目标版本池，再在目标版本池内部优先筛选同机房健康可用节点，本区全宕平滑跨区容灾；
- * 5. 默认将网关实例缓存 TTL 从 35s 收敛至 3s，消除滚动发布与优雅下线时的盲区；
- * 6. 采用内部辅助类安全隔离可选依赖，确保无 Nacos 依赖时平滑退化且零 ClassLoading 异常。</p>
+ * <ol>
+ *     <li>复合责任链严格按：{@code DiscoveryClient} ➔ {@code [Caching(尊重 cache.enabled)]} ➔ {@code NonHttpDubboFilter}
+ *     ➔ {@code RoutableHealthFilter(剔除僵尸节点+重试死节点避让)} ➔ {@code Gray} ➔ {@code ZonePreference}
+ *     ➔ {@code NacosWarmupLoadBalancer} 嵌套；</li>
+ *     <li>可路由健康过滤严格前置在灰度过滤之前，确保灰度池仅存不健康/零权重节点时平滑触发基线降级；</li>
+ *     <li>缓存 TTL 统一由父容器 {@code static BeanPostProcessor} 就地对齐全局 {@code LoadBalancerCacheProperties}，
+ *     避免在每服务子上下文重复注册覆盖属性 Bean；</li>
+ *     <li>无 Nacos 依赖时亦支持基于 {@code ateng.cloud.gateway.traffic.zone} 激活标准可用区亲和路由。</li>
+ * </ol>
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-28
@@ -66,25 +67,31 @@ public class GrayLoadBalancerClientConfiguration {
                 ? gatewayProps.getTraffic()
                 : new AtengGatewayTrafficProperties();
 
-        // 1. 底层发现与缓存层：构建 DiscoveryClient 并挂载本地缓存 (默认 TTL=3s)
+        // 1. 底层发现与受控缓存层（显式尊重 spring.cloud.loadbalancer.cache.enabled=false）
         ServiceInstanceListSupplierBuilder builder = ServiceInstanceListSupplier.builder();
         if (hasReactiveDiscoveryClient(context)) {
             builder.withDiscoveryClient();
         } else {
             builder.withBlockingDiscoveryClient();
         }
-        ServiceInstanceListSupplier cachingSupplier = builder
-                .withCaching()
-                .build(context);
+        boolean cacheEnabled = context.getEnvironment()
+                .getProperty("spring.cloud.loadbalancer.cache.enabled", Boolean.class, true);
+        if (cacheEnabled) {
+            builder.withCaching();
+        }
+        ServiceInstanceListSupplier baseSupplier = builder.build(context);
 
         // 2. 协议剥离前置级：过滤 Nacos 同名服务下非 HTTP 的纯 Dubbo 应用级实例
-        ServiceInstanceListSupplier httpOnlySupplier = decorateWithNonHttpDubboFilter(cachingSupplier, context);
+        ServiceInstanceListSupplier httpOnlySupplier = decorateWithNonHttpDubboFilter(baseSupplier, context);
 
-        // 3. 业务隔离级：金丝雀灰度过滤 (按 X-Traffic-Tag 锁定版本池，未染色流量走基线，灰度全下线降级)
-        ServiceInstanceListSupplier graySupplier = new GrayServiceInstanceListSupplier(httpOnlySupplier, trafficProperties);
+        // 3. 可路由健康与重试死节点避让前置级：剔除 healthy=false / weight<=0 僵尸节点，确保灰度准确感知降级
+        ServiceInstanceListSupplier healthySupplier = new RoutableHealthServiceInstanceListSupplier(httpOnlySupplier);
 
-        // 4. 拓扑亲和级：在版本隔离池内优先筛选同机房健康实例，本机房全宕平滑跨区容灾
-        return decorateWithZonePreference(graySupplier, context);
+        // 4. 业务隔离级：金丝雀灰度过滤 (按 X-Traffic-Tag 锁定版本池，未染色走基线，灰度全下线降级)
+        ServiceInstanceListSupplier graySupplier = new GrayServiceInstanceListSupplier(healthySupplier, trafficProperties);
+
+        // 5. 拓扑亲和级：在版本隔离池内优先筛选同机房健康实例，本机房全宕平滑跨区容灾
+        return decorateWithZonePreference(graySupplier, context, trafficProperties);
     }
 
     private ServiceInstanceListSupplier decorateWithNonHttpDubboFilter(
@@ -109,13 +116,18 @@ public class GrayLoadBalancerClientConfiguration {
 
     private ServiceInstanceListSupplier decorateWithZonePreference(
             ServiceInstanceListSupplier delegate,
-            ConfigurableApplicationContext context) {
+            ConfigurableApplicationContext context,
+            AtengGatewayTrafficProperties trafficProperties) {
         if (isNacosClassPresent(context, NACOS_ZONE_PREFERENCE_SUPPLIER_CLASS)) {
             return NacosZonePreferenceSupplierHelper.wrap(delegate, context);
         }
         LoadBalancerZoneConfig zoneConfig = context.getBeanProvider(LoadBalancerZoneConfig.class).getIfAvailable();
         if (zoneConfig != null && StringUtils.hasText(zoneConfig.getZone())) {
             return new org.springframework.cloud.loadbalancer.core.ZonePreferenceServiceInstanceListSupplier(delegate, zoneConfig);
+        }
+        if (trafficProperties != null && StringUtils.hasText(trafficProperties.getZone())) {
+            LoadBalancerZoneConfig fallbackZoneConfig = new LoadBalancerZoneConfig(trafficProperties.getZone().trim());
+            return new org.springframework.cloud.loadbalancer.core.ZonePreferenceServiceInstanceListSupplier(delegate, fallbackZoneConfig);
         }
         return delegate;
     }
@@ -146,23 +158,6 @@ public class GrayLoadBalancerClientConfiguration {
                 ? context.getClassLoader()
                 : GrayLoadBalancerClientConfiguration.class.getClassLoader();
         return ClassUtils.isPresent(className, classLoader);
-    }
-
-    /**
-     * 注册网关负载均衡本地缓存属性，默认将实例缓存 TTL 收敛至 3s
-     */
-    @Bean
-    @ConditionalOnMissingBean
-    public LoadBalancerCacheProperties loadBalancerCacheProperties(
-            ObjectProvider<AtengGatewayProperties> propertiesProvider) {
-        LoadBalancerCacheProperties cacheProperties = new LoadBalancerCacheProperties();
-        Duration ttl = Duration.ofSeconds(3);
-        AtengGatewayProperties gatewayProps = propertiesProvider.getIfAvailable();
-        if (gatewayProps != null && gatewayProps.getTraffic() != null && gatewayProps.getTraffic().getCacheTtl() != null) {
-            ttl = gatewayProps.getTraffic().getCacheTtl();
-        }
-        cacheProperties.setTtl(ttl);
-        return cacheProperties;
     }
 
     private static class NacosNonHttpDubboFilterSupplierHelper {

@@ -1,5 +1,5 @@
 # ==============================================================================
-# 本地真实 Nacos 服务注册与发现配置模板（请将本文件复制为 application-local.yml 并填写真实凭据）
+# 本地真实 Nacos / Redis 双模联调配置模板（请复制为 application-local.yml 并填写真实凭据）
 # 注意：application-local.yml 已被 .gitignore 全局物理忽略，严禁向 Git 提交任何真实凭据！
 # ==============================================================================
 spring:
@@ -11,12 +11,20 @@ spring:
       server-addr: YOUR_NACOS_SERVER:8848
       username: YOUR_NACOS_USERNAME
       password: YOUR_NACOS_PASSWORD
+      namespace: ""
       discovery:
         server-addr: ${spring.cloud.nacos.server-addr}
         enabled: true
       config:
         server-addr: ${spring.cloud.nacos.server-addr}
         enabled: false
+  # 可选：若本地具备真实 Redis 且引入了 spring-boot-starter-data-redis-reactive，可取消以下注释联调分布式防重放/WS短票据/Sa-Token会话
+  # data:
+  #   redis:
+  #     host: YOUR_REDIS_HOST
+  #     port: 6379
+  #     password: YOUR_REDIS_PASSWORD
+  #     database: 0
 
 ateng:
   cloud:

@@ -49,18 +49,29 @@ public class SampleGatewayEcosystemIntegrationTest {
     private WebTestClient webTestClient;
 
     @Test
-    @DisplayName("测试 OWASP 等保三级合规安全响应头出站自动强化")
+    @DisplayName("测试 OWASP 现代基线安全响应头出站自动强化（X-XSS-Protection=0、按 HTTPS 条件发 HSTS、擦除 Server 指纹）")
     void testSecurityHeadersInjected() {
+        // 1. 纯 HTTP 访问：不发 HSTS，输出 X-XSS-Protection: 0，不泄露 Server / X-Powered-By
         webTestClient.get()
                 .uri("/api/security/path-guard")
                 .exchange()
                 .expectStatus().isOk()
                 .expectHeader().valueEquals("X-Content-Type-Options", "nosniff")
                 .expectHeader().valueEquals("X-Frame-Options", "SAMEORIGIN")
-                .expectHeader().valueEquals("X-XSS-Protection", "1; mode=block")
-                .expectHeader().valueEquals("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+                .expectHeader().valueEquals("X-XSS-Protection", "0")
+                .expectHeader().doesNotExist("Strict-Transport-Security")
+                .expectHeader().doesNotExist(HttpHeaders.SERVER)
+                .expectHeader().doesNotExist("X-Powered-By")
                 .expectHeader().valueEquals("Referrer-Policy", "strict-origin-when-cross-origin")
                 .expectHeader().exists(GatewayConstants.X_TRACE_ID);
+
+        // 2. 经可信反代终结 HTTPS 透传 X-Forwarded-Proto: https 时自动下发 HSTS
+        webTestClient.get()
+                .uri("/api/security/path-guard")
+                .header("X-Forwarded-Proto", "https")
+                .exchange()
+                .expectStatus().isOk()
+                .expectHeader().valueEquals("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
     }
 
     @Test
@@ -166,15 +177,23 @@ public class SampleGatewayEcosystemIntegrationTest {
     }
 
     @Test
-    @DisplayName("测试 OpenAPI 守卫默认 PUBLIC 模式下放行访问并重定向至 Swagger UI")
-    void testOpenApiPublicModePassThrough() {
-        // 在 sample-cloud-gateway 中默认 guardMode 为 PUBLIC，访问 /docs 自动重定向至 Swagger UI (HTTP 302 Found)
+    @DisplayName("测试 OpenAPI 守卫默认 DISABLED 安全态下 404 Fail-Closed 拒止文档入口")
+    void testOpenApiDefaultDisabledFailClosed() {
+        // Secure-by-Default：未显式放开 guard-mode 时，默认 DISABLED 对 /docs 与 /v3/api-docs 一律返回 404
         webTestClient.get()
                 .uri("/docs")
                 .exchange()
-                .expectStatus().isFound()
-                .expectHeader().valueEquals(HttpHeaders.LOCATION, "/swagger-ui.html")
-                .expectHeader().valueEquals("X-Content-Type-Options", "nosniff");
+                .expectStatus().isNotFound()
+                .expectHeader().valueEquals("X-Content-Type-Options", "nosniff")
+                .expectBody()
+                .jsonPath("$.code").isEqualTo(404);
+
+        webTestClient.get()
+                .uri("/v3/api-docs")
+                .exchange()
+                .expectStatus().isNotFound()
+                .expectBody()
+                .jsonPath("$.code").isEqualTo(404);
     }
 
     @Test

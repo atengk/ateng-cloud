@@ -31,27 +31,59 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class GatewaySecurityHeadersFilterTest {
 
     @Test
-    @DisplayName("测试出站自动注入等保三级 OWASP 安全响应头")
+    @DisplayName("测试出站自动注入 OWASP 现代基线安全响应头：X-XSS-Protection: 0、按 HTTPS 条件注入 HSTS、剥离 Server 指纹")
     void testSecurityHeadersInjected() {
         AtengGatewaySecurityHeadersProperties props = new AtengGatewaySecurityHeadersProperties();
         props.setEnabled(true);
+        props.setContentSecurityPolicy("default-src 'self'");
+        props.setPermissionsPolicy("geolocation=()");
+        props.setCrossOriginOpenerPolicy("same-origin");
+        props.setCrossOriginResourcePolicy("same-origin");
         GatewaySecurityHeadersFilter filter = new GatewaySecurityHeadersFilter(props);
 
-        MockServerHttpRequest request = MockServerHttpRequest.get("/api/test").build();
-        MockServerWebExchange exchange = MockServerWebExchange.from(request);
+        // 1. 普通 HTTP 请求：不注入 HSTS（符合 RFC 6797 §7.2），剥离 Server / X-Powered-By
+        MockServerHttpRequest httpRequest = MockServerHttpRequest.get("http://gw.example.com/api/test").build();
+        MockServerWebExchange httpExchange = MockServerWebExchange.from(httpRequest);
+        httpExchange.getResponse().getHeaders().set(HttpHeaders.SERVER, "Netty/4.1");
+        httpExchange.getResponse().getHeaders().set("X-Powered-By", "Express");
 
-        WebFilterChain chain = ex -> Mono.empty();
-        filter.filter(exchange, chain).block();
+        filter.filter(httpExchange, ex -> Mono.empty()).block();
+        httpExchange.getResponse().setComplete().block();
 
-        // 触发 beforeCommit 提交动作
-        exchange.getResponse().setComplete().block();
+        HttpHeaders httpHeaders = httpExchange.getResponse().getHeaders();
+        assertEquals("nosniff", httpHeaders.getFirst("X-Content-Type-Options"));
+        assertEquals("SAMEORIGIN", httpHeaders.getFirst("X-Frame-Options"));
+        assertEquals("0", httpHeaders.getFirst("X-XSS-Protection"));
+        assertNull(httpHeaders.getFirst("Strict-Transport-Security"), "纯 HTTP 连接默认不得下发 HSTS");
+        assertEquals("strict-origin-when-cross-origin", httpHeaders.getFirst("Referrer-Policy"));
+        assertEquals("default-src 'self'", httpHeaders.getFirst("Content-Security-Policy"));
+        assertEquals("geolocation=()", httpHeaders.getFirst("Permissions-Policy"));
+        assertEquals("same-origin", httpHeaders.getFirst("Cross-Origin-Opener-Policy"));
+        assertEquals("same-origin", httpHeaders.getFirst("Cross-Origin-Resource-Policy"));
+        assertNull(httpHeaders.getFirst(HttpHeaders.SERVER), "默认应剥离 Server 技术栈指纹头");
+        assertNull(httpHeaders.getFirst("X-Powered-By"), "默认应剥离 X-Powered-By 技术栈指纹头");
 
-        HttpHeaders headers = exchange.getResponse().getHeaders();
-        assertEquals("nosniff", headers.getFirst("X-Content-Type-Options"));
-        assertEquals("SAMEORIGIN", headers.getFirst("X-Frame-Options"));
-        assertEquals("1; mode=block", headers.getFirst("X-XSS-Protection"));
-        assertEquals("max-age=31536000; includeSubDomains", headers.getFirst("Strict-Transport-Security"));
-        assertEquals("strict-origin-when-cross-origin", headers.getFirst("Referrer-Policy"));
+        // 2. HTTPS 请求：正常下发 Strict-Transport-Security
+        MockServerHttpRequest httpsRequest = MockServerHttpRequest.get("https://gw.example.com/api/test").build();
+        MockServerWebExchange httpsExchange = MockServerWebExchange.from(httpsRequest);
+        filter.filter(httpsExchange, ex -> Mono.empty()).block();
+        httpsExchange.getResponse().setComplete().block();
+        assertEquals("max-age=31536000; includeSubDomains",
+                httpsExchange.getResponse().getHeaders().getFirst("Strict-Transport-Security"));
+
+        // 3. 凭证模式 CORS 存在 Expose-Headers: * 时，应剥离 * 并显式展开密码信封响应头
+        MockServerWebExchange credCorsExchange = MockServerWebExchange.from(
+                MockServerHttpRequest.get("https://gw.example.com/api/crypto").build());
+        HttpHeaders credHeaders = credCorsExchange.getResponse().getHeaders();
+        credHeaders.set(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "https://spa.example.com");
+        credHeaders.set(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+        credHeaders.set(HttpHeaders.ACCESS_CONTROL_EXPOSE_HEADERS, "*");
+        credHeaders.set(GatewayConstants.X_ENCRYPT_IV, "iv-secret");
+        filter.filter(credCorsExchange, ex -> Mono.empty()).block();
+        credCorsExchange.getResponse().setComplete().block();
+        String credExpose = credHeaders.getFirst(HttpHeaders.ACCESS_CONTROL_EXPOSE_HEADERS);
+        assertFalse(credExpose.contains("*"));
+        assertTrue(credExpose.contains(GatewayConstants.X_ENCRYPT_IV));
     }
 
     @Test

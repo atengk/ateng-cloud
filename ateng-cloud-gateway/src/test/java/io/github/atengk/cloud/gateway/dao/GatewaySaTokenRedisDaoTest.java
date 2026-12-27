@@ -124,14 +124,14 @@ class GatewaySaTokenRedisDaoTest {
         });
         dao.update("k-keep", "v1");
 
-        // 2. KEEPTTL 返回 false 时回退 getExpire + opsForValue.set
+        // 2. KEEPTTL 返回 false 时回退毫秒级 getExpire(MILLISECONDS) + opsForValue.set
         when(stringRedisTemplate.opsForValue()).thenReturn(valueOperations);
         when(stringRedisTemplate.execute(any(RedisCallback.class))).thenReturn(Boolean.FALSE);
-        when(stringRedisTemplate.getExpire("k-ttl", TimeUnit.SECONDS)).thenReturn(120L);
-        when(stringRedisTemplate.getExpire("k-persist", TimeUnit.SECONDS)).thenReturn(-1L);
+        when(stringRedisTemplate.getExpire("k-ttl", TimeUnit.MILLISECONDS)).thenReturn(120_500L);
+        when(stringRedisTemplate.getExpire("k-persist", TimeUnit.MILLISECONDS)).thenReturn(-1L);
 
         dao.update("k-ttl", "v2");
-        verify(valueOperations).set("k-ttl", "v2", 120L, TimeUnit.SECONDS);
+        verify(valueOperations).set("k-ttl", "v2", 120_500L, TimeUnit.MILLISECONDS);
 
         dao.update("k-persist", "v3");
         verify(valueOperations).set("k-persist", "v3");

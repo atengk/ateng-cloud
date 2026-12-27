@@ -1,9 +1,13 @@
 package io.github.atengk.cloud.gateway.actuator;
 
+import cn.dev33.satoken.SaManager;
+import cn.dev33.satoken.dao.SaTokenDao;
+import io.github.atengk.cloud.gateway.metrics.GatewayMetricsManager;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayCorsProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayCorsProperties.CorsRuleProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayCryptoProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayDynamicRouteProperties;
+import io.github.atengk.cloud.gateway.properties.AtengGatewayOpenApiProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewaySecurityProperties;
 import io.github.atengk.cloud.gateway.properties.AtengGatewaySignProperties;
@@ -15,17 +19,21 @@ import io.github.atengk.cloud.gateway.route.GatewayRouteRefreshListener;
 import io.github.atengk.cloud.gateway.route.NacosRouteDefinitionRepository;
 import io.github.atengk.cloud.gateway.spi.ReactiveCorsOriginProvider;
 import io.github.atengk.cloud.gateway.spi.ReactiveGatewayNonceValidator;
+import io.github.atengk.cloud.gateway.util.GatewayPathNormalizer;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
 import org.springframework.boot.actuate.endpoint.annotation.ReadOperation;
 import org.springframework.cloud.gateway.route.RouteDefinition;
 import org.springframework.core.env.Environment;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -42,19 +50,23 @@ import java.util.Set;
 @Endpoint(id = "atengGateway")
 public class GatewayPanoramaEndpoint {
 
+    private static final int MAX_ERROR_MESSAGE_LENGTH = 256;
+
     private final ObjectProvider<AtengGatewayProperties> propertiesProvider;
     private final ObjectProvider<NacosRouteDefinitionRepository> nacosRepoProvider;
     private final ObjectProvider<GatewayRouteRefreshListener> routeRefreshListenerProvider;
     private final Environment environment;
     private final ObjectProvider<ReactiveGatewayNonceValidator> nonceValidatorProvider;
     private final ObjectProvider<ReactiveCorsOriginProvider> corsProvidersProvider;
+    @Nullable
+    private final ObjectProvider<GatewayMetricsManager> metricsManagerProvider;
 
     public GatewayPanoramaEndpoint(
             ObjectProvider<AtengGatewayProperties> propertiesProvider,
             ObjectProvider<NacosRouteDefinitionRepository> nacosRepoProvider,
             ObjectProvider<GatewayRouteRefreshListener> routeRefreshListenerProvider,
             Environment environment) {
-        this(propertiesProvider, nacosRepoProvider, routeRefreshListenerProvider, environment, null, null);
+        this(propertiesProvider, nacosRepoProvider, routeRefreshListenerProvider, environment, null, null, null);
     }
 
     public GatewayPanoramaEndpoint(
@@ -63,7 +75,7 @@ public class GatewayPanoramaEndpoint {
             ObjectProvider<GatewayRouteRefreshListener> routeRefreshListenerProvider,
             Environment environment,
             ObjectProvider<ReactiveGatewayNonceValidator> nonceValidatorProvider) {
-        this(propertiesProvider, nacosRepoProvider, routeRefreshListenerProvider, environment, nonceValidatorProvider, null);
+        this(propertiesProvider, nacosRepoProvider, routeRefreshListenerProvider, environment, nonceValidatorProvider, null, null);
     }
 
     public GatewayPanoramaEndpoint(
@@ -73,12 +85,25 @@ public class GatewayPanoramaEndpoint {
             Environment environment,
             ObjectProvider<ReactiveGatewayNonceValidator> nonceValidatorProvider,
             ObjectProvider<ReactiveCorsOriginProvider> corsProvidersProvider) {
+        this(propertiesProvider, nacosRepoProvider, routeRefreshListenerProvider, environment,
+                nonceValidatorProvider, corsProvidersProvider, null);
+    }
+
+    public GatewayPanoramaEndpoint(
+            ObjectProvider<AtengGatewayProperties> propertiesProvider,
+            ObjectProvider<NacosRouteDefinitionRepository> nacosRepoProvider,
+            ObjectProvider<GatewayRouteRefreshListener> routeRefreshListenerProvider,
+            Environment environment,
+            ObjectProvider<ReactiveGatewayNonceValidator> nonceValidatorProvider,
+            ObjectProvider<ReactiveCorsOriginProvider> corsProvidersProvider,
+            @Nullable ObjectProvider<GatewayMetricsManager> metricsManagerProvider) {
         this.propertiesProvider = propertiesProvider;
         this.nacosRepoProvider = nacosRepoProvider;
         this.routeRefreshListenerProvider = routeRefreshListenerProvider;
         this.environment = environment;
         this.nonceValidatorProvider = nonceValidatorProvider;
         this.corsProvidersProvider = corsProvidersProvider;
+        this.metricsManagerProvider = metricsManagerProvider;
     }
 
     @ReadOperation
@@ -90,12 +115,14 @@ public class GatewayPanoramaEndpoint {
 
         NacosRouteDefinitionRepository nacosRepo = nacosRepoProvider != null ? nacosRepoProvider.getIfAvailable() : null;
         GatewayRouteRefreshListener refreshListener = routeRefreshListenerProvider != null ? routeRefreshListenerProvider.getIfAvailable() : null;
+        GatewayMetricsManager metricsManager = metricsManagerProvider != null
+                ? metricsManagerProvider.getIfAvailable() : GatewayMetricsManager.getActiveInstance();
 
         String gatewayId = environment != null
                 ? environment.getProperty("spring.application.name", "ateng-gateway")
                 : "ateng-gateway";
 
-        // 1. 动态双轨路由诊断
+        // 1. 动态双轨路由诊断（刷新异常信息自动清洗截断）
         AtengGatewayDynamicRouteProperties routeProps = props.getDynamicRoute() != null
                 ? props.getDynamicRoute() : new AtengGatewayDynamicRouteProperties();
 
@@ -103,7 +130,7 @@ public class GatewayPanoramaEndpoint {
         boolean nacosHealthy = nacosRepo == null || nacosRepo.isSnapshotHealthy();
         Long nacosRefreshTime = nacosRepo != null ? nacosRepo.getLastRefreshTime() : null;
         Boolean nacosRefreshSuccess = nacosRepo != null ? nacosRepo.getLastRefreshSuccess() : null;
-        String nacosRefreshError = nacosRepo != null ? nacosRepo.getLastRefreshError() : null;
+        String nacosRefreshError = sanitizeErrorMessage(nacosRepo != null ? nacosRepo.getLastRefreshError() : null);
 
         GatewayPanoramaReport.NacosRouteReport nacosReport = new GatewayPanoramaReport.NacosRouteReport(
                 routeProps.isEnabled(),
@@ -121,7 +148,7 @@ public class GatewayPanoramaEndpoint {
         boolean mainHealthy = refreshListener == null || refreshListener.isSnapshotHealthy();
         Long mainRefreshTime = refreshListener != null ? refreshListener.getLastRefreshTime() : null;
         Boolean mainRefreshSuccess = refreshListener != null ? refreshListener.getLastRefreshSuccess() : null;
-        String mainRefreshError = refreshListener != null ? refreshListener.getLastRefreshError() : null;
+        String mainRefreshError = sanitizeErrorMessage(refreshListener != null ? refreshListener.getLastRefreshError() : null);
 
         GatewayPanoramaReport.MainConfigRouteReport mainReport = new GatewayPanoramaReport.MainConfigRouteReport(
                 mainRouteCount,
@@ -132,7 +159,6 @@ public class GatewayPanoramaEndpoint {
                 mainRefreshError
         );
 
-        // 计算双轨路由去重仲裁后的有效总路由数 (Nacos 路由覆盖同名主配置路由)
         Set<String> uniqueRouteIds = new HashSet<>();
         if (nacosRepo != null) {
             uniqueRouteIds.addAll(nacosRepo.getRoutesSnapshot().keySet());
@@ -166,7 +192,7 @@ public class GatewayPanoramaEndpoint {
                 trafficProps.getZone()
         );
 
-        // 3. 零信任边缘安全、开放协议与动态 CORS 诊断 (规则计数与非敏感边界提示，零 IP/路径 泄密)
+        // 3. 零信任边缘安全、开放协议与动态 CORS 诊断
         AtengGatewaySecurityProperties secProps = props.getSecurity() != null
                 ? props.getSecurity() : new AtengGatewaySecurityProperties();
         AtengGatewaySignProperties signProps = props.getSign() != null
@@ -230,6 +256,7 @@ public class GatewayPanoramaEndpoint {
                 overlappingCount, anonymousOnlyPathsCount, dynamicCorsEnabled,
                 signProps, cryptoProps, emptyOriginCorsRulesCount);
 
+        int effectiveSanitizeCount = secProps.resolveEffectiveSanitizeHeaders().size();
         GatewayPanoramaReport.EdgeSecurityReport secReport = new GatewayPanoramaReport.EdgeSecurityReport(
                 secProps.isEnabled(),
                 secProps.isSaTokenEnabled(),
@@ -239,7 +266,7 @@ public class GatewayPanoramaEndpoint {
                 secProps.isIpFilterEnabled(),
                 secProps.getIpBlacklist() != null ? secProps.getIpBlacklist().size() : 0,
                 secProps.getIpWhitelist() != null ? secProps.getIpWhitelist().size() : 0,
-                secProps.getSanitizeHeaders() != null ? secProps.getSanitizeHeaders().size() : 0,
+                effectiveSanitizeCount,
                 defaultLoginType,
                 loginTypeMappingCount,
                 wsTicketEnabled,
@@ -272,7 +299,7 @@ public class GatewayPanoramaEndpoint {
                 reactiveNonceMode
         );
 
-        // 5. 边缘 API 混合加解密防窃听诊断（仅暴露版本计数，零密钥泄密）
+        // 5. 边缘 API 混合加解密防窃听诊断
         String cryptoAlgStr = cryptoProps.getAlgorithm() != null
                 ? cryptoProps.getAlgorithm().name() : "RSA_AES_GCM";
         String cryptoRespModeStr = cryptoProps.getResponseKeyMode() != null
@@ -285,10 +312,26 @@ public class GatewayPanoramaEndpoint {
                 cryptoRespModeStr,
                 activeKeyId,
                 cryptoProps.getKeys() != null ? cryptoProps.getKeys().size() : 0,
-                cryptoProps.isBindAad(),
+                cryptoProps.resolveEffectiveAadMode() != io.github.atengk.cloud.gateway.crypto.enums.GatewayCryptoAadMode.NONE,
                 cryptoProps.isRequired(),
                 cryptoProps.getIncludePaths() != null ? cryptoProps.getIncludePaths().size() : 0,
                 cryptoProps.getExcludePaths() != null ? cryptoProps.getExcludePaths().size() : 0
+        );
+
+        // 6. 可观测性与运行时模式诊断
+        AtengGatewayOpenApiProperties openApiProps = props.getOpenapi();
+        String openApiGuardMode = (openApiProps != null && openApiProps.isEnabled() && openApiProps.getGuardMode() != null)
+                ? openApiProps.getGuardMode().name()
+                : "DISABLED";
+        boolean registryBound = metricsManager != null && metricsManager.isRegistryBound();
+        Map<String, Long> counters = metricsManager != null
+                ? metricsManager.snapshotCounters() : Collections.emptyMap();
+        GatewayPanoramaReport.ObservabilityReport observabilityReport = new GatewayPanoramaReport.ObservabilityReport(
+                registryBound,
+                openApiGuardMode,
+                resolveSaTokenDaoMode(),
+                effectiveSanitizeCount,
+                counters
         );
 
         boolean overallHealthy = nacosHealthy && mainHealthy;
@@ -302,8 +345,31 @@ public class GatewayPanoramaEndpoint {
                 grayReport,
                 secReport,
                 signReport,
-                cryptoReport
+                cryptoReport,
+                observabilityReport
         );
+    }
+
+    private String resolveSaTokenDaoMode() {
+        try {
+            SaTokenDao dao = SaManager.getSaTokenDao();
+            if (dao == null) {
+                return "NONE";
+            }
+            String name = dao.getClass().getSimpleName();
+            if (name.contains("ReactiveGatewaySaTokenRedisDao")) {
+                return "REDIS_REACTIVE";
+            }
+            if (name.contains("GatewaySaTokenRedisDao")) {
+                return "REDIS_SYNC";
+            }
+            if (name.contains("DefaultImpl")) {
+                return "IN_MEMORY";
+            }
+            return "CUSTOM";
+        } catch (Throwable ignored) {
+            return "UNAVAILABLE";
+        }
     }
 
     private String resolveReactiveNonceMode(AtengGatewaySignProperties signProps) {
@@ -326,18 +392,35 @@ public class GatewayPanoramaEndpoint {
         return "CUSTOM";
     }
 
-    private String formatDuration(Duration duration, String defaultVal) {
+    /**
+     * 格式化时长字符串（精确保留亚秒毫秒粒度，避免 {@code 500ms} 被截断为 {@code 0s}）
+     */
+    static String formatDuration(@Nullable Duration duration, String defaultVal) {
         if (duration == null) {
             return defaultVal;
         }
-        long seconds = duration.toSeconds();
-        if (seconds >= 60 && seconds % 60 == 0) {
-            return duration.toMinutes() + "m";
+        long millis = duration.toMillis();
+        if (millis == 0L) {
+            return "0s";
         }
-        return seconds + "s";
+        if (millis % 60_000L == 0L && millis >= 60_000L) {
+            return (millis / 60_000L) + "m";
+        }
+        if (millis % 1000L == 0L) {
+            return (millis / 1000L) + "s";
+        }
+        return millis + "ms";
     }
 
-    private static int countNonBlank(List<String> items) {
+    @Nullable
+    private static String sanitizeErrorMessage(@Nullable String rawError) {
+        if (!StringUtils.hasText(rawError)) {
+            return null;
+        }
+        return GatewayPathNormalizer.sanitizeForLog(rawError, MAX_ERROR_MESSAGE_LENGTH);
+    }
+
+    private static int countNonBlank(@Nullable List<String> items) {
         if (items == null || items.isEmpty()) {
             return 0;
         }

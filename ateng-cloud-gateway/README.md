@@ -1,7 +1,7 @@
 # ateng-cloud-gateway 响应式微服务 API 网关治理 Starter
 
 > 面向企业级高可用微服务架构的 Spring Cloud 纯响应式 API 网关基础设施 Starter，单向锁定消费 `ateng-boot-bom`，基于 Spring WebFlux 与 Netty 事件循环无锁驱动构建（100% 物理隔离 Servlet 阻塞栈）。
-> 开箱提供 15 层正交边缘安全与治理过滤器、Sa-Token 零信任集中鉴权与 `Same-Token` 内部同源凭证签发、统一 `STANDARD` 6 行多算法（`HMAC_SHA256`/`RSA`/`SM2`）双向签验与 Redis 分布式响应式防重放、`RSA_AES_GCM`/`SM2_SM4_GCM` 边缘混合加解密与 `Encrypt-then-Sign` 协同、动态路径级响应式 CORS 来源校验 SPI、Netty 2MB 载荷硬防爆与 `DataBuffer` 确定性释放、Nacos 双轨动态路由热更与快照兜底、写/5xx 禁重试防雪崩纪律、全链路灰度复合负载均衡链及 `/actuator/atengGateway` 五维无阻塞全景诊断能力。
+> 开箱提供两阶段 15 层正交边缘安全与治理管道（9 层路由前 `WebFilter` + 6 层路由后 `GlobalFilter`）、启动期 15 组配置原生 Fail-Fast 强校验、现代 OWASP 安全默认态（OpenAPI 默认 `DISABLED`、`X-XSS-Protection: 0`、HTTPS 条件 HSTS 与指纹头擦除）、Sa-Token 零信任集中鉴权与 RFC 6455 WS 短票据原子换票、统一 `STANDARD_V2` 8 行多算法（`HMAC_SHA256`/`RSA`/`SM2`）双向签验与单调堆 $O(1)$ / Redis 分布式防重放、`RSA_AES_GCM`/`SM2_SM4_GCM` `STRICT` AAD + HKDF 边缘混合加解密与 `Encrypt-then-Sign` 协同、动态路径级响应式 CORS 来源校验 SPI、Netty 2MB 载荷硬防爆与连接池/优雅停机基线、同 ID 权威遮蔽 Nacos 双轨动态路由、写/5xx 禁重试与死节点避让纪律、可路由健康前置复合灰度链、全维度低基数 Micrometer 指标及 `/actuator/health` + `/actuator/atengGateway` 六维无阻塞全景诊断能力。
 
 ---
 
@@ -13,38 +13,43 @@
 
 | 类 / 接口 | 类型 | 执行优先级 (`Order`) | 核心职责与设计说明 | 默认装配条件 |
 | :--- | :--- | :--- | :--- | :--- |
-| `AtengGatewayAutoConfiguration` | 自动装配入口 | 根配置容器 | 网关基础设施总装配入口，串联安全、路由、限流、加签与可观测基础设施 | `@ConditionalOnWebApplication(REACTIVE)` & `enabled=true` |
-| `AtengGatewaySaTokenRedisAutoConfiguration` | Sa-Token Redis 装配 | `@AutoConfigureBefore(AtengGatewayAutoConfiguration)` | 按 `StringRedisTemplate` > `ReactiveStringRedisTemplate` 自动装配分布式 `SaTokenDao`，对齐下游零自定义前缀 JSON 协议 | `security.enabled=true`、`sa-token-enabled=true`、`sa-token-redis-dao-enabled=true` |
-| `AtengGatewayActuatorAutoConfiguration` | 诊断端点装配 | `@AutoConfigureAfter(WebEndpointAutoConfiguration, AtengGatewayAutoConfiguration)` | 注册受控只读 `GatewayPanoramaEndpoint`（默认 `/actuator/atengGateway`）及可选短横线 `PathMapper` | `enabled=true`、`endpoint.enabled=true` |
-| `AtengGatewaySignRedisAutoConfiguration` | Redis 防重放装配 | `@AutoConfigureBefore(AtengGatewayAutoConfiguration)` | 当类路径存在 `ReactiveStringRedisTemplate` 时优先注册分布式 `RedisReactiveGatewayNonceValidator` | `sign.enabled=true` & 存在 `ReactiveStringRedisTemplate` |
+| `AtengGatewayAutoConfiguration` | 自动装配入口 | 根配置容器 | 网关基础设施总装配入口，串联启动期强校验、指标绑定、父容器 3s LB 缓存 TTL 对齐及安全/路由/限流/加签基础设施 | `@ConditionalOnWebApplication(REACTIVE)` & `enabled=true` |
+| `AtengGatewayPropertiesValidator` | 启动期强校验器 | `InitializingBean` | 零外部依赖原生校验全量 15 组网关配置边界（容量/超时/CIDR/头名碰撞/CORS 互斥/BASIC 凭据）并输出生产隐患告警 | `enabled=true` 自动执行 |
+| `AtengGatewaySaTokenRedisAutoConfiguration` | Sa-Token Redis 装配 | `@AutoConfigureBefore(AtengGatewayAutoConfiguration)` | 按 `StringRedisTemplate` > `ReactiveStringRedisTemplate` 自动装配分布式 `SaTokenDao`，支持 `SET XX KEEPTTL` / 毫秒级 `PTTL` 与 Cluster 安全 `SCAN` | `security.enabled=true`、`sa-token-enabled=true`、`sa-token-redis-dao-enabled=true` |
+| `AtengGatewayActuatorAutoConfiguration` | 观测与探针装配 | `@AutoConfiguration(afterName=AtengGatewayAutoConfiguration, beforeName=WebEndpointAutoConfiguration)` | 注册六维只读 `GatewayPanoramaEndpoint`（默认 `/actuator/atengGateway`）、响应式健康指示器 `GatewayHealthIndicator`（`/actuator/health` `atengGateway` 组件）及可选短横线 `PathMapper` | `enabled=true` & 存在 Actuator 依赖 |
+| `AtengGatewaySignRedisAutoConfiguration` | Redis 防重放装配 | `@AutoConfigureBefore(AtengGatewayAutoConfiguration)` | 当类路径存在 `ReactiveStringRedisTemplate` 时优先注册带超时护栏的分布式 `RedisReactiveGatewayNonceValidator` | `sign.enabled=true` & 存在 `ReactiveStringRedisTemplate` |
 | `AtengGatewayWsTicketRedisAutoConfiguration` | Redis WS 短票据装配 | `@AutoConfigureBefore(AtengGatewayAutoConfiguration)` | 隔离可选 Redis 依赖，按 `ReactiveStringRedisTemplate` &gt; `StringRedisTemplate` 优先装配 Lua `GET + DEL` 原子短票据核销器 | `security.enabled=true` & `sa-token-enabled=true` & 存在 `RedisOperations` |
-| `AtengGatewayCryptoAutoConfiguration` | 混合加解密装配 | `@AutoConfigureAfter(AtengGatewayAutoConfiguration)` | 注册 `RSA_AES_GCM`/`SM2_SM4_GCM` 引擎、多版本密钥提供者与 `GatewayCryptoFilter` | `crypto.enabled=true`（默认关闭） |
-| `AtengGatewayEnvironmentPostProcessor` | 环境后置处理器 | `LOWEST_PRECEDENCE` | 注入 `spring.cloud.loadbalancer.cache.ttl=3s`、`zone` 映射、Nacos 负载解耦标记及 `websocket.*` 到 `spring.cloud.gateway.httpclient.websocket.*` 代理参数映射 | `EnvironmentPostProcessor.imports` 自动加载 |
-| `GatewayGlobalExceptionHandler` | 全局异常处理器 | `@Order(-2)` (`-2`) | 统一拦截网络、路由、Sentinel、Sa-Token 与 `BusinessException`，转译状态对齐的 `Result<Void>` JSON | `@ConditionalOnMissingBean` |
-| `GatewaySecurityHeadersFilter` | 响应式 `WebFilter` | `ORDER_SECURITY_HEADERS` (`HIGHEST_PRECEDENCE` = `-2147483648`) | 注入 OWASP 等保三级安全响应头、去重重复 CORS 头、在跨域生效时自动增量追加签名/加密头至 `Access-Control-Expose-Headers`，并为 `text/event-stream` 自动补全防缓冲响应头 | `security-headers.enabled=true`（默认开启） |
-| `GatewayPathValidationFilter` | `GlobalFilter` | `ORDER_PATH_VALIDATION` (`HIGHEST_PRECEDENCE + 1` = `-2147483647`) | 折叠多重斜杠并校验 URI，拦截 `..`、`%2e%2e` 与空字节目录穿越攻击直接 400 阻断 | `security.path-validation-enabled=true`（默认开启） |
-| `GatewayTraceFilter` | `GlobalFilter` | `ORDER_TRACE` (`HIGHEST_PRECEDENCE + 2` = `-2147483646`) | 提取并校验入站 `X-Trace-Id` / W3C `traceparent`（非空、长度 `<= 64`、安全字符集 `[a-zA-Z0-9\-_.:]`），非法值丢弃并兜底生成 32 位无横杠 UUID，绑定 Reactor `ContextView` 并在 `beforeCommit` 阶段无条件单值归一响应头（消除与下游服务双写叠加及断链） | `security.trace-enabled=true`（默认开启） |
-| `GatewayHeaderSanitizeFilter` | `GlobalFilter` | `ORDER_HEADER_SANITIZE` (`HIGHEST_PRECEDENCE + 3` = `-2147483645`) | 物理剥离公网伪造的 `X-User-Id`、`X-Tenant-Id`、`Same-Token`、`TX_XID`、`X-Traffic-*` 及开放签名受信透传头等内部敏感标头（保留入站签名凭据头；当 `tenant.allow-header=true` 或 `tenant.enabled=true` 且命中 `tenant.allow-header-paths` 时受控免剥离租户头） | `security.header-sanitize-enabled=true`（默认开启） |
-| `GatewayClientIpFilter` | `GlobalFilter` | `ORDER_CLIENT_IP` (`HIGHEST_PRECEDENCE + 4` = `-2147483644`) | 依据 `trusted-proxy-count` 从右向左安全倒推真实客户端 IP，写入 `ATTR_CLIENT_IP` 与 `X-Real-IP` | `security.client-ip-enabled=true`（默认开启） |
-| `GatewayIpFilter` | `GlobalFilter` | `ORDER_IP_FILTER` (`HIGHEST_PRECEDENCE + 5` = `-2147483643`) | 依托 `IpFilterProvider` 执行 IPv4/IPv6 与 CIDR 掩码黑白名单匹配，未授权直接 403 熔断 | `security.ip-filter-enabled=true`（默认开启） |
-| `OpenApiGuardFilter` | 响应式 `WebFilter` | `ORDER_OPENAPI_GUARD` (`HIGHEST_PRECEDENCE + 6` = `-2147483642`) | 守卫 `/docs`、`/v3/api-docs/**` 与 Swagger 资源，提供 `DISABLED`/`BASIC`/`SA_TOKEN`/`PUBLIC` 四模管控 | `openapi.enabled=true`（默认开启） |
-| `GatewayDynamicCorsWebFilter` | 响应式 `WebFilter` | `ORDER_DYNAMIC_CORS` (`HIGHEST_PRECEDENCE + 7` = `-2147483641`) | 按路径与运行时注册 `Origin` 白名单执行动态 CORS 预检短路（`200 OK`）、Fail-Closed 拒止（`403`/`503`）与 `beforeCommit` 头锁定，全空时退让 `globalcors` | `cors.enabled=true` 且存在自定义 Provider 或 `cors.rules` 时激活 |
-| `GatewaySignGuardFilter` | `GlobalFilter` | `ORDER_SIGN_GUARD` (`-101`) | 校验开放平台四签名头（支持自定义头名、禁静态回退、`LEGACY`/`STANDARD`、多算法 `HMAC_SHA256`/`RSA`/`SM2`、401/403 分级拒止、受信上下文下游透传及可选出站响应回签） | `sign.enabled=true`（默认关闭） |
-| `SaTokenGatewayFilter` | `GlobalFilter` | `ORDER_SA_TOKEN` (`-100`) | 反应式集中登录校验（支持多账号 `login-type-mappings` 路由、`<tokenName>-<loginType>` 懒加载、`login_user` JSON 与 `{tenantId}_{userId}` 解包、超管身份解析）、纯匿名通道隔离（`anonymous-only-paths`）、WebSocket 握手一次性短票据核销与 `Sec-WebSocket-Protocol` Bearer 剥离及白名单同步；按 `same-token-enabled` 动态签发 `Same-Token`/`SAME_TOKEN`/`SA-SAME-TOKEN`、`X-User-Id` 与租户锁定标记 | `security.sa-token-enabled=true`（默认开启） |
-| `GatewayCryptoFilter` | `GlobalFilter` | `ORDER_CRYPTO` (`-95`) | 边缘 `RSA_AES_GCM`/`SM2_SM4_GCM` 混合加解密、多版本密钥轮转、AAD 绑定、SPA `REQUEST_SESSION_KEY` 无体握手，放行流式传输与 `GET` + `Upgrade: websocket` 握手，与 `-101` 构成 `Encrypt-then-Sign` | `crypto.enabled=true`（默认关闭） |
-| `GatewayTenantFilter` | `GlobalFilter` | `ORDER_TENANT` (`-90`) | 鉴权优先锁定会话 `tenantId`；支持平台超管在 `allow-super-admin-switch=true` 下经格式与 `GatewayTenantSwitchValidator` 校验后受控切租户；匿名流量支持 `tenant.allow-header` 与 `tenant.allow-header-paths` 并集放行，并强制执行格式校验、控制字符/多值冲突 `400` 拦截与单值清洗回写 | `tenant.enabled=true`（默认开启） |
-| `GatewayTrafficTagFilter` | `GlobalFilter` | `ORDER_TRAFFIC_TAG` (`-80`) | 依托 `TrafficTagResolver` 决议全链路灰度标签 `X-Traffic-Tag`；未解析出标签时剥离外部伪造值 | `traffic.enabled=true`（默认开启） |
-| `GatewayRateLimitResponseFilter` | `GlobalFilter` | `ORDER_RATE_LIMIT_RESPONSE` (`-20`) | 仅拦截网关自身限流 HTTP 429，释放原 `DataBuffer`、清除残留 `Content-Encoding`/`Transfer-Encoding` 后输出标准 `Result` JSON 与精确 `Content-Length`；已路由下游 429 原样透传 | `rate-limiter.enabled=true`（默认开启） |
-| `GatewayAccessLogFilter` | `GlobalFilter` | `ORDER_ACCESS_LOG` (`LOWEST_PRECEDENCE` = `2147483647`) | 基于 Reactor `doFinally` 无阻塞输出单行 `[ACCESS]` 日志与慢请求 WARN，支持 Query 脱敏与 256 字符截断 | `access-log.enabled=true`（默认关闭） |
-| `AtengRetryGatewayFilterFactory` | 路由过滤器工厂 | `AtengRetry=<retries>` | 写请求（POST/PUT/PATCH/DELETE）及 HTTP 5xx/读超时严格零重试；仅 GET/HEAD 建连异常弹性重试 1 次 | `@ConditionalOnMissingBean` |
-| `GatewayRouteRefreshListener` | 路由热更监听器 | Spring 事件监听 | 监听主配置 `spring.cloud.gateway.routes` 变更，`ReentrantLock` 守护快照并广播 `RefreshRoutesEvent` | `dynamic-route.enabled=true`（默认开启） |
-| `NacosRouteDefinitionRepository` | 动态路由仓库 | `RouteDefinitionRepository` | 监听 Nacos `gateway-routes.json`（Track A）原子更新与破损配置快照兜底，持久化卸载至 `boundedElastic` | 存在 `NacosConfigManager` 时自动装配 |
-| `GatewayRouteValidator` | 静态校验工具 | 路由校验前哨 | 校验双轨动态路由 ID 唯一性、URI 合法性、谓词/过滤器非空，非法配置抛出 `IllegalArgumentException` | 工具类直接调用 |
-| `GrayLoadBalancerClientConfiguration` | 负载均衡配置 | Client 子上下文 | 装配复合责任链：`DiscoveryClient` → `Caching(3s)` → `NonHttpDubboFilter`（存在 `ateng-cloud-nacos` 时） → `Gray` → `ZonePreference` → `NacosWarmupLoadBalancer` | `@LoadBalancerClients(defaultConfiguration)` |
-| `GrayServiceInstanceListSupplier` | 灰度实例选择器 | 负载供应器 | 按 `X-Traffic-Tag` 精确匹配 Nacos `metadata.tag`；灰度全下线在 `fallback-to-default=true` 时平滑回退基线 | 默认嵌套于复合责任链 |
-| `GatewayPanoramaEndpoint` | Actuator 端点 | `@Endpoint(id = "atengGateway")` | 无锁内存快照聚合输出双轨路由、灰度负载、边缘安全（含开放协议排除/匿名重叠及动态 CORS 状态）、开放加签、边缘加解密五维只读报告（默认 `/actuator/atengGateway`；仅当 `endpoint.hyphenated-path=true` 时注册 `PathMapper` 映射 `/actuator/ateng-gateway`） | 存在 Actuator `@Endpoint` 类且 `endpoint.enabled=true` 时激活 |
-| `GatewayPanoramaReport` | 强类型报告 Record | 诊断数据模型 | 封装 `dynamicRoute`、`grayLoadBalancer`、`edgeSecurity`、`signGuard`、`cryptoGuard` 五维快照（敏感列表仅输出计数） | 强类型不可变 Record |
-| `GatewayConstants` | 常量基线类 | 全局常量 | 定义安全/签名/加密标头（`X-Trace-Id`、`Same-Token`、`X-Signature`、`X-Encrypt-*` 等）、Exchange 属性键与全部过滤器 `ORDER_*` 基线 | 静态常量引用 |
+| `AtengGatewayCryptoAutoConfiguration` | 混合加解密装配 | `@AutoConfigureAfter(AtengGatewayAutoConfiguration)` | 注册 `RSA_AES_GCM`/`SM2_SM4_GCM` 引擎、多应用/多版本密钥提供者与 `GatewayCryptoFilter` | `crypto.enabled=true`（默认关闭） |
+| `AtengGatewayEnvironmentPostProcessor` | 环境后置处理器 | `LOWEST_PRECEDENCE` | 注入 `loadbalancer.cache.ttl=3s`、`zone` 映射、Nacos 负载解耦标记、Reactor Netty 连接池空闲驱逐、优雅停机基线及 `websocket.*` 代理参数 | `META-INF/spring.factories` 自动加载 |
+| `GatewayGlobalExceptionHandler` | 全局异常处理器 | `@Order(-2)` (`-2`) | 将 `NotFoundException`/429/504 置于通用 `ResponseStatusException` 之前屏蔽内部服务名，覆盖 Sa-Token 扩展/Sentinel/Resilience4j/DNS，带 64 层+环检测与原生 `globalcors` 兜底 | `@ConditionalOnMissingBean` |
+| `GatewaySecurityHeadersFilter` | 阶段 1 `WebFilter` | `ORDER_SECURITY_HEADERS` (`HIGHEST_PRECEDENCE` = `-2147483648`) | 注入现代 OWASP 安全头（`X-XSS-Protection: 0`、HTTPS 条件 HSTS、可选 CSP/COOP/CORP）、擦除 `Server`/`X-Powered-By`、CORS 去重与 `Expose-Headers` 合并、SSE 防缓冲头补全 | `security-headers.enabled=true`（默认开启） |
+| `GatewayTraceFilter` | 阶段 1 `WebFilter` | `ORDER_TRACE` (`HIGHEST_PRECEDENCE + 1` = `-2147483647`) | 类隔离协同 Micrometer `Tracer` 当前 Span，严格校验入站 `X-Trace-Id` 与 4 段 W3C `traceparent`（剥离非法 `traceparent`），绑定 Reactor Context 并在 `beforeCommit` 单值归一 | `security.trace-enabled=true`（默认开启） |
+| `GatewayAccessLogFilter` | 阶段 1 `WebFilter` | `ORDER_ACCESS_LOG` (`HIGHEST_PRECEDENCE + 2` = `-2147483646`) | 升阶前沿 `WebFilter` 全量捕获 2xx/400/401/403/404/429/5xx/cancel/WS 握手，单调时钟统计耗时、防 CRLF 注入、脱敏截断 Query 并联动 `GatewayMetricsManager` | `access-log.enabled=true`（默认关闭） |
+| `GatewayPathValidationFilter` | 阶段 1 `WebFilter` | `ORDER_PATH_VALIDATION` (`HIGHEST_PRECEDENCE + 3` = `-2147483645`) | 依托 `GatewayPathNormalizer` 执行 RFC 3986 单层规范化并阻断 `..`、`/./`、反斜杠、矩阵参数 `;`、多层编码 `%25xx` 与空字节（400），产出共享 `ATTR_NORMALIZED_PATH` | `security.path-validation-enabled=true`（默认开启） |
+| `GatewayClientIpFilter` | 阶段 1 `WebFilter` | `ORDER_CLIENT_IP` (`HIGHEST_PRECEDENCE + 4` = `-2147483644`) | 优先按 `trusted-proxy-cidrs` 校验物理代理身份并自右向左剥离代理跳（回退 `trusted-proxy-count`），写入 `ATTR_CLIENT_IP`、`X-Real-IP` 并默认清洗覆写 `X-Forwarded-For` | `security.client-ip-enabled=true`（默认开启） |
+| `GatewayIpFilter` | 阶段 1 `WebFilter` | `ORDER_IP_FILTER` (`HIGHEST_PRECEDENCE + 5` = `-2147483643`) | 优先走非阻塞 `ReactiveIpFilterProvider` SPI（有界超时 + Fail-Closed 503），兼容同步 `IpFilterProvider`（卸载 `boundedElastic`）执行 IPv4/IPv6 与 CIDR 黑白名单 403 拦截 | `security.ip-filter-enabled=true`（默认开启） |
+| `GatewayHeaderSanitizeFilter` | 阶段 1 `WebFilter` | `ORDER_HEADER_SANITIZE` (`HIGHEST_PRECEDENCE + 6` = `-2147483642`) | 物理剥离公网伪造的 `X-User-Id`、`X-Tenant-Id`、`Same-Token`、`TX_XID`、`X-Traffic-*`、`X-Gateway-Caller` 及签名受信透传头，并按开关重注可信 `X-Gateway-Caller` | `security.header-sanitize-enabled=true`（默认开启） |
+| `GatewayDynamicCorsWebFilter` | 阶段 1 `WebFilter` | `ORDER_DYNAMIC_CORS` (`HIGHEST_PRECEDENCE + 7` = `-2147483641`) | 动态路径级 CORS 预检短路（`200 OK`，兼容非凭证 `*, Authorization`）、无 `Origin` 补 `Vary: Origin`、可信反代同源判定、多 `Origin` 与非法 `tchar` 拒止，全空退让 `globalcors` | `cors.enabled=true` 且存在 Provider 或 `cors.rules` 时激活 |
+| `OpenApiGuardFilter` | 阶段 1 `WebFilter` | `ORDER_OPENAPI_GUARD` (`HIGHEST_PRECEDENCE + 8` = `-2147483640`) | 精确守卫 `/docs`、`/docs/**`、`/v3/api-docs/**` 与 Swagger 资源；**默认 `DISABLED` 404 零暴露**，支持 `BASIC`（常量时间比对）、`SA_TOKEN`、`PUBLIC` | `openapi.enabled=true`（默认开启） |
+| `GatewaySignGuardFilter` | 阶段 2 `GlobalFilter` | `ORDER_SIGN_GUARD` (`-101`) | 有界 `DataBufferUtils.join` 防 Chunked OOM、先验签后消费 Nonce、分离式时间窗、`LEGACY`/`STANDARD`/`STANDARD_V2`、`DELETE` 带体摘要、主备双密钥轮转与 `expireAt`、出站回签与 `Accept-Encoding: identity` | `sign.enabled=true`（默认关闭） |
+| `SaTokenGatewayFilter` | 阶段 2 `GlobalFilter` | `ORDER_SA_TOKEN` (`-100`) | 反应式集中鉴权（多账号 `login-type-mappings`、RFC 6455 四要素 WS 短票据原子换票、子协议 Bearer 剥离、纯匿名通道隔离），`boundedElastic` 阻塞卸载、`Same-Token` 短时缓存与三头签发 | `security.sa-token-enabled=true`（默认开启） |
+| `GatewayCryptoFilter` | 阶段 2 `GlobalFilter` | `ORDER_CRYPTO` (`-95`) | `RSA_AES_GCM`/`SM2_SM4_GCM` 混合加解密、`NONE`/`STANDARD`/`STRICT` AAD、HKDF 双向派生、默认禁客户端算法覆写、响应侧真实 `Content-Type` Fail-Closed、剥离 `ETag` 与 `Accept-Encoding: identity` | `crypto.enabled=true`（默认关闭） |
+| `GatewayTenantFilter` | 阶段 2 `GlobalFilter` | `ORDER_TENANT` (`-90`) | 鉴权优先锁定会话/签名/WS 票据 `tenantId`；超管切换在 `platform-tenant-ids` 为空时默认 Fail-Closed 且给 `GatewayTenantSwitchValidator` 绑定超时；匿名路径级白名单强制单值格式校验 | `tenant.enabled=true`（默认开启） |
+| `GatewayTrafficTagFilter` | 阶段 2 `GlobalFilter` | `ORDER_TRAFFIC_TAG` (`-80`) | 依托 `TrafficTagResolver` 决议全链路灰度标签（受控于 `allow-inbound-tag`、`allowed-tags` 与 `STRIP`/`REJECT` 策略），写入下游 Header 与 Reactor Context | `traffic.enabled=true`（默认开启） |
+| `GatewayRateLimitResponseFilter` | 阶段 2 `GlobalFilter` | `ORDER_RATE_LIMIT_RESPONSE` (`-20`) | 精准转译网关自身 429 与空键 403 为标准 `Result` JSON（释放原 `DataBuffer`、清理残余加密/压缩/ETag 头并写 `Retry-After`）；已路由下游 429 原样透传 | `rate-limiter.enabled=true`（默认开启） |
+| `AtengRetryGatewayFilterFactory` | 路由过滤器工厂 | `AtengRetry=<retries>` | 写请求及 5xx/读超时严格零重试；尊重 `retries=0` 与原有 `routeId`/`backoff`，仅 GET/HEAD 建连异常（含 `NoRouteToHostException`）重试 1 次并记录失败实例避让 | `@ConditionalOnMissingBean` |
+| `GatewayRouteRefreshListener` | 路由热更监听器 | `Ordered.LOWEST_PRECEDENCE` | 监听主配置 `spring.cloud.gateway.routes` 与 `default-filters` 变更，`ReentrantLock` 深拷贝快照防误清空并广播 `RefreshRoutesEvent` | `dynamic-route.enabled=true`（默认开启） |
+| `NacosRouteDefinitionRepository` | 动态路由仓库 | `RouteDefinitionRepository` | 先注册监听器再拉初值，带 `allow-empty-routes=false`、`max-content-size`、`FAIL_ON_TRAILING_TOKENS`、断线重连自愈与 `save`/`delete` 持久化失败回滚 | 存在 `NacosConfigManager` 时自动装配 |
+| `ShadowAwarePropertiesRouteDefinitionLocator` | 静态路由遮蔽定位器 | 替换 `PropertiesRouteDefinitionLocator` | 当 Nacos 动态路由快照包含同名 `routeId` 时确定性屏蔽主 YAML 同名路由，删除后自动恢复主配置兜底 | 存在 `NacosConfigManager` 与 `GatewayProperties` 时装配 |
+| `GatewayRouteValidator` | 静态校验工具 | 路由校验前哨 | 校验路由数上限、ID 唯一性、URI 协议白名单与非空 Host、谓词/过滤器工厂存在性及原始 `Retry` 风险守卫 | 工具类直接调用 |
+| `GrayLoadBalancerClientConfiguration` | 负载均衡配置 | Client 子上下文 | 装配复合责任链：`DiscoveryClient` → `[Caching(尊重 cache.enabled)]` → `NonHttpDubbo` → `RoutableHealth` → `Gray` → `ZonePreference` → `NacosWarmupLoadBalancer` | `@LoadBalancerClients(defaultConfiguration)` |
+| `RoutableHealthServiceInstanceListSupplier` | 可路由健康前置器 | 负载供应器 | 前置于 `Gray` 剔除 `nacos.healthy=false`/`nacos.weight<=0` 僵尸节点，并读取 `ATTR_RETRY_EXCLUDED_INSTANCES` 避让建连失败死节点 | 默认嵌套于复合责任链 |
+| `GrayServiceInstanceListSupplier` | 灰度实例选择器 | 负载供应器 | 按 `X-Traffic-Tag` 匹配 Nacos `metadata.tag`（将 `none` 视为基线并 trim 清洗）；灰度全下线按 `fallback-to-default=true` 平滑回退基线 | 默认嵌套于复合责任链 |
+| `GatewayMetricsManager` | 可观测指标管理器 | 类隔离核心 Bean | 零强依赖 Micrometer 导出低基数请求/耗时/慢请求/安全/鉴权/签名/加密/限流/路由/异常指标，并维护无锁 `LongAdder` 快照 | `enabled=true` 自动装配 |
+| `GatewayHealthIndicator` | 响应式健康指示器 | `ReactiveHealthIndicator` | `/actuator/health` 暴露 `atengGateway` 纯内存无锁组件，动态路由降级默认保活 `UP + degraded=true`（可切换 `DOWN`） | 存在 Actuator 且 `health.enabled=true` |
+| `GatewayPanoramaEndpoint` | Actuator 端点 | `@Endpoint(id = "atengGateway")` | 无锁内存快照聚合输出六维只读报告（`dynamicRoute`、`grayLoadBalancer`、`edgeSecurity`、`signGuard`、`cryptoGuard`、`observability`），严守零密钥/明文路径泄密红线 | 存在 Actuator 且 `endpoint.enabled=true` |
+| `GatewayPanoramaReport` | 强类型报告 Record | 诊断数据模型 | 封装六维诊断不可变 Record 快照（敏感清单仅输出计数，异常信息经 CRLF 清洗与截断） | 强类型不可变 Record |
+| `GatewayConstants` | 常量基线类 | 全局常量 | 定义全部安全/签名/加密标头、Exchange 属性键（含 `ATTR_NORMALIZED_PATH`/`ATTR_RETRY_EXCLUDED_INSTANCES`）与两阶段 `ORDER_*` 常量 | 静态常量引用 |
 
 ---
 
@@ -52,9 +57,8 @@
 
 | 类 / 接口 | 方法 / 构造签名 | 返回类型 | 功能说明与生产语义 | 默认实现 / 保底行为 |
 | :--- | :--- | :--- | :--- | :--- |
-| `IpFilterProvider` | `getBlacklist()` | `List<String>` | 获取当前生效的 IP 黑名单规则列表（支持 CIDR） | `PropertiesIpFilterProvider`（读取配置列表） |
-| `IpFilterProvider` | `getWhitelist()` | `List<String>` | 获取当前生效的 IP 白名单规则列表（支持 CIDR） | `PropertiesIpFilterProvider`（非空时白名单模式） |
-| `IpFilterProvider` | `isAllowed(clientIp)` | `boolean` | 按“黑名单优先拒绝对放行 + 白名单收敛”判定 IP 权限 | 默认接口方法内置高效匹配逻辑 |
+| `ReactiveIpFilterProvider` | `isAllowed(exchange, clientIp)` | `Mono<Boolean>` | 响应式非阻塞 IP 动态访问控制 SPI（优先级高于同步 `IpFilterProvider`，绑定超时与 Fail-Closed 503） | 可选 Bean，未注册时回退 `IpFilterProvider` |
+| `IpFilterProvider` | `getBlacklist()` / `getWhitelist()` / `isAllowed(clientIp)` | `List<String>` / `boolean` | 同步 IP/CIDR 黑白名单规则提供者（自定义实现自动卸载至 `boundedElastic` 并尊重覆写的 `isAllowed`） | `PropertiesIpFilterProvider`（纯内存快速路径） |
 | `GatewayApiSigner` | `supports(algorithm)` / `sign(...)` / `verify(...)` | `boolean` / `String` | 多算法签名/验签策略 SPI，统一抽象 `HMAC_SHA256`、`RSA` 与国密 `SM2` | 内置 `HmacSha256GatewaySigner`、`RsaGatewaySigner`、`Sm2GatewaySigner` |
 | `GatewaySignKeyProvider` | `getApp(appId, alg)` / `getVerifyKey(...)` / `getSignKey(...)` | `Mono<GatewaySignApp>` / `Mono<String>` | 非阻塞按应用与算法解析开放应用主体（含启停/IP白名单/路径/租户）及签验密钥 | `PropertiesGatewaySignKeyProvider`（支持 `apps.<appId>.*` 与旧版 SPI 适配） |
 | `GatewaySignContextPropagator` | `resolveTrustedHeaders(exchange, app)` | `Mono<Map<String, String>>` | 验签通过后动态解析需透传给下游微服务的受信请求头扩展钩子（先洗后注） | 可选 Bean，未注册时按配置透传应用与租户头 |
@@ -67,9 +71,16 @@
 | `GatewayTenantSwitchValidator` | `validate(exchange, targetTenantId, sessionTenantId, userId)` | `Mono<Boolean>` | 平台超级管理员通过 `X-Tenant-Id` 切换目标租户时的响应式扩展校验 SPI | 可选 Bean，未注册时仅执行非空与安全字符集格式防卫 |
 | `IpKeyResolver` | `resolve(exchange)` | `Mono<String>` | 按真实客户端 IP 解析分布式限流键（`@Primary`） | 兜底 `"127.0.0.1"` |
 | `UserKeyResolver` | `resolve(exchange)` | `Mono<String>` | 按登录态 `X-User-Id` / 会话 ID 解析限流键 | 未登录平滑降级为 `"anonymous:" + clientIp` |
-| `ApiKeyResolver` | `resolve(exchange)` | `Mono<String>` | 按 `"请求路径_客户端IP"` 复合维度解析限流键 | 防止单用户高频刷爆热点 API |
-| `HeaderKeyResolver` | `resolve(exchange)` | `Mono<String>` | 按可配置 HTTP 请求头（默认 `X-App-Key`）或 `Header + ":" + Path` 解析限流键 | 缺省头安全回退客户端真实 IP |
-| `ClientIpResolver` | `resolveClientIp(request, trustedProxyCount)` | `String` | 从右向左按可信代理跳数安全倒推客户端真实 IP | 兜底物理对端 IP 或 `"127.0.0.1"` |
+| `ApiKeyResolver` | `resolve(exchange)` / `normalizePathForRateLimit(path)` / `sanitizeRateLimitKey(raw, maxLen)` | `Mono<String>` / `String` | 按 RESTful `:id` 归一化路径与真实 IP 解析限流键，清洗 `{}` 防 Redis Cluster 槽倾斜并折叠超长键 | 默认 `normalize-api-path=true`, `max-key-length=128` |
+| `HeaderKeyResolver` | `resolve(exchange)` | `Mono<String>` | 优先复用已验签受信 `ATTR_SIGN_APP_ID`，否则按可配置请求头（默认 `X-App-Key`）或 `Header + ":" + Path` 限流 | 缺省头安全回退客户端真实 IP |
+| `ClientIpResolver` | `resolveClientIp(request, trustedProxyCount, trustedProxyCidrs)` | `String` | 优先按 `trusted-proxy-cidrs` 鉴权物理对端并自右向左剥离代理跳，回退 `trustedProxyCount` | 兜底物理对端 IP 或 `"127.0.0.1"` |
+| `GatewayPathNormalizer` | `normalizeOrThrow(rawPath)` / `resolveNormalizedPath(exchange)` / `sanitizeForLog(val, maxLen)` | `String` | RFC 3986 单层路径规范化（防编码/矩阵参数/单点段绕过）与日志 CRLF 防注入清洗 | 异常返回 HTTP 400 或单行安全截断文本 |
+| `GatewaySignCanonicalUtil` | `buildStandardRequestCanonicalString(...)` / `buildStandardV2RequestCanonicalString(...)` | `String` | 构造 V1（6 行）与 V2（8 行含 `appId` + RFC 3986 Query）入站及 3 行出站待签串，与 `ateng-boot-web` 字节级对齐 | 工具类直接调用 |
+| `GatewayCryptoContext` | `buildRequestAadBytes()` / `buildResponseAadBytes()` / `deriveDirectionalKey(...)` | `byte[]` | 支持 `NONE`/`STANDARD`/`STRICT`（`v2:<len>:<val>;`）AAD 构造与 HKDF-SHA256 / HKDF-SM3 双向子密钥派生 | 不可变上下文 Record |
+| `RoutableHealthServiceInstanceListSupplier` | `filterRoutable(instances, excluded)` / `isRoutableHealthy(instance)` | `List<ServiceInstance>` / `boolean` | 前置于 `Gray` 剔除 `nacos.healthy=false`/`nacos.weight<=0` 僵尸节点并避让重试已失败死节点 | 默认嵌套于复合责任链 |
+| `GatewayMetricsManager` | `recordRequest(...)` / `recordSecurityBlocked(...)` / `snapshotCounters()` | `void` / `Map<String, Long>` | 类隔离导出低基数 Micrometer 指标并维护无锁 `LongAdder` 治理计数快照 | 缺失 Micrometer 时平滑降级内存计数 |
+| `GatewayHealthIndicator` | `health()` | `Mono<Health>` | 纯内存无锁响应式健康探针（`/actuator/health` `atengGateway` 组件），路由降级默认 `UP + degraded=true` | `health.enabled=true` 自动装配 |
+| `AtengGatewayPropertiesValidator` | `validate(properties, environment)` | `void` | 启动期全量 15 组网关配置 Fail-Fast 强校验，零外部校验库依赖 | `enabled=true` 自动触发 |
 | `IpMatcher` | `match(pattern, ip)` / `matchesAny(ip, patterns)` | `boolean` | 高性能单 IP 与 IPv4/IPv6 CIDR 网段掩码匹配 | 非法 IP 格式静默返回 `false` |
 | `GatewayQuerySanitizer` | `sanitize(rawQuery, customMaskKeys)` | `String` | Query 参数敏感键掩码脱敏与 256 字符防撑爆截断 | 畸形编码降级输出 `"[malformed-query]"`，空值返回 `"-"` |
 | `GatewayResponseUtils` | `writeJsonError(exchange, objectMapper, status, code, msg)` | `Mono<Void>` | 输出 HTTP 状态码与 `Result` 码一致的标准 JSON 错误响应并剥离失效分块/压缩头 | 序列化异常自动兜底精简 JSON |
@@ -97,112 +108,165 @@
 | `ateng.cloud.gateway.max-in-memory-size` | `DataSize` | `2MB` | Netty WebFlux 编解码器堆外直接内存请求体硬限制（超限直断 HTTP 413） |
 | `ateng.cloud.gateway.connect-timeout` | `Duration` | `3s` | 网关转发下游微服务的 Netty 默认 TCP 建连超时阈值 |
 | `ateng.cloud.gateway.response-timeout` | `Duration` | `10s` | 网关等待下游微服务响应的默认读取超时阈值 |
+| `ateng.cloud.gateway.graceful-shutdown-enabled` | `boolean` | `true` | 是否自动注入 `server.shutdown=graceful` 优雅停机基线 |
+| `ateng.cloud.gateway.shutdown-timeout` | `Duration` | `30s` | 优雅停机排空飞行请求的最大等待窗口（映射到 `spring.lifecycle.timeout-per-shutdown-phase`） |
+| `ateng.cloud.gateway.http-client-pool.max-idle-time` | `Duration` | `20s` | Reactor Netty HTTP 连接池连接最大空闲存活时间（低于常规服务端 60s Keep-Alive，防半开连接引发 502） |
+| `ateng.cloud.gateway.http-client-pool.max-life-time` | `Duration` | `60s` | Reactor Netty HTTP 连接池连接最大生命周期（促发滚动发布场景平滑轮换） |
+| `ateng.cloud.gateway.http-client-pool.eviction-interval` | `Duration` | `10s` | Reactor Netty HTTP 连接池后台空闲/过期驱逐巡检周期 |
+| `ateng.cloud.gateway.http-client-pool.acquire-timeout` | `Duration` | `5s` | 从连接池获取连接的最大等待超时上限 |
 | `ateng.cloud.gateway.websocket.max-frame-payload-length` | `DataSize` | `512KB` | WebSocket 代理客户端与升级握手允许的单帧最大载荷长度（须 `&gt; 0` 且 `&lt;= 2GB`） |
 | `ateng.cloud.gateway.websocket.proxy-ping` | `boolean` | `true` | 是否向对端透传 WebSocket `Ping` 保活控制帧 |
 | `ateng.cloud.gateway.security.enabled` | `boolean` | `true` | 是否启用边缘安全防卫与鉴权子装配模块总开关 |
 | `ateng.cloud.gateway.security.path-validation-enabled` | `boolean` | `true` | 是否启用 URI 规范化与目录穿越防卫过滤器 |
 | `ateng.cloud.gateway.security.header-sanitize-enabled` | `boolean` | `true` | 是否启用入站敏感与内部受信标头物理剥离过滤器 |
-| `ateng.cloud.gateway.security.sanitize-headers` | `List<String>` | `["X-User-Id", "X-Tenant-Id", "X-Ignore-Tenant", "Same-Token", "SAME_TOKEN", "SA-SAME-TOKEN", "TX_XID", "X-Traffic-Lane", "X-Traffic-Rule"]` | 入站强制剥离的敏感内部标头名清单（当 `tenant.allow-header=true` 或 `tenant.enabled=true` 且命中 `tenant.allow-header-paths` 时受控放行租户标头） |
+| `ateng.cloud.gateway.security.sanitize-headers` | `List<String>` | `CORE_SANITIZE_HEADERS`（含 `X-User-Id`、`X-Tenant-Id`、`Same-Token`、`TX_XID`、`X-Traffic-*`、`X-Origin-Service`、`X-Gateway-Caller`、`X-Sign-App-Id` 等 16 项） | 入站强制剥离的敏感内部标头清单（运行时恒与不可覆盖的核心必洗集合合并） |
+| `ateng.cloud.gateway.security.extra-sanitize-headers` | `List<String>` | `[]` | 增量追加的入站需剥离敏感标头清单（推荐优先使用本字段扩展，免覆盖默认核心列表） |
+| `ateng.cloud.gateway.security.inject-gateway-caller` | `boolean` | `true` | 边缘清洗完成后是否向下游注入权威调用源标头 `X-Gateway-Caller`（供下游 Sentinel 溯源授权闭环） |
 | `ateng.cloud.gateway.security.client-ip-enabled` | `boolean` | `true` | 是否启用真实公网客户端 IP 倒推解析过滤器 |
-| `ateng.cloud.gateway.security.trusted-proxy-count` | `int` | `1` | 网关前置可信反向代理层数（如 1 层 Nginx/SLB 填 `1`） |
+| `ateng.cloud.gateway.security.trusted-proxy-count` | `int` | `1` | 网关前置可信反向代理层数（未配置 `trusted-proxy-cidrs` 时生效） |
+| `ateng.cloud.gateway.security.trusted-proxy-cidrs` | `List<String>` | `[]` | 可信反向代理物理 IP / CIDR 网段白名单（非空时优先鉴权对端代理并自右向左剥离可信代理跳，非白名单对端彻底忽略 XFF） |
+| `ateng.cloud.gateway.security.sanitize-forwarded-for` | `boolean` | `true` | 解析出权威真实 IP 后是否同步单值覆写下游 `X-Forwarded-For`，防伪造 XFF 穿透污染下游 |
 | `ateng.cloud.gateway.security.ip-filter-enabled` | `boolean` | `true` | 是否启用 IP 黑白名单边缘拦截过滤器 |
+| `ateng.cloud.gateway.security.ip-filter-timeout` | `Duration` | `3s` | 响应式或自定义同步 IP 访问控制 SPI 单次判定的超时上限 |
+| `ateng.cloud.gateway.security.ip-filter-fail-closed` | `boolean` | `true` | IP 访问控制 SPI 异常或超时时是否执行 Fail-Closed 返回 503（`false` 时告警放行） |
 | `ateng.cloud.gateway.security.ip-blacklist` | `List<String>` | `[]` | 封禁的客户端 IP 或 CIDR 子网列表 |
 | `ateng.cloud.gateway.security.ip-whitelist` | `List<String>` | `[]` | 允许放行的客户端 IP 或 CIDR 子网列表（非空时切换为白名单模式） |
 | `ateng.cloud.gateway.security.trace-enabled` | `boolean` | `true` | 是否启用无锁响应式 `X-Trace-Id` 链路追踪生成与透传过滤器 |
 | `ateng.cloud.gateway.security.sa-token-enabled` | `boolean` | `true` | 是否启用基于 Sa-Token 的网关层反应式集中身份鉴权 |
 | `ateng.cloud.gateway.security.same-token-enabled` | `boolean` | `true` | 是否向通过网关的下游请求动态签署注入 `Same-Token` 内部同源凭据 |
-| `ateng.cloud.gateway.security.exclude-paths` | `List<String>` | `[]` | 网关集中鉴权白名单路径列表（支持 AntPath，命中时允许匿名访问，但携带有效令牌仍提取会话身份；框架默认合并放行静态/健康端点与 `/docs/**`） |
+| `ateng.cloud.gateway.security.same-token-fail-closed` | `boolean` | `true` | 签发或刷新 `Same-Token` 发生底层 Redis/存储异常时是否严格 Fail-Closed 返回 503 |
+| `ateng.cloud.gateway.security.same-token-cache-ttl` | `Duration` | `10s` | 网关侧 `Same-Token` 进程内短时本地缓存 TTL（消除高并发 Redis 热点 RTT；设为 `0` 禁用缓存） |
+| `ateng.cloud.gateway.security.include-default-system-whitelist` | `boolean` | `true` | 是否启用内置安全系统白名单（默认仅放行 `/actuator/health/**`、文档入口与 `/favicon.ico`，不再放行全量 `/actuator/**`） |
+| `ateng.cloud.gateway.security.default-system-whitelist` | `List<String>` | `DEFAULT_SAFE_SYSTEM_WHITELIST` | 可定制的系统级基础白名单路径列表 |
+| `ateng.cloud.gateway.security.exclude-paths` | `List<String>` | `[]` | 网关集中鉴权白名单路径列表（支持 AntPath，命中时允许匿名访问，但携带有效令牌仍提取会话身份） |
 | `ateng.cloud.gateway.security.anonymous-only-paths` | `List<String>` | `[]` | 纯匿名通道 AntPath 路径列表（匹配优先级高于 `exclude-paths`，免登录放行且强制跳过主会话与租户身份提取，忽略顺带 Cookie/Token，仅按开关签发 `Same-Token`） |
 | `ateng.cloud.gateway.security.default-login-type` | `String` | `login` | 未命中多账号路由映射时回退使用的默认 Sa-Token 账号体系标识 |
 | `ateng.cloud.gateway.security.login-type-mappings` | `Map<String, List<String>>` | `{}` | 多账号体系路由映射（Key 为 `loginType`，Value 为 AntPath 模式列表，最具体模式优先仲裁） |
-| `ateng.cloud.gateway.security.composite-login-id-enabled` | `boolean` | `true` | 缺少 `login_user` 会话载荷时是否受控按首个 `_` 解包 `{tenantId}_{userId}` 复合主键 |
+| `ateng.cloud.gateway.security.composite-login-id-enabled` | `boolean` | `true` | 缺少 `login_user` 会话载荷时是否受控按分隔符解包 `{tenantId}{delimiter}{userId}` 复合主键 |
+| `ateng.cloud.gateway.security.composite-login-id-delimiter` | `String` | `_` | 复合 `loginId` 解包分隔符（若租户/用户标识含下划线可定制为 `:` 等无歧义字符） |
 | `ateng.cloud.gateway.security.sa-token-redis-dao-enabled` | `boolean` | `true` | 是否自动装配分布式 Redis 版 `SaTokenDao`（存在 `StringRedisTemplate` 或 `ReactiveStringRedisTemplate` 时启用） |
-| `ateng.cloud.gateway.security.sa-token-redis-timeout` | `Duration` | `3s` | 仅存在 `ReactiveStringRedisTemplate` 回退为 `ReactiveGatewaySaTokenRedisDao` 时的单次操作超时上限 |
-| `ateng.cloud.gateway.security.strip-subprotocol-bearer` | `boolean` | `false` | 是否在 `GET + Upgrade: websocket` 握手阶段剥离 `Sec-WebSocket-Protocol` 中的 Bearer 令牌（Opt-in） |
+| `ateng.cloud.gateway.security.sa-token-redis-timeout` | `Duration` | `3s` | 异步卸载执行 Sa-Token 鉴权/会话查询及响应式 Redis 操作的单次超时上限 |
+| `ateng.cloud.gateway.security.strip-subprotocol-bearer` | `boolean` | `false` | 是否在 RFC 6455 WebSocket 握手阶段剥离 `Sec-WebSocket-Protocol` 中的 Bearer 令牌（Opt-in） |
 | `ateng.cloud.gateway.security.ws-ticket.enabled` | `boolean` | `false` | 是否启用 WebSocket 握手期 URL Query 一次性短票据原子消费与身份还原（Opt-in） |
 | `ateng.cloud.gateway.security.ws-ticket.param-names` | `List<String>` | `["ticket", "ws_ticket", "wsTicket"]` | 按顺序匹配提取握手短票据的 Query 参数名列表（同步纳入审计日志自动脱敏） |
 | `ateng.cloud.gateway.security.ws-ticket.strip-query-param` | `boolean` | `true` | 短票据核销成功后是否从转发下游 URI 中物理剥离命中的票据参数 |
 | `ateng.cloud.gateway.security.ws-ticket.redis-key-prefix` | `String` | `null` | 自定义 WS 短票据存储键前缀；为空时自动派生为 `&lt;saTokenName&gt;:temp-token:` |
+| `ateng.cloud.gateway.security.ws-ticket.include-paths` | `List<String>` | `[]` | 允许使用 WS 短票据换票的 AntPath 白名单（为空时对所有合法 WS 握手生效） |
+| `ateng.cloud.gateway.security.ws-ticket.allowed-origins` | `List<String>` | `[]` | WS 短票据握手防 CSWSH 跨站劫持允许的浏览器 `Origin` 白名单（核销前先行校验，非法直接 403 且不烧毁合法票据） |
+| `ateng.cloud.gateway.security.ws-ticket.allow-untyped-ticket-on-non-default-login-type` | `boolean` | `false` | 是否允许不含 `loginType` 的纯字符串短票据在非默认账号体系（如 `admin`）WS 路径核销（默认 `false` 防跨体系越权） |
 | `ateng.cloud.gateway.security-headers.enabled` | `boolean` | `true` | 是否启用 OWASP 等保三级安全响应头注入、CORS 去重与 `Access-Control-Expose-Headers` 合并 |
 | `ateng.cloud.gateway.security-headers.content-type-options` | `String` | `nosniff` | 防 MIME 类型嗅探 `X-Content-Type-Options` 标头值 |
 | `ateng.cloud.gateway.security-headers.frame-options` | `String` | `SAMEORIGIN` | 防点击劫持 `X-Frame-Options` 标头值 |
-| `ateng.cloud.gateway.security-headers.xss-protection` | `String` | `1; mode=block` | 浏览器 XSS 过滤阻断 `X-XSS-Protection` 标头值 |
+| `ateng.cloud.gateway.security-headers.xss-protection` | `String` | `0` | 现代 OWASP 基线 `X-XSS-Protection` 标头值（禁用废弃易触发侧信道的 XSS Auditor） |
 | `ateng.cloud.gateway.security-headers.hsts` | `String` | `max-age=31536000; includeSubDomains` | 强制安全传输 `Strict-Transport-Security` 标头值 |
+| `ateng.cloud.gateway.security-headers.hsts-https-only` | `boolean` | `true` | 遵循 RFC 6797 §7.2 仅在 HTTPS 安全连接（或可信反代 `X-Forwarded-Proto: https`）下发 HSTS |
 | `ateng.cloud.gateway.security-headers.referrer-policy` | `String` | `strict-origin-when-cross-origin` | 来源跳转策略 `Referrer-Policy` 标头值 |
+| `ateng.cloud.gateway.security-headers.content-security-policy` / `permissions-policy` | `String` | `null` | 可选现代内容安全策略 `Content-Security-Policy` 与浏览器权限策略 `Permissions-Policy` |
+| `ateng.cloud.gateway.security-headers.cross-origin-opener-policy` / `cross-origin-resource-policy` / `cross-origin-embedder-policy` | `String` | `null` | 可选现代跨源隔离响应头（`COOP`/`CORP`/`COEP`） |
+| `ateng.cloud.gateway.security-headers.remove-server-header` / `remove-powered-by-header` | `boolean` | `true` / `true` | 出站主动擦除 `Server` 与 `X-Powered-By` 服务端技术栈指纹头 |
 | `ateng.cloud.gateway.security-headers.sse-anti-buffering-enabled` | `boolean` | `true` | 是否为 `text/event-stream` 流式响应自动补全 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`（不覆盖下游显式设置） |
 | `ateng.cloud.gateway.dynamic-route.enabled` | `boolean` | `true` | 是否启用 Nacos 与主配置双轨动态路由热更监听 |
 | `ateng.cloud.gateway.dynamic-route.data-id` | `String` | `gateway-routes.json` | 独立动态路由配置在 Nacos 中的 Data ID |
 | `ateng.cloud.gateway.dynamic-route.group` | `String` | `DEFAULT_GROUP` | 独立动态路由配置在 Nacos 中的配置分组 Group |
 | `ateng.cloud.gateway.dynamic-route.timeout` | `Duration` | `5s` | 启动期从 Nacos 拉取初始动态路由定义的超时时限 |
+| `ateng.cloud.gateway.dynamic-route.allow-empty-routes` | `boolean` | `false` | 是否允许推送空数组 `[]` 清空已生效路由表（默认 `false` 防止运维误操作清空全网路由） |
+| `ateng.cloud.gateway.dynamic-route.max-content-size` | `DataSize` | `2MB` | 单次 Nacos 动态路由 JSON 报文最大允许体积上限 |
+| `ateng.cloud.gateway.dynamic-route.max-route-count` | `int` | `1000` | 单次动态路由表允许的最大路由条数上限 |
+| `ateng.cloud.gateway.dynamic-route.allowed-uri-schemes` | `List<String>` | `["lb", "http", "https", "ws", "wss", "forward", "no"]` | 动态路由目标 URI 允许的协议 Scheme 白名单（阻断 `file`/`gopher`/`ldap` 等 SSRF 协议） |
+| `ateng.cloud.gateway.dynamic-route.validate-factory-names` | `boolean` | `true` | 是否在动态路由刷新前校验声明的 Predicate / Filter 工厂在当前容器中真实存在 |
+| `ateng.cloud.gateway.dynamic-route.reject-raw-retry-filter` | `boolean` | `false` | 是否直接拒收使用原生 `Retry` 过滤器的动态路由（默认 `false` 记录高危 WARN；设为 `true` 强制改用 `AtengRetry`） |
 | `ateng.cloud.gateway.traffic.enabled` | `boolean` | `true` | 是否启用全链路流量染色标签解析与金丝雀灰度路由 |
 | `ateng.cloud.gateway.traffic.fallback-to-default` | `boolean` | `true` | 灰度实例全部下线时是否自动平滑降级调度至基线默认实例 |
-| `ateng.cloud.gateway.traffic.cache-ttl` | `Duration` | `3s` | 客户端负载均衡实例列表本地缓存 TTL（同时透传配置至 LoadBalancer） |
+| `ateng.cloud.gateway.traffic.cache-ttl` | `Duration` | `3s` | 客户端负载均衡实例列表本地缓存 TTL（父容器 BPP 自动对齐，尊重显式 `spring.cloud.loadbalancer.cache.ttl`） |
 | `ateng.cloud.gateway.traffic.zone` | `String` | `null` | 当前网关节点所属机房/可用区标识（非空时映射为 `spring.cloud.loadbalancer.zone` 实现同机房亲和） |
+| `ateng.cloud.gateway.traffic.allow-inbound-tag` | `boolean` | `true` | 是否允许从公网请求头/Query 读取入站染色标签（设为 `false` 仅允许内部 SPI 染色） |
+| `ateng.cloud.gateway.traffic.allowed-tags` | `List<String>` | `[]` | 允许放行的染色标签白名单（为空时不限白名单，仅执行安全字符集校验） |
+| `ateng.cloud.gateway.traffic.invalid-tag-policy` | `GatewayTrafficInvalidTagPolicy` | `STRIP` | 非法或未命中白名单标签的处理策略：`STRIP`（静默剥离走基线）或 `REJECT`（返回 400） |
 | `ateng.cloud.gateway.tenant.enabled` | `boolean` | `true` | 是否启用多租户入站解析与防越权跨越隔离过滤器 |
 | `ateng.cloud.gateway.tenant.allow-header` | `boolean` | `false` | 未登录开放/白名单请求是否允许读取入站 `X-Tenant-Id`（默认严格禁止，已登录态始终以令牌内 `tenantId` 为准） |
-| `ateng.cloud.gateway.tenant.allow-header-paths` | `List<String>` | `[]` | 仅对指定 Ant 路径白名单（基于 `rawPath` 区分大小写匹配）的未登录流量受控放行入站 `X-Tenant-Id`，与 `allow-header` 取并集且仅在 `tenant.enabled=true` 时联动免剥离；命中后强制校验格式与多值冲突 |
+| `ateng.cloud.gateway.tenant.allow-header-paths` | `List<String>` | `[]` | 仅对指定 Ant 路径白名单的未登录流量受控放行入站 `X-Tenant-Id`，与 `allow-header` 取并集且仅在 `tenant.enabled=true` 时联动免剥离；命中后强制校验格式与多值冲突 |
 | `ateng.cloud.gateway.tenant.header-name` | `String` | `X-Tenant-Id` | 向下游微服务传递多租户标识的 HTTP 标头名称 |
 | `ateng.cloud.gateway.tenant.allow-super-admin-switch` | `boolean` | `false` | 是否允许平台超级管理员通过请求头受控临时切换目标租户上下文（默认严格关闭） |
-| `ateng.cloud.gateway.tenant.platform-tenant-ids` | `List<String>` | `[]` | 允许执行跨租户切换的平台租户白名单（默认空集合不额外限制；非空时须同时命中平台租户与超管身份） |
-| `ateng.cloud.gateway.tenant.super-admin-roles` | `List<String>` | `["admin", "super_admin"]` | 判定为超级管理员的通用角色编码列表（建议生产按需收紧覆盖） |
+| `ateng.cloud.gateway.tenant.platform-tenant-ids` | `List<String>` | `[]` | 允许执行跨租户切换的平台租户白名单（非空时须同时命中平台租户与超管身份） |
+| `ateng.cloud.gateway.tenant.fail-closed-when-platform-tenants-empty` | `boolean` | `true` | 当开启超管切租户但 `platform-tenant-ids` 为空且未注册自定义 `GatewayTenantSwitchValidator` 时默认 Fail-Closed 拒绝切换 |
+| `ateng.cloud.gateway.tenant.switch-validate-timeout` | `Duration` | `3s` | 调用自定义响应式 `GatewayTenantSwitchValidator` SPI 的单次超时上限 |
+| `ateng.cloud.gateway.tenant.super-admin-roles` | `List<String>` | `["super_admin"]` | 判定为超级管理员的专属角色编码列表（收口移除宽泛 `admin` 降低误提权风险） |
 | `ateng.cloud.gateway.tenant.super-admin-permissions` | `List<String>` | `["*", "*:*:*"]` | 判定为超级管理员的通配权限编码列表 |
 | `ateng.cloud.gateway.sign.enabled` | `boolean` | `false` | 是否启用开放接口数字签名与防重放守卫 |
-| `ateng.cloud.gateway.sign.canonical-mode` | `GatewaySignCanonicalMode` | `LEGACY` | 待签串规范协议模式：`LEGACY`（兼容串）或 `STANDARD`（对齐 `ateng-boot-web` 的 6 行请求 + 3 行响应规范串） |
+| `ateng.cloud.gateway.sign.canonical-mode` | `GatewaySignCanonicalMode` | `LEGACY` | 待签串规范协议模式：`LEGACY`、`STANDARD`（6 行）或 `STANDARD_V2`（8 行含 `appId` + RFC 3986 Query，与 `ateng-boot-web` 字节级对齐） |
 | `ateng.cloud.gateway.sign.algorithm` | `GatewaySignAlgorithm` | `HMAC_SHA256` | 数字签名与验签算法套件：`HMAC_SHA256`、`RSA` 或国密 `SM2` |
-| `ateng.cloud.gateway.sign.sign-response` | `boolean` | `false` | 是否对出站正常响应计算 SHA-256 摘要并回写 `X-Signature`/`X-Timestamp`/`X-Nonce`（自动跳过 `HEAD`、`1xx`、`204`、`304`、流式与二进制下载响应） |
+| `ateng.cloud.gateway.sign.sign-response` | `boolean` | `false` | 是否对出站正常响应计算 SHA-256 摘要并回写 `X-Signature`/`X-Timestamp`/`X-Nonce`（转发前自动协商 `Accept-Encoding: identity`） |
 | `ateng.cloud.gateway.sign.sign-error-response` | `boolean` | `false` | 开启出站加签时，是否同时对 HTTP 状态码 `>= 400` 的错误响应执行加签 |
 | `ateng.cloud.gateway.sign.app-id` | `String` | `null` | 缺省应用标识（默认 `null`，未传 `X-App-Id` 直接返回 401；配置后当 `allow-default-app-id-fallback=true` 时缺头回退该值） |
 | `ateng.cloud.gateway.sign.allow-default-app-id-fallback` | `boolean` | `true` | 缺失应用标识头时是否允许回退至默认 `app-id`（严格模式设为 `false` 强制返回 401） |
-| `ateng.cloud.gateway.sign.body-enabled` | `boolean` | `false` | `LEGACY` 模式下是否对 POST/PUT/PATCH 请求体计算 SHA-256 摘要（`STANDARD` 模式默认自动计算写请求体摘要） |
-| `ateng.cloud.gateway.sign.max-body-size` | `DataSize` | `2MB` | 允许缓存并计算 SHA-256 摘要加签的最大请求/响应体容量 |
-| `ateng.cloud.gateway.sign.timestamp-threshold` | `Duration` | `5m` | 请求 `X-Timestamp` 允许的最大前后时钟偏差窗口 |
-| `ateng.cloud.gateway.sign.nonce-max-capacity` | `int` | `100000` | 内存滑动窗口 Nonce 防重放校验器最大容量上限（满载执行 `Fail-Closed` 拒绝新 Nonce，防 OOM） |
-| `ateng.cloud.gateway.sign.nonce-prefix` | `String` | `ateng:gateway:sign:nonce:` | 分布式 Redis Nonce 防重放缓存键前缀（按 `<prefix><appId>:<nonce>` 隔离存储） |
-| `ateng.cloud.gateway.sign.nonce-fail-open` | `boolean` | `false` | Redis 存储异常时是否降级放行至有界内存防重放；默认 `false` 严格 `Fail-Closed` 阻断返回 HTTP 503 |
+| `ateng.cloud.gateway.sign.body-enabled` | `boolean` | `false` | `LEGACY` 模式下是否对写请求及带体 `DELETE` 计算 SHA-256 摘要（`STANDARD`/`STANDARD_V2` 模式默认自动计算） |
+| `ateng.cloud.gateway.sign.max-body-size` | `DataSize` | `2MB` | 允许有界缓存并计算 SHA-256 摘要加签的最大请求/响应体容量（含无 `Content-Length` Chunked 流防护） |
+| `ateng.cloud.gateway.sign.timestamp-threshold` | `Duration` | `5m` | 请求 `X-Timestamp` 允许的最大过去时间偏差窗口 |
+| `ateng.cloud.gateway.sign.future-timestamp-skew` | `Duration` | `30s` | 请求 `X-Timestamp` 允许的最大未来时钟超前容忍窗口（防长期预签攻击） |
+| `ateng.cloud.gateway.sign.nonce-max-capacity` | `int` | `100000` | 单调时钟最小堆内存 Nonce 防重放校验器最大容量上限（满载 $O(1)$ 执行 `Fail-Closed` 拒绝，防 OOM） |
+| `ateng.cloud.gateway.sign.nonce-prefix` | `String` | `ateng:gateway:sign:nonce:` | 分布式 Redis Nonce 防重放缓存键前缀（按 `<prefix><appId>:<nonce>` 安全编码隔离存储） |
+| `ateng.cloud.gateway.sign.nonce-redis-timeout` | `Duration` | `3s` | 分布式 Redis Nonce 校验单次调用超时上限 |
+| `ateng.cloud.gateway.sign.nonce-fail-open` | `boolean` | `false` | Redis 存储异常或超时时是否降级放行；默认 `false` 严格 `Fail-Closed` 阻断返回 HTTP 503 |
+| `ateng.cloud.gateway.sign.async-verify-enabled` | `boolean` | `true` | 是否在 Netty EventLoop 上将高耗时 RSA/SM2 验签与回签卸载至 `boundedElastic` 线程池 |
 | `ateng.cloud.gateway.sign.secret-key` / `public-key` / `private-key` | `String` | `null` | 通用签名对称密钥 / 验签公钥 / 出站加签私钥（兼容算法专属键缺失兜底） |
 | `ateng.cloud.gateway.sign.rsa-public-key` / `rsa-private-key` / `sm2-public-key` / `sm2-private-key` | `String` | `null` | RSA 与国密 SM2 算法专属入站验签公钥与出站加签私钥 |
-| `ateng.cloud.gateway.sign.apps.<appId>.*` | `Map<String, SignAppProperties>` | `{}` | 多应用独立映射（支持密钥配置、`enabled`、`tenant-id`、`ip-whitelist`、`allowed-paths` 与 `trusted-headers`） |
+| `ateng.cloud.gateway.sign.apps.<appId>.*` | `Map<String, SignAppProperties>` | `{}` | 多应用独立映射（支持主/备双密钥平滑轮转 `secondary-secret-key`/`secondary-rsa-public-key`/`secondary-sm2-public-key`、有效期 `expire-at`、`enabled`、`tenant-id`、`ip-whitelist`、`allowed-paths` 与 `trusted-headers`） |
 | `ateng.cloud.gateway.sign.header-app-id` / `header-timestamp` / `header-nonce` / `header-signature` | `String` | `X-App-Id` / `X-Timestamp` / `X-Nonce` / `X-Signature` | 签名协议四个 HTTP 标头自定义名称 |
 | `ateng.cloud.gateway.sign.include-paths` | `List<String>` | `[]` | 需强制执行签名校验的路径匹配规则（支持 AntPath；为空则匹配除排除项外的全部请求） |
 | `ateng.cloud.gateway.sign.exclude-paths` | `List<String>` | `[]` | 签名校验排除放行路径列表（支持 AntPath） |
-| `ateng.cloud.gateway.sign.trusted-app-id-header` | `String` | `null` | 验签通过后向下游透传受信任应用标识的请求头名称（可选，如 `X-Sign-App-Id`） |
-| `ateng.cloud.gateway.sign.trusted-tenant-id-header` | `String` | `X-Tenant-Id` | 验签通过后向下游透传应用归属租户标识的请求头名称（仅在解析出非空租户时写入） |
+| `ateng.cloud.gateway.sign.trusted-app-id-header` | `String` | `null` | 验签通过后向下游透传受信任应用标识的请求头名称（禁止与 `header-app-id` 同名） |
+| `ateng.cloud.gateway.sign.trusted-tenant-id-header` | `String` | `X-Tenant-Id` | 验签通过后向下游透传应用归属租户标识的请求头名称（同步锁定 `ATTR_TENANT_LOCKED=true`） |
 | `ateng.cloud.gateway.sign.trusted-headers` | `List<String>` | `[]` | 需在边缘先剥离清洗、验签通过后再由上下文钩子受控注入的额外下游受信标头名列表 |
 | `ateng.cloud.gateway.crypto.enabled` | `boolean` | `false` | 是否启用边缘 API 混合加解密全局过滤器（`ORDER_CRYPTO = -95`，默认关闭零侵入） |
-| `ateng.cloud.gateway.crypto.algorithm` | `GatewayCryptoAlgorithm` | `RSA_AES_GCM` | 默认混合加解密算法套件：`RSA_AES_GCM` 或国密 `SM2_SM4_GCM`（可被请求头 `X-Encrypt-Alg` 覆盖） |
-| `ateng.cloud.gateway.crypto.response-key-mode` | `GatewayCryptoResponseKeyMode` | `CLIENT_PUBLIC_KEY` | 出站响应加密密钥模式：`CLIENT_PUBLIC_KEY`（静态客户端公钥）或 `REQUEST_SESSION_KEY`（SPA 复用请求会话密钥且不回传 `X-Encrypt-Key`） |
+| `ateng.cloud.gateway.crypto.algorithm` | `GatewayCryptoAlgorithm` | `RSA_AES_GCM` | 默认混合加解密算法套件：`RSA_AES_GCM` 或国密 `SM2_SM4_GCM` |
+| `ateng.cloud.gateway.crypto.allow-client-algorithm-override` | `boolean` | `false` | 是否允许客户端通过 `X-Encrypt-Alg` 请求头覆写服务端配置的算法套件（默认 `false` 防算法降级） |
+| `ateng.cloud.gateway.crypto.response-key-mode` | `GatewayCryptoResponseKeyMode` | `CLIENT_PUBLIC_KEY` | 出站响应加密密钥模式：`CLIENT_PUBLIC_KEY` 或 `REQUEST_SESSION_KEY`（SPA 会话密钥握手） |
 | `ateng.cloud.gateway.crypto.app-id` | `String` | `default` | 缺失 `X-App-Id` 时用于构造 AAD 与密钥查询的缺省应用标识 |
 | `ateng.cloud.gateway.crypto.active-key-id` | `String` | `v1` | 当前默认激活密钥版本号（响应头与未指定 `X-Key-Id` 时回退使用） |
 | `ateng.cloud.gateway.crypto.max-body-size` | `DataSize` | `2MB` | 单次加解密请求体与响应体最大允许内存容量阈值（超限返回 HTTP 413） |
-| `ateng.cloud.gateway.crypto.bind-aad` | `boolean` | `false` | 是否将 `appId\|keyId\|algorithm` 绑定写入 AEAD 关联认证数据（AAD）防跨应用/版本重放 |
+| `ateng.cloud.gateway.crypto.aad-mode` | `GatewayCryptoAadMode` | `NONE` | AEAD 关联认证数据绑定模式：`NONE`、`STANDARD`（`appId\|keyId\|algorithm`）或 `STRICT`（`v2:<len>:<val>;` 定长前缀绑定方向/方法/路径/应用/版本/算法） |
+| `ateng.cloud.gateway.crypto.bind-aad` | `boolean` | `false` | 兼容旧开关（置 `true` 且 `aad-mode=NONE` 时自动映射为 `STANDARD`） |
+| `ateng.cloud.gateway.crypto.hkdf-direction-key-enabled` | `boolean` | `false` | `REQUEST_SESSION_KEY` 模式下是否启用 HKDF-SHA256 / HKDF-SM3 派生独立请求/响应方向子密钥 |
 | `ateng.cloud.gateway.crypto.decrypt-enabled` / `encrypt-enabled` | `boolean` | `true` / `true` | 入站解密与出站加密独立方向开关 |
-| `ateng.cloud.gateway.crypto.required` | `boolean` | `true` | 是否强制要求入站报文携带有效加密载荷与信封标头（`false` 支持兼容双模灰度） |
+| `ateng.cloud.gateway.crypto.required` | `boolean` | `true` | 是否强制要求入站报文携带有效加密载荷与信封标头（`false` 时半残加密头仍强制 400） |
 | `ateng.cloud.gateway.crypto.encrypt-error` | `boolean` | `false` | 是否对 HTTP 状态码 `>= 400` 的异常响应执行加密（默认明文返回便于诊断） |
-| `ateng.cloud.gateway.crypto.strip-crypto-headers` | `boolean` | `true` | 入站处理完成后是否剥离 `X-Encrypt-Key`/`X-Encrypt-Iv`/`X-Key-Id`/`X-Encrypt-Alg` 再透传下游（严格保留 `X-App-Id`） |
+| `ateng.cloud.gateway.crypto.encrypt-empty-response` | `boolean` | `true` | 是否对空体可加密响应执行加密信封封装（置 `false` 兼容旧版空体直通） |
+| `ateng.cloud.gateway.crypto.strip-crypto-headers` | `boolean` | `true` | 入站处理完成后是否剥离 `X-Encrypt-Key`/`X-Encrypt-Iv`/`X-Key-Id`/`X-Encrypt-Alg` 再透传下游（保留 `X-App-Id`） |
+| `ateng.cloud.gateway.crypto.async-crypto-enabled` | `boolean` | `true` | 是否在 Netty EventLoop 上将 RSA/SM2 与软国密加解密 CPU 运算卸载至 `boundedElastic` |
 | `ateng.cloud.gateway.crypto.include-paths` / `exclude-paths` | `List<String>` | `[]` / `[]` | 加解密生效路径与排除路径列表（支持 AntPath） |
 | `ateng.cloud.gateway.crypto.decrypt-include-paths` / `encrypt-include-paths` | `List<String>` | `[]` / `[]` | 细粒度拆分仅需入站解密或仅需出站加密的路径匹配列表 |
-| `ateng.cloud.gateway.crypto.server-private-key` / `client-public-key` / `rsa-*` / `sm2-*` | `String` | `null` | 顶层默认服务端解密私钥与客户端加密公钥（未配置 `keys` 时生效） |
-| `ateng.cloud.gateway.crypto.keys.<keyId>.*` | `Map<String, CryptoKeyVersionProperties>` | `{}` | 多版本密钥轮转字典（单版本内 `enabled` 默认 `true`，支持按版本覆盖 `server-private-key`/`client-public-key`/`rsa-*`/`sm2-*`） |
+| `ateng.cloud.gateway.crypto.server-private-key` / `client-public-key` / `rsa-*` / `sm2-*` | `String` | `null` | 顶层默认服务端解密私钥与客户端加密公钥（未配置 `apps`/`keys` 时生效） |
+| `ateng.cloud.gateway.crypto.keys.<keyId>.*` | `Map<String, CryptoKeyVersionProperties>` | `{}` | 全局多版本密钥轮转字典（单版本内 `enabled` 默认 `true`） |
+| `ateng.cloud.gateway.crypto.apps.<appId>.*` | `Map<String, CryptoAppProperties>` | `{}` | 多应用强隔离密钥域（支持单应用 `enabled`、`active-key-id` 与独立 `keys.<keyId>.*`，杜绝跨应用串钥） |
 | `ateng.cloud.gateway.crypto.header-app-id` / `header-encrypt-key` / `header-encrypt-iv` / `header-key-id` / `header-encrypt-alg` | `String` | `X-App-Id` / `X-Encrypt-Key` / `X-Encrypt-Iv` / `X-Key-Id` / `X-Encrypt-Alg` | 边缘加解密五个 HTTP 信封标头自定义名称 |
-| `ateng.cloud.gateway.rate-limiter.enabled` | `boolean` | `true` | 是否启用分布式多维限流 `KeyResolver` 与 429 响应统一转译过滤器 |
+| `ateng.cloud.gateway.rate-limiter.enabled` | `boolean` | `true` | 是否启用分布式多维限流 `KeyResolver` 与 429/空键 403 响应统一转译过滤器 |
 | `ateng.cloud.gateway.rate-limiter.header-name` | `String` | `X-App-Key` | `headerKeyResolver` 优先读取的 HTTP 请求头名称 |
 | `ateng.cloud.gateway.rate-limiter.header-fallback-names` | `List<String>` | `[]` | 主请求头缺失时的备选候选请求头列表 |
-| `ateng.cloud.gateway.rate-limiter.header-include-path` | `boolean` | `false` | 请求头限流键是否追加请求路径（`false`: 仅 `Header`；`true`: `Header + ":" + Path`） |
+| `ateng.cloud.gateway.rate-limiter.header-include-path` | `boolean` | `false` | 请求头限流键是否追加归一化请求路径（`false`: 仅 `Header`；`true`: `Header + ":" + Path`） |
 | `ateng.cloud.gateway.rate-limiter.header-fallback-to-ip` | `boolean` | `true` | 缺失有效请求头时是否安全降级至客户端真实 IP 限流键 |
-| `ateng.cloud.gateway.openapi.enabled` | `boolean` | `true` | 是否启用 OpenAPI / Swagger 文档入口重写与多模安全守卫 |
+| `ateng.cloud.gateway.rate-limiter.normalize-api-path` | `boolean` | `true` | `apiKeyResolver` 是否自动将纯数字/UUID/长 Hex 动态路径段归一化为 `:id` 防 Redis 键爆炸 |
+| `ateng.cloud.gateway.rate-limiter.max-key-length` | `int` | `128` | 限流键最大允许长度（超长按前缀 + SHA-256 自动折叠，最小值 `16`） |
+| `ateng.cloud.gateway.rate-limiter.retry-after` | `Duration` | `1s` | 网关触发 HTTP 429 限流时自动写入的 `Retry-After` 等待时长（须至少 1s） |
+| `ateng.cloud.gateway.openapi.enabled` | `boolean` | `true` | 是否启用 OpenAPI / Swagger 文档入口重写与四模安全守卫 |
 | `ateng.cloud.gateway.openapi.path` | `String` | `/docs` | 聚合接口文档统一友好入口路径（访问时重定向至 `target-path`） |
 | `ateng.cloud.gateway.openapi.target-path` | `String` | `/swagger-ui.html` | 文档入口重定向的目标 UI 地址 |
-| `ateng.cloud.gateway.openapi.guard-mode` | `GuardMode` | `PUBLIC` | 文档安全模式：`DISABLED`（404 关闭）、`BASIC`（Basic 认证）、`SA_TOKEN`（登录权限）、`PUBLIC`（直访） |
+| `ateng.cloud.gateway.openapi.guard-mode` | `GuardMode` | `DISABLED` | 文档安全模式：**默认 `DISABLED`（生产零暴露 404 关闭）**，按需可切 `BASIC`、`SA_TOKEN`、`PUBLIC` |
+| `ateng.cloud.gateway.openapi.login-type` | `String` | `null` | `SA_TOKEN` 守卫模式下绑定的账号体系标识（为空时按路径映射或回退 `default-login-type`） |
+| `ateng.cloud.gateway.openapi.strip-basic-authorization-header` | `boolean` | `true` | `BASIC` 认证通过后是否物理剥离 `Authorization: Basic ...` 防凭据泄露至下游 |
 | `ateng.cloud.gateway.openapi.required-role` | `String` | `null` | `SA_TOKEN` 模式下要求持有的角色编码 |
 | `ateng.cloud.gateway.openapi.required-permission` | `String` | `null` | `SA_TOKEN` 模式下要求持有的权限编码 |
-| `ateng.cloud.gateway.openapi.basic-auth.username` | `String` | `admin` | `BASIC` 模式 HTTP Basic 认证默认用户名（生产务必通过环境变量覆写） |
-| `ateng.cloud.gateway.openapi.basic-auth.password` | `String` | `admin` | `BASIC` 模式 HTTP Basic 认证默认密码（生产务必通过环境变量覆写，严禁沿用弱默认） |
+| `ateng.cloud.gateway.openapi.basic-auth.username` / `password` | `String` | `null` / `null` | `BASIC` 模式 HTTP Basic 认证用户名与密码（`guard-mode=BASIC` 时启动期强校验必填，严禁内置弱默认密码） |
 | `ateng.cloud.gateway.access-log.enabled` | `boolean` | `false` | 是否启用无阻塞响应式 `[ACCESS]` 访问审计与慢请求告警 |
 | `ateng.cloud.gateway.access-log.slow-threshold` | `Duration` | `3s` | 触发 WARN 级慢请求日志打印的耗时阈值 |
 | `ateng.cloud.gateway.access-log.exclude-paths` | `List<String>` | `["/actuator/**", "/favicon.ico"]` | 跳过访问审计日志记录的 Ant 风格路径列表 |
 | `ateng.cloud.gateway.access-log.include-query` | `boolean` | `false` | 是否在访问日志中打印 URL Query 参数（自动触发脱敏与截断护栏） |
-| `ateng.cloud.gateway.access-log.mask-keys` | `List<String>` | `[]` | 除内置 16 类敏感词与自动收集的 Sa-Token / 多账号体系令牌名、WS 票据参数名外额外追加的 Query 脱敏参数名列表 |
-| `ateng.cloud.gateway.endpoint.enabled` | `boolean` | `true` | 是否注册网关全景运维诊断 Actuator 端点 (`GatewayPanoramaEndpoint`) |
+| `ateng.cloud.gateway.access-log.max-query-length` | `int` | `256` | 访问审计中 Query 字符串最大保留长度（超长保护代理对安全截断并追加 `...(truncated)`） |
+| `ateng.cloud.gateway.access-log.include-user-agent` | `boolean` | `false` | 是否在访问日志中附加经 CRLF 清洗与 128 字符截断的 `User-Agent` 摘要 |
+| `ateng.cloud.gateway.access-log.mask-keys` | `List<String>` | `[]` | 除内置敏感词、复合词根与自动收集的 Sa-Token / WS 票据参数名外额外追加的 Query 脱敏参数名列表 |
+| `ateng.cloud.gateway.metrics.enabled` | `boolean` | `true` | 是否向类路径中的 Micrometer `MeterRegistry` 注册低基数网关观测指标 |
+| `ateng.cloud.gateway.health.enabled` | `boolean` | `true` | 是否注册响应式 `GatewayHealthIndicator`（`/actuator/health` 暴露 `atengGateway` 组件） |
+| `ateng.cloud.gateway.health.down-on-route-degraded` | `boolean` | `false` | 动态路由刷新失败但旧快照仍保活时是否上报 `DOWN`（默认 `false` 保持 `UP + degraded=true` 防 K8s 误摘除） |
+| `ateng.cloud.gateway.endpoint.enabled` | `boolean` | `true` | 是否注册网关六维全景运维诊断 Actuator 端点 (`GatewayPanoramaEndpoint`) |
 | `ateng.cloud.gateway.endpoint.hyphenated-path` | `boolean` | `false` | 是否通过 Actuator 原生 `PathMapper` 将 `/actuator/atengGateway` 重映射为 `/actuator/ateng-gateway` |
 | `ateng.cloud.gateway.cors.enabled` | `boolean` | `true` | 是否启用动态路径级 CORS 来源校验 `WebFilter`（仅在存在自定义 Provider 或 `rules` 时激活） |
 | `ateng.cloud.gateway.cors.fail-closed-on-error` | `boolean` | `true` | 动态 CORS 解析器异常或超时时是否 Fail-Closed 阻断（`true` 返 `503`；`false` 告警退让，绝不放通 `*`） |
@@ -261,35 +325,36 @@
 
 ```mermaid
 flowchart TD
-    Client["公网客户端 / OpenAPI / SPA 调用方"] --> NettyCodec["Netty WebFlux 接收层 (2MB 硬限制 / 超限 413)"]
-    NettyCodec --> SecHeaders["GatewaySecurityHeadersFilter (-2147483648): 等保安全头、CORS 去重与 Expose 合并"]
-    SecHeaders --> PathGuard["GatewayPathValidationFilter (-2147483647): 目录穿越与空字节阻断 (400)"]
-    PathGuard --> TraceFilter["GatewayTraceFilter (-2147483646): W3C / X-Trace-Id 生成与 beforeCommit 单值归一"]
-    TraceFilter --> Sanitize["GatewayHeaderSanitizeFilter (-2147483645): 剥离伪造内部受信标头"]
-    Sanitize --> ClientIp["GatewayClientIpFilter (-2147483644): 右向可信跳数倒推真实 IP"]
-    ClientIp --> IpGuard["GatewayIpFilter (-2147483643): IP / CIDR 黑白名单 (403)"]
-    IpGuard --> OpenApi["OpenApiGuardFilter (-2147483642): /docs 四模接口文档守卫"]
+    Client["公网客户端 / OpenAPI / SPA / WS 调用方"] --> NettyCodec["Netty WebFlux 接收层 (2MB 护栏 / 连接池空闲驱逐 / 超限 413)"]
+    NettyCodec --> W0["WebFilter +0: GatewaySecurityHeadersFilter (OWASP 现代头 / HTTPS HSTS / 擦除指纹 / CORS 去重)"]
+    W0 --> W1["WebFilter +1: GatewayTraceFilter (OTel Span 协同 / 严格 W3C traceparent / 单值归一)"]
+    W1 --> W2["WebFilter +2: GatewayAccessLogFilter (全量 4xx/5xx/cancel 审计 / 脱敏截断 / Metrics)"]
+    W2 --> W3["WebFilter +3: GatewayPathValidationFilter (RFC 3986 规范化 / 防穿越与多层编码 400)"]
+    W3 --> W4["WebFilter +4: GatewayClientIpFilter (可信 CIDR 代理鉴权 / XFF 单值清洗)"]
+    W4 --> W5["WebFilter +5: GatewayIpFilter (Reactive/Sync IP-CIDR 黑白名单 403/503)"]
+    W5 --> W6["WebFilter +6: GatewayHeaderSanitizeFilter (剥离伪造内部受信标头 / 重注 X-Gateway-Caller)"]
+    W6 --> W7["WebFilter +7: GatewayDynamicCorsWebFilter (动态路径 CORS 预检 200 / 拒止 403/503)"]
+    W7 --> W8["WebFilter +8: OpenApiGuardFilter (/docs 默认 DISABLED 404 / BASIC / SA_TOKEN)"]
 
-    OpenApi --> DynamicCors["GatewayDynamicCorsWebFilter (-2147483641): 动态路径 CORS 预检(200)/拒止(403/503)或退让"]
-    DynamicCors --> SignGuard{"GatewaySignGuardFilter (-101): sign.enabled=true?"}
-    SignGuard -- "验签失败 / Nonce 重放 -> 401; Redis 异常 -> 503" --> Fail401A["Fail-Closed 返回 HTTP 401/503 Result"]
-    SignGuard -- "密文验签通过或跳过" --> SaToken["SaTokenGatewayFilter (-100): 集中鉴权并签发 Same-Token"]
+    W8 --> RouteMatch["Spring Cloud Gateway 路由匹配 (Nacos 同 ID 遮蔽主 YAML)"]
+    RouteMatch --> SignGuard{"GlobalFilter -101: GatewaySignGuardFilter (sign.enabled=true?)"}
+    SignGuard -- "验签失败/超时/重放 -> 401; 应用禁用过期 -> 403; Redis 故障 -> 503" --> FailSign["Fail-Closed Result JSON"]
+    SignGuard -- "密文验签通过 (先验后消 Nonce) 或跳过" --> SaToken["GlobalFilter -100: SaTokenGatewayFilter (多账号鉴权 / RFC 6455 WS 换票 / Same-Token)"]
 
-    SaToken --> CryptoGuard{"GatewayCryptoFilter (-95): crypto.enabled=true?"}
-    CryptoGuard -- "密钥版本禁用/Tag或AAD异常/缺握手头 -> 400; 超限 -> 413" --> Fail400C["Fail-Closed 返回 HTTP 400/413 Result"]
-    CryptoGuard -- "明文解密及会签上下文就绪或跳过" --> Tenant["GatewayTenantFilter (-90): 鉴权优先绑定多租户 X-Tenant-Id"]
+    SaToken --> CryptoGuard{"GlobalFilter -95: GatewayCryptoFilter (crypto.enabled=true?)"}
+    CryptoGuard -- "密钥/AAD/算法降级/半残头 -> 400; 超限 -> 413" --> FailCrypto["Fail-Closed Result JSON"]
+    CryptoGuard -- "解密完成 (STRICT AAD + HKDF + identity) 或流式/WS 放行" --> Tenant["GlobalFilter -90: GatewayTenantFilter (鉴权/签名锁定租户 / 受控超管切换)"]
 
-    Tenant --> TrafficTag["GatewayTrafficTagFilter (-80): TrafficTagResolver 决议 X-Traffic-Tag"]
-    TrafficTag --> RateLimit["GatewayRateLimitResponseFilter (-20): 429 释放原 Buffer 并转译 Result"]
+    Tenant --> TrafficTag["GlobalFilter -80: GatewayTrafficTagFilter (白名单 STRIP/REJECT + Reactor Context)"]
+    TrafficTag --> RateLimit["GlobalFilter -20: GatewayRateLimitResponseFilter (网关 429/空键 403 转译)"]
 
-    RateLimit --> LBChain["复合负载均衡责任链 (Discovery -> Caching 3s -> NonHttpDubboFilter -> Gray -> Zone -> NacosWarmup)"]
-    LBChain --> RetryGuard{"AtengRetryGatewayFilterFactory: GET/HEAD TCP 建连异常?"}
-    RetryGuard -- "是" --> RetryOnce["受控重试 1 次"]
-    RetryGuard -- "否 (写操作 / 5xx / 读超时)" --> ForwardDownstream["直接路由转发至下游微服务"]
+    RateLimit --> LBChain["复合负载均衡链 (Discovery -> Caching 3s -> NonHttpDubbo -> RoutableHealth -> Gray -> Zone -> NacosWarmup)"]
+    LBChain --> RetryGuard{"AtengRetryGatewayFilterFactory: GET/HEAD 建连异常?"}
+    RetryGuard -- "是 (记录失败实例避让)" --> RetryOnce["跨节点受控重试 1 次"]
+    RetryGuard -- "否 (写操作 / 5xx / 读超时 / retries=0)" --> ForwardDownstream["路由转发至下游微服务"]
     RetryOnce --> ForwardDownstream
 
-    ForwardDownstream --> AccessLog["GatewayAccessLogFilter (LOWEST): 脱敏 Query 审计与慢请求 WARN"]
-    ForwardDownstream -. "异常信号 (400/401/403/502/503/Sentinel)" .-> GlobalEx["GatewayGlobalExceptionHandler (-2): 统一脱敏 Result JSON"]
+    ForwardDownstream -. "异常信号 (NotFound 脱敏 / 401 / 403 / 502 / 503 / Sentinel / Resilience4j)" .-> GlobalEx["GatewayGlobalExceptionHandler (-2): 状态对齐 Result JSON + globalcors 兜底"]
 ```
 
 ---
@@ -526,7 +591,7 @@ public class GatewaySecurityGuardController {
 
 **③ 核心机制与微服务边界防御说明**：
 
-- **路径穿越 Fail-Fast 阻断**：`GatewayPathValidationFilter`（`HIGHEST_PRECEDENCE + 1`）先自动规范化 `///api///path` 为 `/api/path`，一旦在原始或一次 URL 解码后发现 `..`、`%2e%2e` 或 `\0` 空字节立即以 HTTP 400 Bad Request 拦截。
+- **路径穿越 Fail-Fast 阻断**：`GatewayPathValidationFilter`（`WebFilter` 层 `HIGHEST_PRECEDENCE + 3`）通过 `GatewayPathNormalizer` 执行 RFC 3986 单层规范化并自动折叠 `///api///path` 为 `/api/path`，一旦发现 `..`、单点段 `/./`、反斜杠、矩阵参数 `;`、多层编码 `%25xx`、`%2e`/`%2f` 或 `\0` 空字节立即以 HTTP 400 Bad Request 拦截，并将规范结果写入共享属性 `ATTR_NORMALIZED_PATH`。
 - **入站 `X-Trace-Id` 安全契约对齐与出站严格单值归一**：`GatewayTraceFilter` 对入站 `X-Trace-Id` 与 W3C `traceparent` 执行与下游微服务 `ateng-boot-web` `TraceFilter` 严格对齐的合法性校验（长度 `<= 64`、安全字符集 `[a-zA-Z0-9\-_.:]`），拦截超长、空白及 CRLF/头注入等非法值并自动重生成 32 位 UUID 覆写下游请求头；同时在响应提交前（`beforeCommit`）执行 `headers.set("X-Trace-Id", traceId)` 无条件单值覆盖，彻底根除网关与下游链路号断链以及双向回写导致的逗号叠加重复值（锚定单测 `GatewayTraceFilterTest` 与 `SampleGatewayHttpBoundaryE2EIntegrationTest`）。
 - **右向左可信跳数防 IP 欺诈**：恶意客户端常在请求头伪造 `X-Forwarded-For: 1.1.1.1`，经过 1 层可信 SLB 后变为 `1.1.1.1, 203.0.113.195`；`ClientIpResolver` 按 `trusted-proxy-count=1` 从右向左跳过代理节点精准提取真实的 `203.0.113.195`，供限流、日志审计与 `IpFilterProvider` 使用。
 
@@ -561,8 +626,11 @@ ateng:
         enabled: true
         content-type-options: nosniff
         frame-options: SAMEORIGIN
-        xss-protection: "1; mode=block"
+        xss-protection: "0" # 现代 OWASP 安全基线
         hsts: "max-age=31536000; includeSubDomains"
+        hsts-https-only: true # 仅 HTTPS 或可信反代 X-Forwarded-Proto: https 下发
+        remove-server-header: true
+        remove-powered-by-header: true
         referrer-policy: strict-origin-when-cross-origin
         sse-anti-buffering-enabled: true
 ```
@@ -1269,9 +1337,12 @@ void testGatewayPanoramaEndpointReturns200AndStructuredReport() {
   "grayLoadBalancer": { "enabled": true, "fallbackToDefault": true, "cacheTtl": "3s" },
   "edgeSecurity": { "enabled": true, "ipBlacklistCount": 2, "ipWhitelistCount": 0, "defaultLoginType": "login", "loginTypeMappingCount": 2, "wsTicketEnabled": false, "stripSubprotocolBearer": false, "wsMaxFramePayloadBytes": 524288, "excludePathsCount": 19, "anonymousOnlyPathsCount": 5, "overlappingExcludeAndAnonymousCount": 0, "dynamicCorsEnabled": false, "dynamicCorsProviderCount": 0, "protocolBoundaryWarnings": [] },
   "signGuard": { "enabled": true, "bodyEnabled": true, "timestampThreshold": "5m", "canonicalMode": "LEGACY", "algorithm": "HMAC_SHA256", "signResponse": false, "reactiveNonceMode": "IN_MEMORY" },
-  "cryptoGuard": { "enabled": false, "algorithm": "RSA_AES_GCM", "responseKeyMode": "CLIENT_PUBLIC_KEY", "activeKeyId": "v1", "keyVersionCount": 0, "bindAad": false, "required": true }
+  "cryptoGuard": { "enabled": false, "algorithm": "RSA_AES_GCM", "responseKeyMode": "CLIENT_PUBLIC_KEY", "activeKeyId": "v1", "keyVersionCount": 0, "bindAad": false, "required": true },
+  "observability": { "metricsEnabled": true, "meterRegistryBound": true, "governanceCounters": { "totalRequests": 12, "securityBlocked": 0, "rateLimited": 0 } }
 }
 ```
+
+> **健康检查联动**：同时提供纯内存无锁的 `GatewayHealthIndicator`（`/actuator/health` 暴露 `atengGateway` 组件）。当动态路由刷新失败但 Last-Known Good 快照仍兜底服务时，默认上报 `UP` + `degraded=true`（防止 K8s Readiness 探针误摘除全部健康实例）；如需强报警可配置 `ateng.cloud.gateway.health.down-on-route-degraded=true` 切为 `DOWN`。
 
 **③ 核心机制与微服务边界防御说明**：
 
@@ -1295,7 +1366,7 @@ void testGatewayPanoramaEndpointReturns200AndStructuredReport() {
 | 网关转发 `lb://<service>` 偶发命中 50051 端口或报 `404` / 协议异常 | 下游微服务同时使用相同应用名注册了 HTTP 实例与 Dubbo Triple 应用级实例（`register-mode=instance`） | 引入 `ateng-cloud-nacos` 并保持默认 `ateng.cloud.nacos.loadbalancer.exclude-non-http-dubbo-instances=true`，网关将在 `Gray` 层前自动剔除纯 Dubbo 实例 |
 | 修改 `gateway-routes.json` 后路由未生效或依然走旧路由 | 新推送 JSON 存在语法错误、重复 `routeId` 或非法 URI，`GatewayRouteValidator` 触发快照兜底保护 | 查看网关 `ERROR` 日志定位校验失败项并修正 JSON，修正推送前内存将继续安全维持上一份 Last-Known Good Snapshot |
 | 大文件上传请求或大报文加解密被熔断返回 HTTP 413 | 触发全局 `max-in-memory-size: 2MB`（或 `sign`/`crypto.max-body-size`）Netty 堆外内存硬护栏 | **严禁放宽网关内存限制做文件中转**，文件上传与下载统一走 `ateng-boot-storage` S3 预签名 URL 直传，流式通知切换为 SSE/二进制以触发直通绕过 |
-| 生产环境公网可直接打开 `/docs` 或 `/swagger-ui.html` | 上线未切换 `ateng.cloud.gateway.openapi.guard-mode`，沿用了开发期 `PUBLIC` 模式 | 生产配置中心强制锁定 `guard-mode: DISABLED`（一键 404 关闭）或 `SA_TOKEN` 管理员鉴权 |
+| 生产环境公网可直接打开 `/docs` 或 `/swagger-ui.html` | 上线显式配置了 `ateng.cloud.gateway.openapi.guard-mode=PUBLIC` | 生产环境保持默认安全态 `guard-mode: DISABLED`（一键 404 关闭）或切换为 `SA_TOKEN` / 强口令 `BASIC` 认证 |
 | WebSocket 推送大屏首帧时连接异常断开（超 `65536` 字节） | Spring Cloud Gateway / Reactor Netty 默认单帧上限仅为 `64KB` | 使用默认 `512KB` 或按业务快照体积上调 `ateng.cloud.gateway.websocket.max-frame-payload-length: 1MB`，同时确保下游服务端与客户端同步放大帧上限 |
 | 开启 `crypto.enabled=true` 后 WS 握手报 400 或端侧子协议承载 JWT 透传上游 | 非规范客户端使用 `POST` 发起升级被拦截，或未开启 `ws-ticket` / `strip-subprotocol-bearer` | 确保客户端严格使用 `GET` + `Upgrade: websocket`；按需开启 `security.ws-ticket.enabled=true` 与 `security.strip-subprotocol-bearer=true` |
 
@@ -1337,6 +1408,13 @@ ateng:
       max-in-memory-size: 2MB
       connect-timeout: 3s
       response-timeout: 10s
+      graceful-shutdown-enabled: true
+      shutdown-timeout: 30s
+      http-client-pool:
+        max-idle-time: 20s
+        max-life-time: 60s
+        eviction-interval: 10s
+        acquire-timeout: 5s
       websocket:
         max-frame-payload-length: 512KB
         proxy-ping: true
@@ -1344,19 +1422,15 @@ ateng:
         enabled: true
         path-validation-enabled: true
         header-sanitize-enabled: true
-        sanitize-headers:
-          - X-User-Id
-          - X-Tenant-Id
-          - X-Ignore-Tenant
-          - Same-Token
-          - SAME_TOKEN
-          - SA-SAME-TOKEN
-          - TX_XID
-          - X-Traffic-Lane
-          - X-Traffic-Rule
+        extra-sanitize-headers: []
+        inject-gateway-caller: true
         client-ip-enabled: true
         trusted-proxy-count: 1
+        trusted-proxy-cidrs: []
+        sanitize-forwarded-for: true
         ip-filter-enabled: true
+        ip-filter-timeout: 3s
+        ip-filter-fail-closed: true
         ip-blacklist:
           - "192.168.100.1"
           - "10.99.0.0/16"
@@ -1364,6 +1438,9 @@ ateng:
         trace-enabled: true
         sa-token-enabled: true
         same-token-enabled: true
+        same-token-fail-closed: true
+        same-token-cache-ttl: 10s
+        include-default-system-whitelist: true
         sa-token-redis-dao-enabled: true
         sa-token-redis-timeout: 3s
         default-login-type: login
@@ -1390,8 +1467,11 @@ ateng:
         enabled: true
         content-type-options: nosniff
         frame-options: SAMEORIGIN
-        xss-protection: "1; mode=block"
+        xss-protection: "0"
         hsts: "max-age=31536000; includeSubDomains"
+        hsts-https-only: true
+        remove-server-header: true
+        remove-powered-by-header: true
         referrer-policy: strict-origin-when-cross-origin
         sse-anti-buffering-enabled: true
       dynamic-route:
@@ -1399,11 +1479,19 @@ ateng:
         data-id: gateway-routes.json
         group: DEFAULT_GROUP
         timeout: 5s
+        allow-empty-routes: false
+        max-content-size: 2MB
+        max-route-count: 1000
+        validate-factory-names: true
+        reject-raw-retry-filter: false
       traffic:
         enabled: true
         fallback-to-default: true
         cache-ttl: 3s
         zone: zone-beijing-az1
+        allow-inbound-tag: true
+        allowed-tags: []
+        invalid-tag-policy: STRIP
       tenant:
         enabled: true
         allow-header: false
@@ -1411,11 +1499,13 @@ ateng:
         header-name: X-Tenant-Id
         allow-super-admin-switch: false
         platform-tenant-ids: []
-        super-admin-roles: ["admin", "super_admin"]
+        fail-closed-when-platform-tenants-empty: true
+        switch-validate-timeout: 3s
+        super-admin-roles: ["super_admin"]
         super-admin-permissions: ["*", "*:*:*"]
       sign:
         enabled: true
-        canonical-mode: STANDARD
+        canonical-mode: STANDARD_V2
         algorithm: RSA
         sign-response: true
         sign-error-response: false
@@ -1424,9 +1514,12 @@ ateng:
         body-enabled: true
         max-body-size: 2MB
         timestamp-threshold: 5m
+        future-timestamp-skew: 30s
         nonce-max-capacity: 100000
         nonce-prefix: "ateng:gateway:sign:nonce:"
+        nonce-redis-timeout: 3s
         nonce-fail-open: false
+        async-verify-enabled: true
         secret-key: ${GATEWAY_SIGN_SECRET:YOUR_HMAC_SIGN_SECRET}
         rsa-public-key: ${GATEWAY_SIGN_RSA_PUBLIC_KEY:YOUR_RSA_VERIFY_PUBLIC_KEY}
         rsa-private-key: ${GATEWAY_SIGN_RSA_PRIVATE_KEY:YOUR_RSA_SIGN_PRIVATE_KEY}
@@ -1455,16 +1548,21 @@ ateng:
       crypto:
         enabled: true
         algorithm: SM2_SM4_GCM
+        allow-client-algorithm-override: false
         response-key-mode: CLIENT_PUBLIC_KEY
         app-id: default
         active-key-id: v1
         max-body-size: 2MB
-        bind-aad: true
+        aad-mode: STRICT
+        bind-aad: false
+        hkdf-direction-key-enabled: false
         decrypt-enabled: true
         encrypt-enabled: true
         required: true
         encrypt-error: false
+        encrypt-empty-response: true
         strip-crypto-headers: true
+        async-crypto-enabled: true
         include-paths:
           - "/api/crypto/**"
         exclude-paths: []
@@ -1492,11 +1590,16 @@ ateng:
         header-fallback-names: []
         header-include-path: false
         header-fallback-to-ip: true
+        normalize-api-path: true
+        max-key-length: 128
+        retry-after: 1s
       openapi:
         enabled: true
         path: /docs
         target-path: /swagger-ui.html
         guard-mode: DISABLED
+        login-type:
+        strip-basic-authorization-header: true
         required-role:
         required-permission:
         basic-auth:
@@ -1509,9 +1612,16 @@ ateng:
           - "/actuator/**"
           - "/favicon.ico"
         include-query: true
+        max-query-length: 256
+        include-user-agent: false
         mask-keys:
           - customSecret
           - cvv
+      metrics:
+        enabled: true
+      health:
+        enabled: true
+        down-on-route-degraded: false
       endpoint:
         enabled: true
         hyphenated-path: false

@@ -30,7 +30,10 @@ public class AtengNacosLoadBalancerClientConfiguration {
     private static final Logger log = LoggerFactory.getLogger(AtengNacosLoadBalancerClientConfiguration.class);
 
     @Bean
-    @ConditionalOnMissingBean
+    @ConditionalOnMissingBean(type = {
+            "org.springframework.cloud.loadbalancer.core.ServiceInstanceListSupplier",
+            "io.github.atengk.cloud.gateway.autoconfigure.AtengGatewayAutoConfiguration"
+    })
     @ConditionalOnProperty(prefix = "ateng.cloud.nacos.loadbalancer", name = "client-supplier-enabled", havingValue = "true", matchIfMissing = true)
     public ServiceInstanceListSupplier nacosServiceInstanceListSupplier(
             ConfigurableApplicationContext context,

@@ -2,8 +2,10 @@ package io.github.atengk.cloud.gateway.ratelimit;
 
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
 import io.github.atengk.cloud.gateway.properties.AtengGatewayRateLimiterProperties;
+import io.github.atengk.cloud.gateway.util.GatewayPathNormalizer;
 import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
 import org.springframework.http.HttpHeaders;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
@@ -17,13 +19,14 @@ import java.util.Set;
 /**
  * 基于 HTTP 请求头维度的分布式限流键解析器
  *
- * <p>适用于开放平台按 {@code X-App-Key} / {@code X-App-Id} 等请求头对接入方实施隔离令牌桶限流：
- * <ul>
- *     <li><b>可配置目标请求头与备选链</b>：默认读取 {@code X-App-Key}，支持配置自定义主标头与候选备选标头列表；</li>
- *     <li><b>可选路径组合维度</b>：支持仅按 {@code Header} 值隔离或按 {@code Header + ":" + Path} 精细隔离热点接口；</li>
- *     <li><b>缺省安全回退 IP</b>：当请求未携带有效请求头时，默认安全降级为 {@link IpKeyResolver#resolveClientIp(ServerWebExchange)}，
- *     防止匿名流量绕过限流桶或产生碰撞（亦可关闭 {@code fallbackToIp} 返回空序列触发网关拒绝空键策略）。</li>
- * </ul>
+ * <p>核心加固特性：
+ * <ol>
+ *     <li><b>可信验签应用优先</b>：当候选标头包含 {@code X-App-Id} / {@code X-Sign-App-Id} 且上游签名过滤器已写入
+ *     {@link GatewayConstants#ATTR_SIGN_APP_ID} 时，优先采用已验签的权威应用标识；</li>
+ *     <li><b>RESTful 路径归一化与键安全清洗</b>：开启 {@code includePath} 时复用 {@link ApiKeyResolver#normalizePathForRateLimit}
+ *     并统一执行 {@code {}} 剥离与超长哈希折叠，杜绝 Redis Key 膨胀与 Cluster HashTag 槽倾斜；</li>
+ *     <li><b>缺省安全回退 IP</b>：未携带有效请求头时按配置安全降级至客户端真实 IP，或返回空序列触发网关拒绝空键策略。</li>
+ * </ol>
  * </p>
  *
  * @author Ateng
@@ -34,73 +37,56 @@ public class HeaderKeyResolver implements KeyResolver {
     private final List<String> candidateHeaders;
     private final boolean includePath;
     private final boolean fallbackToIp;
+    private final boolean normalizeApiPath;
+    private final int maxKeyLength;
 
-    /**
-     * 使用默认配置构建解析器（读取 {@code X-App-Key}，仅按请求头隔离，缺省回退真实 IP）
-     */
     public HeaderKeyResolver() {
-        this(GatewayConstants.X_APP_KEY, Collections.emptyList(), false, true);
+        this(GatewayConstants.X_APP_KEY, Collections.emptyList(), false, true, true, ApiKeyResolver.DEFAULT_MAX_KEY_LENGTH);
     }
 
-    /**
-     * 指定目标请求头构建解析器（仅按请求头隔离，缺省回退真实 IP）
-     *
-     * @param headerName 目标 HTTP 请求头名称
-     */
     public HeaderKeyResolver(String headerName) {
-        this(headerName, Collections.emptyList(), false, true);
+        this(headerName, Collections.emptyList(), false, true, true, ApiKeyResolver.DEFAULT_MAX_KEY_LENGTH);
     }
 
-    /**
-     * 指定目标请求头与路径组合开关构建解析器（缺省回退真实 IP）
-     *
-     * @param headerName  目标 HTTP 请求头名称
-     * @param includePath 是否组合请求路径（{@code Header + ":" + Path}）
-     */
     public HeaderKeyResolver(String headerName, boolean includePath) {
-        this(headerName, Collections.emptyList(), includePath, true);
+        this(headerName, Collections.emptyList(), includePath, true, true, ApiKeyResolver.DEFAULT_MAX_KEY_LENGTH);
     }
 
-    /**
-     * 指定目标请求头、路径组合开关与 IP 降级策略构建解析器
-     *
-     * @param headerName   目标 HTTP 请求头名称
-     * @param includePath  是否组合请求路径（{@code Header + ":" + Path}）
-     * @param fallbackToIp 缺失有效请求头时是否安全降级至客户端真实 IP
-     */
     public HeaderKeyResolver(String headerName, boolean includePath, boolean fallbackToIp) {
-        this(headerName, Collections.emptyList(), includePath, fallbackToIp);
+        this(headerName, Collections.emptyList(), includePath, fallbackToIp, true, ApiKeyResolver.DEFAULT_MAX_KEY_LENGTH);
     }
 
-    /**
-     * 基于网关限流配置属性构建解析器
-     *
-     * @param properties 网关限流配置属性（允许为空，空时使用默认值）
-     */
-    public HeaderKeyResolver(AtengGatewayRateLimiterProperties properties) {
+    public HeaderKeyResolver(@Nullable AtengGatewayRateLimiterProperties properties) {
         this(
                 properties != null ? properties.getHeaderName() : GatewayConstants.X_APP_KEY,
                 properties != null ? properties.getHeaderFallbackNames() : Collections.emptyList(),
                 properties != null && properties.isHeaderIncludePath(),
-                properties == null || properties.isHeaderFallbackToIp()
+                properties == null || properties.isHeaderFallbackToIp(),
+                properties == null || properties.isNormalizeApiPath(),
+                (properties != null && properties.getMaxKeyLength() > 0)
+                        ? properties.getMaxKeyLength()
+                        : ApiKeyResolver.DEFAULT_MAX_KEY_LENGTH
         );
     }
 
-    /**
-     * 完整构造器
-     *
-     * @param headerName          主目标请求头名称（空白时回退 {@code X-App-Key}）
-     * @param fallbackHeaderNames 备选候选请求头名称列表
-     * @param includePath         是否组合请求路径（{@code Header + ":" + Path}）
-     * @param fallbackToIp        缺失有效请求头时是否安全降级至客户端真实 IP
-     */
     public HeaderKeyResolver(String headerName,
                              List<String> fallbackHeaderNames,
                              boolean includePath,
                              boolean fallbackToIp) {
+        this(headerName, fallbackHeaderNames, includePath, fallbackToIp, true, ApiKeyResolver.DEFAULT_MAX_KEY_LENGTH);
+    }
+
+    public HeaderKeyResolver(String headerName,
+                             List<String> fallbackHeaderNames,
+                             boolean includePath,
+                             boolean fallbackToIp,
+                             boolean normalizeApiPath,
+                             int maxKeyLength) {
         this.candidateHeaders = normalizeCandidateHeaders(headerName, fallbackHeaderNames);
         this.includePath = includePath;
         this.fallbackToIp = fallbackToIp;
+        this.normalizeApiPath = normalizeApiPath;
+        this.maxKeyLength = maxKeyLength > 16 ? maxKeyLength : ApiKeyResolver.DEFAULT_MAX_KEY_LENGTH;
     }
 
     @Override
@@ -109,16 +95,16 @@ public class HeaderKeyResolver implements KeyResolver {
             return fallbackToIp ? Mono.just(IpKeyResolver.resolveClientIp(null)) : Mono.empty();
         }
 
-        String headerValue = extractHeaderValue(exchange.getRequest().getHeaders());
+        String headerValue = extractHeaderValue(exchange);
         if (StringUtils.hasText(headerValue)) {
             if (!includePath) {
-                return Mono.just(headerValue);
+                return Mono.just(ApiKeyResolver.sanitizeRateLimitKey(headerValue, maxKeyLength));
             }
-            String path = exchange.getRequest().getURI().getPath();
-            if (!StringUtils.hasText(path)) {
-                path = "/";
+            String path = GatewayPathNormalizer.resolveNormalizedPath(exchange);
+            if (normalizeApiPath) {
+                path = ApiKeyResolver.normalizePathForRateLimit(path);
             }
-            return Mono.just(headerValue + ":" + path);
+            return Mono.just(ApiKeyResolver.sanitizeRateLimitKey(headerValue + ":" + path, maxKeyLength));
         }
 
         if (fallbackToIp) {
@@ -127,11 +113,20 @@ public class HeaderKeyResolver implements KeyResolver {
         return Mono.empty();
     }
 
-    private String extractHeaderValue(HttpHeaders headers) {
+    @Nullable
+    private String extractHeaderValue(ServerWebExchange exchange) {
+        HttpHeaders headers = exchange.getRequest().getHeaders();
         if (headers == null || candidateHeaders.isEmpty()) {
             return null;
         }
+        String verifiedSignAppId = exchange.getAttribute(GatewayConstants.ATTR_SIGN_APP_ID);
         for (String headerName : candidateHeaders) {
+            // 若命中签名应用标识标头且验签阶段已产出权威应用 ID，则优先采信已验证身份
+            if (StringUtils.hasText(verifiedSignAppId)
+                    && (GatewayConstants.X_APP_ID.equalsIgnoreCase(headerName)
+                    || GatewayConstants.X_SIGN_APP_ID.equalsIgnoreCase(headerName))) {
+                return verifiedSignAppId.trim();
+            }
             String value = headers.getFirst(headerName);
             if (StringUtils.hasText(value)) {
                 return value.trim();

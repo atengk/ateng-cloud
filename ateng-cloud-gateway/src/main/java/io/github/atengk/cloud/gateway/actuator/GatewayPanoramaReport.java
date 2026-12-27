@@ -1,15 +1,18 @@
 package io.github.atengk.cloud.gateway.actuator;
 
 import java.io.Serializable;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 响应式 API 网关全景健康与运维诊断结构化报告对象
  *
- * <p>微服务专属架构铁律落地：
+ * <p>核心契约：
  * <ul>
- *     <li><b>五维只读聚合</b>：聚合动态双轨路由、金丝雀灰度负载均衡、零信任边缘安全、开放接口签名防卫与边缘报文混合加解密；</li>
- *     <li><b>零泄漏机密脱敏</b>：IP 黑白名单、敏感标头与密钥版本仅输出规则/版本计数，绝不向外暴露内部 CIDR 拓扑与非对称私公钥；</li>
+ *     <li><b>六维只读聚合</b>：聚合动态双轨路由、金丝雀灰度负载均衡、零信任边缘安全、开放接口签名防卫、
+ *     边缘报文混合加解密与运行时可观测计数快照；</li>
+ *     <li><b>零泄漏机密脱敏</b>：IP 黑白名单、敏感标头与密钥版本仅输出规则/版本计数，异常详情统一清洗截断；</li>
  *     <li><b>非阻塞无锁快照</b>：指标 100% 提取自内存原子快照，微秒级极速响应，零外部网络 IO 阻塞。</li>
  * </ul>
  * </p>
@@ -25,7 +28,8 @@ public record GatewayPanoramaReport(
         GrayLoadBalancerReport grayLoadBalancer,
         EdgeSecurityReport edgeSecurity,
         SignGuardReport signGuard,
-        CryptoGuardReport cryptoGuard
+        CryptoGuardReport cryptoGuard,
+        ObservabilityReport observability
 ) implements Serializable {
 
     public GatewayPanoramaReport(
@@ -38,7 +42,22 @@ public record GatewayPanoramaReport(
             SignGuardReport signGuard
     ) {
         this(status, gatewayId, timestamp, dynamicRoute, grayLoadBalancer, edgeSecurity, signGuard,
-                new CryptoGuardReport(false, "RSA_AES_GCM", "CLIENT_PUBLIC_KEY", "v1", 0, false, true, 0, 0));
+                new CryptoGuardReport(false, "RSA_AES_GCM", "CLIENT_PUBLIC_KEY", "v1", 0, false, true, 0, 0),
+                ObservabilityReport.EMPTY);
+    }
+
+    public GatewayPanoramaReport(
+            String status,
+            String gatewayId,
+            long timestamp,
+            DynamicRouteReport dynamicRoute,
+            GrayLoadBalancerReport grayLoadBalancer,
+            EdgeSecurityReport edgeSecurity,
+            SignGuardReport signGuard,
+            CryptoGuardReport cryptoGuard
+    ) {
+        this(status, gatewayId, timestamp, dynamicRoute, grayLoadBalancer, edgeSecurity, signGuard,
+                cryptoGuard, ObservabilityReport.EMPTY);
     }
 
     /**
@@ -221,4 +240,25 @@ public record GatewayPanoramaReport(
             int includePathsCount,
             int excludePathsCount
     ) implements Serializable {}
+
+    /**
+     * 网关运行时可观测性与治理事件计数诊断数据
+     */
+    public record ObservabilityReport(
+            boolean meterRegistryBound,
+            String openApiGuardMode,
+            String saTokenDaoMode,
+            int effectiveSanitizeHeadersCount,
+            Map<String, Long> governanceCounters
+    ) implements Serializable {
+
+        public static final ObservabilityReport EMPTY = new ObservabilityReport(
+                false, "DISABLED", "DEFAULT", 0, Collections.emptyMap());
+
+        public ObservabilityReport {
+            governanceCounters = (governanceCounters == null || governanceCounters.isEmpty())
+                    ? Collections.emptyMap()
+                    : Collections.unmodifiableMap(governanceCounters);
+        }
+    }
 }

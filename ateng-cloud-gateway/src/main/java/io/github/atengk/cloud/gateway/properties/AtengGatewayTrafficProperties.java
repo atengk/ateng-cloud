@@ -1,6 +1,10 @@
 package io.github.atengk.cloud.gateway.properties;
 
+import io.github.atengk.cloud.gateway.traffic.enums.GatewayTrafficInvalidTagPolicy;
+
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 网关流量染色与金丝雀灰度配置属性
@@ -29,6 +33,22 @@ public class AtengGatewayTrafficProperties {
      * 当前网关节点归属的可用区 (Zone/Region)，用于同机房就近亲和路由
      */
     private String zone;
+
+    /**
+     * 是否允许直接接受公网入站请求头 {@code X-Traffic-Tag} 与查询参数 {@code traffic_tag}（默认 true 保持向后兼容；
+     * 生产严控零信任场景设为 false，由边缘清洗直接剥离外部染色标头，仅允许服务端自定义 {@code TrafficTagResolver} 动态染色）
+     */
+    private boolean allowInboundTag = true;
+
+    /**
+     * 允许放行的入站流量染色标签白名单（空集合表示放行所有满足 {@code [A-Za-z0-9._-]{1,64}} 的合法标签；非空时仅放行白名单标签）
+     */
+    private List<String> allowedTags = new ArrayList<>();
+
+    /**
+     * 当入站染色标签包含非法字符、超长或未命中 {@link #allowedTags} 时的处置策略（默认 STRIP 剥离降级基线；可选 REJECT 返回 HTTP 400）
+     */
+    private GatewayTrafficInvalidTagPolicy invalidTagPolicy = GatewayTrafficInvalidTagPolicy.STRIP;
 
     public boolean isEnabled() {
         return enabled;
@@ -60,5 +80,29 @@ public class AtengGatewayTrafficProperties {
 
     public void setZone(String zone) {
         this.zone = zone;
+    }
+
+    public boolean isAllowInboundTag() {
+        return allowInboundTag;
+    }
+
+    public void setAllowInboundTag(boolean allowInboundTag) {
+        this.allowInboundTag = allowInboundTag;
+    }
+
+    public List<String> getAllowedTags() {
+        return allowedTags;
+    }
+
+    public void setAllowedTags(List<String> allowedTags) {
+        this.allowedTags = allowedTags != null ? allowedTags : new ArrayList<>();
+    }
+
+    public GatewayTrafficInvalidTagPolicy getInvalidTagPolicy() {
+        return invalidTagPolicy;
+    }
+
+    public void setInvalidTagPolicy(GatewayTrafficInvalidTagPolicy invalidTagPolicy) {
+        this.invalidTagPolicy = invalidTagPolicy != null ? invalidTagPolicy : GatewayTrafficInvalidTagPolicy.STRIP;
     }
 }

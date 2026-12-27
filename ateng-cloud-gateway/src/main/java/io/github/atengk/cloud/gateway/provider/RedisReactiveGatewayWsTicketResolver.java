@@ -61,17 +61,19 @@ public class RedisReactiveGatewayWsTicketResolver implements ReactiveGatewayWsTi
             return Mono.empty();
         }
         boolean compositeEnabled = securityProperties.isCompositeLoginIdEnabled();
+        String compositeDelimiter = securityProperties.getCompositeLoginIdDelimiter();
 
         return redisTemplate.execute(CONSUME_SCRIPT, Collections.singletonList(storeKey), Collections.emptyList())
                 .next()
                 .timeout(GatewayWsTicketSupport.resolveOperationTimeout(securityProperties))
                 .flatMap(rawStored -> {
                     GatewayWsTicketPrincipal principal = GatewayWsTicketSupport.parseRawPayload(
-                            rawStored, objectMapper, compositeEnabled);
+                            rawStored, objectMapper, compositeEnabled, compositeDelimiter);
                     return principal != null ? Mono.just(principal) : Mono.empty();
                 })
                 .onErrorMap(ex -> !(ex instanceof BusinessException), ex -> {
-                    log.error("[GatewayWsTicket] 响应式 Redis 原子核销 WS 短票据异常: key={}", storeKey, ex);
+                    log.error("[GatewayWsTicket] 响应式 Redis 原子核销 WS 短票据异常: key={}",
+                            GatewayWsTicketSupport.maskStoreKey(storeKey), ex);
                     return new BusinessException(CommonResultCode.SERVICE_UNAVAILABLE, "票据校验存储服务暂不可用", ex);
                 });
     }

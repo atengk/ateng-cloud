@@ -1,77 +1,84 @@
 package io.github.atengk.cloud.gateway.filter;
 
 import io.github.atengk.cloud.gateway.constant.GatewayConstants;
+import io.github.atengk.cloud.gateway.metrics.GatewayMetricsManager;
+import io.github.atengk.cloud.gateway.util.GatewayPathNormalizer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.cloud.gateway.filter.GatewayFilterChain;
-import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.core.Ordered;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
+import org.springframework.web.server.WebFilter;
+import org.springframework.web.server.WebFilterChain;
 import reactor.core.publisher.Mono;
 
 import java.net.URI;
-import java.net.URLDecoder;
-import java.nio.charset.StandardCharsets;
-import java.util.Locale;
 
 /**
- * URI 规范化与目录穿越防卫全局过滤器
+ * URI 规范化与目录穿越防卫边缘 WebFilter
  *
- * <p>置于网关南北向入站管道最前沿（{@link Ordered#HIGHEST_PRECEDENCE}），自动折叠规范化连续多斜杠（{@code ///} $\to$ {@code /}）；
- * 凡原始路径或 URL 解码后包含目录穿越特征（{@code ..}、{@code %2e%2e}）或空字节（{@code \0}、{@code %00}）的非法越权探测，
- * 立即以 HTTP 400 Bad Request 快速熔断，坚决阻断向内部微服务转发。</p>
+ * <p>升阶至 {@link WebFilter} 边缘准入最前沿（{@link GatewayConstants#ORDER_PATH_VALIDATION}，先于动态 CORS、
+ * OpenAPI 守卫、Sa-Token 防火墙与路由匹配执行）：
+ * <ol>
+ *     <li>依托 {@link GatewayPathNormalizer} 阻断目录穿越（{@code ..} / {@code /./} / {@code %2e}）、反斜杠（{@code \} / {@code %5c}）、
+ *     编码斜杠（{@code %2f}）、矩阵参数（{@code ;} / {@code %3b}）、空字节（{@code \0} / {@code %00}）、ASCII 控制字符与多层重复编码；</li>
+ *     <li>将合法单层 UTF-8 解码并折叠连续斜杠后的规范路径写入 {@link GatewayConstants#ATTR_NORMALIZED_PATH}，
+ *     供全链路鉴权/多账号/OpenAPI/CORS/签名/加解密统一匹配，彻底封堵百分号编码绕过；</li>
+ *     <li>同步折叠原始请求中的连续斜杠（{@code ///} → {@code /}）。</li>
+ * </ol>
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-28
  */
-public class GatewayPathValidationFilter implements GlobalFilter, Ordered {
+public class GatewayPathValidationFilter implements WebFilter, Ordered {
 
     private static final Logger log = LoggerFactory.getLogger(GatewayPathValidationFilter.class);
 
+    @Nullable
+    private final GatewayMetricsManager metricsManager;
+
+    public GatewayPathValidationFilter() {
+        this(null);
+    }
+
+    public GatewayPathValidationFilter(@Nullable GatewayMetricsManager metricsManager) {
+        this.metricsManager = metricsManager;
+    }
+
     @Override
-    public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
+    public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
         ServerHttpRequest request = exchange.getRequest();
         URI uri = request.getURI();
         String rawPath = uri.getRawPath();
 
         if (!StringUtils.hasText(rawPath)) {
+            exchange.getAttributes().put(GatewayConstants.ATTR_NORMALIZED_PATH, "/");
             return chain.filter(exchange);
         }
 
-        // 1. 快速排查原始路径是否含有目录穿越特征或空字节
-        if (containsTraversalOrIllegalChars(rawPath)) {
-            log.warn("网关边缘防卫：检测到路径穿越或畸形字符探测，已阻断请求: URI=[{}]", rawPath);
-            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "非法请求路径：检测到目录穿越或畸形字符"));
+        // 1. 执行统一路径安全校验并产出规范路径
+        String normalizedDecodedPath;
+        try {
+            normalizedDecodedPath = GatewayPathNormalizer.normalizeOrThrow(rawPath);
+        } catch (ResponseStatusException ex) {
+            log.warn("网关边缘防卫：检测到非法路径或编码绕过探测，已熔断请求: URI=[{}], reason=[{}]",
+                    GatewayPathNormalizer.sanitizeForLog(rawPath, 256), ex.getReason());
+            recordBlocked();
+            return Mono.error(ex);
         }
 
-        // 2. 深入多层 URL 解码探测隐藏的编码绕过注入 (如 %2e%2e、%252e%252e)
-        String currentPath = rawPath;
-        for (int i = 0; i < 2; i++) {
-            try {
-                String decoded = URLDecoder.decode(currentPath, StandardCharsets.UTF_8);
-                if (containsTraversalOrIllegalChars(decoded)) {
-                    log.warn("网关边缘防卫：检测到编码绕过的路径穿越探测，已阻断请求: Decoded=[{}]", decoded);
-                    return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "非法请求路径：检测到目录穿越或畸形字符"));
-                }
-                if (decoded.equals(currentPath)) {
-                    break;
-                }
-                currentPath = decoded;
-            } catch (IllegalArgumentException e) {
-                log.warn("网关边缘防卫：请求路径 URL 解码异常，疑似畸形报文: path=[{}]", currentPath);
-                return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "非法请求路径：URL 编码格式无效"));
-            }
-        }
+        // 2. 缓存规范化解码路径，供下游 WebFilter / GlobalFilter 安全规则匹配共享
+        exchange.getAttributes().put(GatewayConstants.ATTR_NORMALIZED_PATH, normalizedDecodedPath);
 
-        // 3. 规范化连续多斜杠 (/// -> /)
-        String normalizedPath = rawPath.replaceAll("/{2,}", "/");
-        if (!rawPath.equals(normalizedPath)) {
+        // 3. 折叠原始路径中的连续多斜杠 (/// -> /)
+        String collapsedRawPath = GatewayPathNormalizer.collapseSlashes(rawPath);
+        if (!rawPath.equals(collapsedRawPath)) {
             ServerHttpRequest mutatedRequest = request.mutate()
-                    .path(normalizedPath)
+                    .path(collapsedRawPath)
                     .build();
             return chain.filter(exchange.mutate().request(mutatedRequest).build());
         }
@@ -79,32 +86,11 @@ public class GatewayPathValidationFilter implements GlobalFilter, Ordered {
         return chain.filter(exchange);
     }
 
-    /**
-     * 判断路径字符串是否包含路径穿越特征或空字节
-     */
-    private boolean containsTraversalOrIllegalChars(String path) {
-        if (path == null) {
-            return false;
+    private void recordBlocked() {
+        GatewayMetricsManager manager = metricsManager != null ? metricsManager : GatewayMetricsManager.getActiveInstance();
+        if (manager != null) {
+            manager.recordSecurityBlocked("path", 400);
         }
-
-        String lower = path.toLowerCase(Locale.ROOT);
-
-        // 空字节探测 (\0 或 %00)
-        if (path.indexOf('\0') >= 0 || lower.contains("%00")) {
-            return true;
-        }
-
-        // 十六进制编码点号 (%2e%2e, %2e., .%2e)
-        if (lower.contains("%2e%2e") || lower.contains("%2e.") || lower.contains(".%2e")) {
-            return true;
-        }
-
-        // 标准双点号目录穿越 (..)
-        if (lower.contains("..")) {
-            return true;
-        }
-
-        return false;
     }
 
     @Override

@@ -7,25 +7,34 @@ import io.github.atengk.cloud.gateway.sign.model.GatewaySignApp;
 import io.github.atengk.cloud.gateway.spi.GatewaySignKeyProvider;
 import io.github.atengk.cloud.gateway.spi.SignSecretProvider;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import java.time.Duration;
 import java.util.Map;
 
 /**
  * 基于配置属性与旧版 {@link SignSecretProvider} 桥接的响应式签名密钥提供者默认实现
  *
- * <p>优先从 {@code ateng.cloud.gateway.sign.apps.<appId>.*} 解析独立应用密钥，
- * 单应用配置场景或出站共享私钥可平滑回退至顶层属性；回退调用同步 {@link SignSecretProvider} SPI 时
- * 自动卸载至有界弹性调度器，严守 Netty EventLoop 零阻塞红线。</p>
+ * <p>核心加固特性：
+ * <ul>
+ *     <li>优先从 {@code ateng.cloud.gateway.sign.apps.<appId>.*} 解析独立应用密钥、平滑轮转备选密钥（{@code secondary*}）与有效期（{@code expireAt}）；</li>
+ *     <li>旧版 {@link #getPublicKey(String)} / {@link #getPrivateKey(String)} 自动感知配置的默认算法，优先读取算法专属密钥再回退通用字段；</li>
+ *     <li>对内置无锁内存 {@link InMemorySignSecretProvider} 零线程切换直查，对自定义同步阻塞 {@link SignSecretProvider} 自动卸载至有界弹性调度器并施加超时保护。</li>
+ * </ul>
+ * </p>
  *
  * @author Ateng
  * @since 2026-11-27
  */
 public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider {
 
+    private static final Duration LEGACY_SECRET_TIMEOUT = Duration.ofSeconds(3);
+
     private final AtengGatewaySignProperties properties;
+    @Nullable
     private final SignSecretProvider legacySecretProvider;
 
     public PropertiesGatewaySignKeyProvider(AtengGatewaySignProperties properties) {
@@ -38,7 +47,7 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
     }
 
     public PropertiesGatewaySignKeyProvider(AtengGatewaySignProperties properties,
-                                            SignSecretProvider legacySecretProvider) {
+                                            @Nullable SignSecretProvider legacySecretProvider) {
         this.properties = properties != null ? properties : new AtengGatewaySignProperties();
         this.legacySecretProvider = legacySecretProvider;
     }
@@ -56,19 +65,24 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
         if (legacySecretProvider == null) {
             return Mono.empty();
         }
+        // 内置 InMemorySignSecretProvider 为无锁 ConcurrentHashMap 直查，避免未知 appId 洪泛空耗 boundedElastic 线程
+        if (legacySecretProvider instanceof InMemorySignSecretProvider) {
+            return Mono.justOrEmpty(trimOrNull(legacySecretProvider.getSecret(normalizedAppId)));
+        }
         return Mono.fromCallable(() -> trimOrNull(legacySecretProvider.getSecret(normalizedAppId)))
                 .subscribeOn(Schedulers.boundedElastic())
+                .timeout(LEGACY_SECRET_TIMEOUT)
                 .filter(StringUtils::hasText);
     }
 
     @Override
     public Mono<String> getPublicKey(String appId) {
-        return Mono.justOrEmpty(resolveAsymmetricKeySync(appId, null, false));
+        return Mono.justOrEmpty(resolveAsymmetricKeySync(appId, properties.getAlgorithm(), false));
     }
 
     @Override
     public Mono<String> getPrivateKey(String appId) {
-        return Mono.justOrEmpty(resolveAsymmetricKeySync(appId, null, true));
+        return Mono.justOrEmpty(resolveAsymmetricKeySync(appId, properties.getAlgorithm(), true));
     }
 
     @Override
@@ -104,20 +118,23 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
             if (!appProps.isEnabled()) {
                 return Mono.just(GatewaySignApp.builder(normalizedAppId)
                         .enabled(false)
+                        .expireAt(appProps.getExpireAt())
                         .tenantId(appProps.getTenantId())
                         .ipWhitelist(appProps.getIpWhitelist())
                         .allowedPaths(appProps.getAllowedPaths())
                         .trustedHeaders(appProps.getTrustedHeaders())
                         .build());
             }
+            String secondaryVerifyKey = resolveSecondaryVerifyKey(appProps, algorithm);
             if (algorithm == GatewaySignAlgorithm.HMAC_SHA256) {
                 return getSecretKey(normalizedAppId)
-                        .map(secret -> buildEnabledApp(normalizedAppId, secret, secret, appProps))
-                        .switchIfEmpty(Mono.fromSupplier(() -> buildEnabledApp(normalizedAppId, null, null, appProps)));
+                        .map(secret -> buildEnabledApp(normalizedAppId, secret, secondaryVerifyKey, secret, appProps))
+                        .switchIfEmpty(Mono.fromSupplier(() ->
+                                buildEnabledApp(normalizedAppId, null, secondaryVerifyKey, null, appProps)));
             }
             String verifyKey = resolveAsymmetricKeySync(normalizedAppId, algorithm, false);
             String signKey = resolveAsymmetricKeySync(normalizedAppId, algorithm, true);
-            return Mono.just(buildEnabledApp(normalizedAppId, verifyKey, signKey, appProps));
+            return Mono.just(buildEnabledApp(normalizedAppId, verifyKey, secondaryVerifyKey, signKey, appProps));
         }
 
         return getVerifyKey(normalizedAppId, algorithm)
@@ -134,13 +151,16 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
     }
 
     private static GatewaySignApp buildEnabledApp(String appId,
-                                                  String verifyKey,
-                                                  String signKey,
+                                                  @Nullable String verifyKey,
+                                                  @Nullable String secondaryVerifyKey,
+                                                  @Nullable String signKey,
                                                   SignAppProperties appProps) {
         return GatewaySignApp.builder(appId)
                 .enabled(true)
                 .verifyKey(verifyKey)
+                .secondaryVerifyKey(secondaryVerifyKey)
                 .signKey(signKey)
+                .expireAt(appProps.getExpireAt())
                 .tenantId(appProps.getTenantId())
                 .ipWhitelist(appProps.getIpWhitelist())
                 .allowedPaths(appProps.getAllowedPaths())
@@ -148,6 +168,23 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
                 .build();
     }
 
+    @Nullable
+    private static String resolveSecondaryVerifyKey(SignAppProperties appProps, GatewaySignAlgorithm algorithm) {
+        if (algorithm == GatewaySignAlgorithm.HMAC_SHA256) {
+            return trimOrNull(appProps.getSecondarySecretKey());
+        }
+        if (algorithm == GatewaySignAlgorithm.RSA) {
+            String rsaSec = trimOrNull(appProps.getSecondaryRsaPublicKey());
+            return rsaSec != null ? rsaSec : trimOrNull(appProps.getSecondaryPublicKey());
+        }
+        if (algorithm == GatewaySignAlgorithm.SM2) {
+            String sm2Sec = trimOrNull(appProps.getSecondarySm2PublicKey());
+            return sm2Sec != null ? sm2Sec : trimOrNull(appProps.getSecondaryPublicKey());
+        }
+        return trimOrNull(appProps.getSecondaryPublicKey());
+    }
+
+    @Nullable
     private String resolveConfiguredSecret(String normalizedAppId) {
         SignAppProperties appProps = resolveAppProperties(normalizedAppId);
         if (appProps != null) {
@@ -164,7 +201,8 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
         return null;
     }
 
-    private String resolveAsymmetricKeySync(String appId, GatewaySignAlgorithm algorithm, boolean isPrivate) {
+    @Nullable
+    private String resolveAsymmetricKeySync(String appId, @Nullable GatewaySignAlgorithm algorithm, boolean isPrivate) {
         String normalizedAppId = trimOrNull(appId);
         if (normalizedAppId == null) {
             return null;
@@ -198,7 +236,8 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
         return null;
     }
 
-    private static String extractKey(GatewaySignAlgorithm algorithm,
+    @Nullable
+    private static String extractKey(@Nullable GatewaySignAlgorithm algorithm,
                                      boolean isPrivate,
                                      String rsaPublic,
                                      String rsaPrivate,
@@ -219,6 +258,7 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
         return trimOrNull(fallback);
     }
 
+    @Nullable
     private SignAppProperties resolveAppProperties(String normalizedAppId) {
         Map<String, SignAppProperties> apps = properties.getApps();
         if (apps == null || apps.isEmpty() || normalizedAppId == null) {
@@ -227,7 +267,7 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
         return apps.get(normalizedAppId);
     }
 
-    private boolean canFallbackTopLevel(SignAppProperties appProps, String normalizedAppId) {
+    private boolean canFallbackTopLevel(@Nullable SignAppProperties appProps, String normalizedAppId) {
         if (appProps != null) {
             return isConfiguredDefaultApp(normalizedAppId);
         }
@@ -241,7 +281,8 @@ public class PropertiesGatewaySignKeyProvider implements GatewaySignKeyProvider 
                 && properties.getAppId().trim().equals(normalizedAppId);
     }
 
-    private static String trimOrNull(String value) {
+    @Nullable
+    private static String trimOrNull(@Nullable String value) {
         return StringUtils.hasText(value) ? value.trim() : null;
     }
 }

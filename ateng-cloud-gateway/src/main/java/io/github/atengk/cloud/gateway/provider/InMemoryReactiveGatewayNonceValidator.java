@@ -11,7 +11,7 @@ import java.util.Objects;
  * 基于有界内存滑动窗口的响应式 Nonce 防重放校验器默认实现
  *
  * <p>内部复用 {@link InMemoryGatewayNonceValidator} 维持容量上限与 Fail-Closed 保护，
- * 并按 {@code appId:nonce} 维度执行隔离存储。</p>
+ * 并对 {@code appId} 与 {@code nonce} 做无碰撞编码隔离，杜绝分隔符冲突引发的跨应用重放键碰撞。</p>
  *
  * @author Ateng
  * @since 2026-11-27
@@ -37,8 +37,7 @@ public class InMemoryReactiveGatewayNonceValidator implements ReactiveGatewayNon
         if (!StringUtils.hasText(nonce)) {
             return Mono.just(false);
         }
-        String safeAppId = StringUtils.hasText(appId) ? appId.trim() : "default";
-        String namespacedKey = safeAppId + ":" + nonce.trim();
+        String namespacedKey = RedisReactiveGatewayNonceValidator.buildNamespacedNonceKey(appId, nonce);
         return Mono.fromSupplier(() -> delegate.validateAndStore(namespacedKey, ttl));
     }
 }
