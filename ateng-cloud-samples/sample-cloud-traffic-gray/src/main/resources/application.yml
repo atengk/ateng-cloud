@@ -23,6 +23,8 @@ management:
       exposure:
         include: health,info,traffic
   endpoint:
+    health:
+      show-details: always
     traffic:
       enabled: true
 

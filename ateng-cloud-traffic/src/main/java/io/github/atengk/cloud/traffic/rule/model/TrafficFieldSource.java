@@ -29,6 +29,11 @@ public enum TrafficFieldSource {
     PATH,
 
     /**
+     * HTTP 请求方法 (如 GET、POST、PUT、DELETE)
+     */
+    METHOD,
+
+    /**
      * 当前登录用户 ID (优先取自请求上下文或 UserContextHolder)
      */
     USER_ID,

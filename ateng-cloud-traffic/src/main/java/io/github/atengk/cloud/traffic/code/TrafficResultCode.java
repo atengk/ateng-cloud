@@ -25,7 +25,12 @@ public enum TrafficResultCode implements IResultCode {
     /**
      * 未授权的非法流量染色标签阻断
      */
-    UNAUTHORIZED_TRAFFIC_TAG(4212, "未授权的非法流量染色标签 (unauthorized traffic-tag rejected)");
+    UNAUTHORIZED_TRAFFIC_TAG(4212, "未授权的非法流量染色标签 (unauthorized traffic-tag rejected)"),
+
+    /**
+     * 流量分流规则配置或语义非法
+     */
+    INVALID_TRAFFIC_RULE(4213, "流量分流规则配置或语义非法");
 
     private final Integer code;
     private final String msg;

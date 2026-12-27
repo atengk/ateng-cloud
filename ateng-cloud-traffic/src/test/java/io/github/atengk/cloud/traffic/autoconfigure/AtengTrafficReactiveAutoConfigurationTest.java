@@ -28,13 +28,15 @@ class AtengTrafficReactiveAutoConfigurationTest {
     private final ReactiveWebApplicationContextRunner reactiveRunner = new ReactiveWebApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(
                     AtengTrafficAutoConfiguration.class,
-                    AtengTrafficReactiveAutoConfiguration.class
+                    AtengTrafficReactiveAutoConfiguration.class,
+                    AtengTrafficWebClientAutoConfiguration.class
             ));
 
     private final WebApplicationContextRunner servletRunner = new WebApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(
                     AtengTrafficAutoConfiguration.class,
-                    AtengTrafficReactiveAutoConfiguration.class
+                    AtengTrafficReactiveAutoConfiguration.class,
+                    AtengTrafficWebClientAutoConfiguration.class
             ));
 
     private final ApplicationContextRunner nonWebRunner = new ApplicationContextRunner()
@@ -62,13 +64,13 @@ class AtengTrafficReactiveAutoConfigurationTest {
     }
 
     @Test
-    @DisplayName("SERVLET 环境下物理隔离跳过响应式自动装配，仅装配 Servlet TrafficContextFilter")
+    @DisplayName("SERVLET 环境下物理隔离跳过响应式入站 Filter，同时通过 WebClient 独立装配支持 Servlet+WebClient 透传")
     void testServletContextIsolation() {
         servletRunner.run(context -> {
             assertThat(context).doesNotHaveBean(AtengTrafficReactiveAutoConfiguration.class);
             assertThat(context).doesNotHaveBean(ReactiveTrafficContextWebFilter.class);
-            assertThat(context).doesNotHaveBean(TrafficExchangeFilterFunction.class);
-            assertThat(context).doesNotHaveBean(WebClientCustomizer.class);
+            assertThat(context).hasSingleBean(TrafficExchangeFilterFunction.class);
+            assertThat(context).hasSingleBean(WebClientCustomizer.class);
             assertThat(context).hasSingleBean(FilterRegistrationBean.class);
             assertThat(context.getBean(FilterRegistrationBean.class).getFilter())
                     .isInstanceOf(TrafficContextFilter.class);

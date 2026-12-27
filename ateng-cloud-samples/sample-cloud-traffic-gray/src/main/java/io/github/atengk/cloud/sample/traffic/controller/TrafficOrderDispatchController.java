@@ -6,12 +6,14 @@ import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.cloud.sample.traffic.client.InventoryFeignClient;
 import io.github.atengk.cloud.sample.traffic.model.OrderFulfillmentVO;
 import io.github.atengk.cloud.sample.traffic.support.TrafficDownstreamClientSupport;
+import io.github.atengk.cloud.traffic.constant.TrafficConstants;
 import io.github.atengk.cloud.traffic.context.TrafficContextHolder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -178,6 +180,55 @@ public class TrafficOrderDispatchController {
         OrderFulfillmentVO vo = TrafficDownstreamClientSupport.invokeTopologyService(
                 restTemplate, "order-service", currentTag, effectiveOrderNo);
         vo.prependVisitedNode("ExclusionEntry[tag=" + (currentTag != null ? currentTag : "none") + "]");
+        return Result.success(vo);
+    }
+
+    /**
+     * 精细化扩展谓词与万分位放量调度入口（演练 METHOD + ANT_PATH + CIDR + 正交盐值 + Traffic Triad 端到端透传）
+     *
+     * @param orderNo 订单编号（可选）
+     * @return 订单履约全链路轨迹（含三元组 tag / lane / rule）
+     */
+    @PostMapping("/precision-canary")
+    public Result<OrderFulfillmentVO> precisionCanaryDispatch(
+            @RequestParam(value = "orderNo", required = false) String orderNo) {
+        String effectiveOrderNo = TrafficDownstreamClientSupport.normalizeOrderNo(orderNo, "ORD-20261227-PREC");
+        String currentTag = TrafficContextHolder.getTag();
+        String currentLane = TrafficContextHolder.getLaneName();
+        String matchedRule = TrafficContextHolder.getMatchedRule();
+
+        OrderFulfillmentVO vo = TrafficDownstreamClientSupport.invokeTopologyService(
+                restTemplate, "order-service", currentTag, effectiveOrderNo);
+        vo.prependVisitedNode("PrecisionEntry[tag=" + (currentTag != null ? currentTag : "none")
+                + ", lane=" + (currentLane != null ? currentLane : "none")
+                + ", rule=" + (matchedRule != null ? matchedRule : "none") + "]");
+        return Result.success(vo);
+    }
+
+    /**
+     * 显式出站标头覆写演练入口（验证 RequestData 显式标头优先级高于线程上下文与拦截器首位插入顺序）
+     *
+     * @param overrideTag 显式覆写的目标流量标签（如 v3 或 baseline）
+     * @param orderNo     订单编号（可选）
+     * @return 订单履约全链路轨迹
+     */
+    @GetMapping("/explicit-override")
+    public Result<OrderFulfillmentVO> explicitHeaderOverrideDispatch(
+            @RequestParam("overrideTag") String overrideTag,
+            @RequestParam(value = "orderNo", required = false) String orderNo) {
+        String effectiveOrderNo = TrafficDownstreamClientSupport.normalizeOrderNo(orderNo, "ORD-20261227-OVR");
+        String incomingTag = TrafficContextHolder.getTag();
+
+        Result<OrderFulfillmentVO> body = restClient.get()
+                .uri(ORDER_SERVICE_URI_TEMPLATE, effectiveOrderNo)
+                .header(TrafficConstants.HEADER_TRAFFIC_TAG, overrideTag)
+                .retrieve()
+                .body(TrafficDownstreamClientSupport.ORDER_FULFILLMENT_TYPE);
+        OrderFulfillmentVO vo = (body != null && body.getData() != null)
+                ? body.getData()
+                : TrafficDownstreamClientSupport.buildEmptyFulfillmentVO(overrideTag, effectiveOrderNo);
+        vo.prependVisitedNode("ExplicitOverrideEntry[incoming=" + (incomingTag != null ? incomingTag : "none")
+                + ", override=" + overrideTag + "]");
         return Result.success(vo);
     }
 }

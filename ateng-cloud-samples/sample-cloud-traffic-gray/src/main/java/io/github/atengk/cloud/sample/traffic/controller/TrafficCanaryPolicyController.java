@@ -38,10 +38,35 @@ public class TrafficCanaryPolicyController {
      * @return 订单履约全链路轨迹
      */
     @GetMapping("/declarative-tag")
-    @TrafficTag("v2")
+    @TrafficTag(tag = "v2", lane = "lane-declarative-v2")
     public Result<OrderFulfillmentVO> declarativeTagDispatch(
             @RequestParam(value = "orderNo", required = false) String orderNo) {
         return dispatchPolicyOrder(orderNo, "ORD-20261103-DECL", "DeclarativeEntry");
+    }
+
+    /**
+     * 声明式临时回归基线入口（使用 @TrafficTag("baseline") 在当前方法作用域临时清除上游灰度染色）
+     *
+     * @param orderNo 订单编号（可选）
+     * @return 订单履约全链路轨迹
+     */
+    @GetMapping("/declarative-baseline")
+    @TrafficTag("baseline")
+    public Result<OrderFulfillmentVO> declarativeBaselineDispatch(
+            @RequestParam(value = "orderNo", required = false) String orderNo) {
+        return dispatchPolicyOrder(orderNo, "ORD-20261227-BASE", "DeclarativeBaselineEntry");
+    }
+
+    /**
+     * 可路由健康防线（Routable Health Guard）演练入口（验证灰度池仅剩僵尸节点时提前剔除平滑降级或 4210 阻断）
+     *
+     * @param orderNo 订单编号（可选）
+     * @return 订单履约全链路轨迹
+     */
+    @GetMapping("/zombie-health-guard")
+    public Result<OrderFulfillmentVO> zombieHealthGuardDispatch(
+            @RequestParam(value = "orderNo", required = false) String orderNo) {
+        return dispatchPolicyOrder(orderNo, "ORD-20261227-HEALTH", "ZombieGuardEntry");
     }
 
     /**

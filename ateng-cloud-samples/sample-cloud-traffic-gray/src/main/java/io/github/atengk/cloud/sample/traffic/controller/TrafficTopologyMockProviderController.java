@@ -120,6 +120,8 @@ public class TrafficTopologyMockProviderController {
                 TenantContextHolder.getTenantId(),
                 effectiveOrderNo
         );
+        vo.setTrafficLane(TrafficContextHolder.getLaneName());
+        vo.setMatchedRule(TrafficContextHolder.getMatchedRule());
         vo.setDeliveryStatus("FULFILLED");
         vo.addVisitedNode("LogisticsService[inst=" + instanceId + ", tag=" + instanceTag + "]");
         return Result.success(vo);

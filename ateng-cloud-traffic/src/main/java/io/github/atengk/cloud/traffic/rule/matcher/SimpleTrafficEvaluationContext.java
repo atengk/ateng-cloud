@@ -10,6 +10,10 @@ import java.util.Map;
 /**
  * 内存通用的流量规则评估上下文实现
  *
+ * <p>默认切断对当前线程 {@link UserContextHolder} / {@link TenantContextHolder} 的隐式回退（{@code fallbackToThreadContext=false}），
+ * 确保运维模拟端点 {@code /actuator/traffic/simulate} 与独立单元测试 100% 无副作用、绝不误读调用线程身份；
+ * 如确需显式回退线程业务上下文，可通过 {@link Builder#fallbackToThreadContext(boolean)} 显式启用。</p>
+ *
  * @author Ateng
  * @since 2026-10-29
  */
@@ -19,18 +23,22 @@ public class SimpleTrafficEvaluationContext implements TrafficEvaluationContext 
     private final Map<String, String> queryParams;
     private final Map<String, String> cookies;
     private final String path;
+    private final String method;
     private final String userId;
     private final String tenantId;
     private final String clientIp;
+    private final boolean fallbackToThreadContext;
 
     public SimpleTrafficEvaluationContext(Builder builder) {
         this.headers = builder.headers != null ? new HashMap<>(builder.headers) : Collections.emptyMap();
         this.queryParams = builder.queryParams != null ? new HashMap<>(builder.queryParams) : Collections.emptyMap();
         this.cookies = builder.cookies != null ? new HashMap<>(builder.cookies) : Collections.emptyMap();
         this.path = builder.path;
+        this.method = builder.method;
         this.userId = builder.userId;
         this.tenantId = builder.tenantId;
         this.clientIp = builder.clientIp;
+        this.fallbackToThreadContext = builder.fallbackToThreadContext;
     }
 
     public static Builder builder() {
@@ -62,7 +70,19 @@ public class SimpleTrafficEvaluationContext implements TrafficEvaluationContext 
 
     @Override
     public String getCookie(String name) {
-        return name != null ? cookies.get(name) : null;
+        if (name == null || cookies.isEmpty()) {
+            return null;
+        }
+        String val = cookies.get(name);
+        if (val != null) {
+            return val;
+        }
+        for (Map.Entry<String, String> entry : cookies.entrySet()) {
+            if (entry.getKey().equalsIgnoreCase(name)) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 
     @Override
@@ -71,11 +91,16 @@ public class SimpleTrafficEvaluationContext implements TrafficEvaluationContext 
     }
 
     @Override
+    public String getMethod() {
+        return method;
+    }
+
+    @Override
     public String getUserId() {
         if (userId != null && !userId.isBlank()) {
             return userId;
         }
-        return UserContextHolder.getUserId();
+        return fallbackToThreadContext ? UserContextHolder.getUserId() : null;
     }
 
     @Override
@@ -83,7 +108,7 @@ public class SimpleTrafficEvaluationContext implements TrafficEvaluationContext 
         if (tenantId != null && !tenantId.isBlank()) {
             return tenantId;
         }
-        return TenantContextHolder.getTenantId();
+        return fallbackToThreadContext ? TenantContextHolder.getTenantId() : null;
     }
 
     @Override
@@ -91,14 +116,20 @@ public class SimpleTrafficEvaluationContext implements TrafficEvaluationContext 
         return clientIp;
     }
 
+    public boolean isFallbackToThreadContext() {
+        return fallbackToThreadContext;
+    }
+
     public static final class Builder {
         private final Map<String, String> headers = new HashMap<>();
         private final Map<String, String> queryParams = new HashMap<>();
         private final Map<String, String> cookies = new HashMap<>();
         private String path;
+        private String method;
         private String userId;
         private String tenantId;
         private String clientIp;
+        private boolean fallbackToThreadContext = false;
 
         private Builder() {
         }
@@ -150,6 +181,11 @@ public class SimpleTrafficEvaluationContext implements TrafficEvaluationContext 
             return this;
         }
 
+        public Builder method(String method) {
+            this.method = method;
+            return this;
+        }
+
         public Builder userId(String userId) {
             this.userId = userId;
             return this;
@@ -162,6 +198,14 @@ public class SimpleTrafficEvaluationContext implements TrafficEvaluationContext 
 
         public Builder clientIp(String clientIp) {
             this.clientIp = clientIp;
+            return this;
+        }
+
+        /**
+         * 是否在显式 {@code userId}/{@code tenantId} 为空时回退读取当前线程的业务上下文（默认 {@code false}）
+         */
+        public Builder fallbackToThreadContext(boolean fallbackToThreadContext) {
+            this.fallbackToThreadContext = fallbackToThreadContext;
             return this;
         }
 

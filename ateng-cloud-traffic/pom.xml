@@ -84,6 +84,13 @@
             <optional>true</optional>
         </dependency>
 
+        <!-- ateng-cloud-gateway 响应式网关 SPI 桥接 (编译期可选依赖，仅在网关共存时激活，零循环依赖) -->
+        <dependency>
+            <groupId>io.github.atengk</groupId>
+            <artifactId>ateng-cloud-gateway</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- Spring Boot Actuator 运维与监控端点支持 (编译期可选支持，零侵入无臃肿) -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -95,6 +102,13 @@
         <dependency>
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-core</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- Micrometer Context Propagation 响应式自动上下文桥接 (编译期可选支持，BOM 统管版本) -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>context-propagation</artifactId>
             <optional>true</optional>
         </dependency>
 

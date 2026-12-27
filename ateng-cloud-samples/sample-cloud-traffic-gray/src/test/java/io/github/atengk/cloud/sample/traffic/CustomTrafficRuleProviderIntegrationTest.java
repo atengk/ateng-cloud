@@ -29,7 +29,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @since 2026-10-29
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
-        "ateng.cloud.traffic.sample.custom-rule-provider-enabled=true"
+        "ateng.cloud.traffic.sample.custom-rule-provider-enabled=true",
+        "ateng.cloud.nacos.drain-timeout=0s"
 })
 @Import({
         SampleCloudTrafficIntegrationTest.SimulatedTopologyConfig.class,

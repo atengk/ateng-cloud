@@ -5,6 +5,7 @@ import io.github.atengk.cloud.traffic.rule.model.TrafficRule;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
 import org.springframework.core.Ordered;
+import org.springframework.util.StringUtils;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -28,6 +29,11 @@ public class AtengTrafficProperties {
     private boolean enabled = true;
 
     /**
+     * 当前微服务实例所属的灰度泳道标签 (空表示基线节点，供 Nacos 元数据、Dubbo Provider 及健康诊断统一读取)
+     */
+    private String tag = "";
+
+    /**
      * 流量染色请求头键名
      */
     private String headerName = TrafficConstants.HEADER_TRAFFIC_TAG;
@@ -36,6 +42,21 @@ public class AtengTrafficProperties {
      * 流量染色 URL Query 参数键名
      */
     private String paramName = TrafficConstants.PARAM_TRAFFIC_TAG;
+
+    /**
+     * 是否允许直接接受外部入站流量染色标记总开关 (默认 true；关闭时剥离外部染色标头并继续走动态/静态规则评估)
+     */
+    private boolean allowInboundTag = true;
+
+    /**
+     * 是否允许从入站 HTTP 请求头提取流量染色标签 (默认 true)
+     */
+    private boolean allowHeaderTag = true;
+
+    /**
+     * 是否允许从入站 URL Query 参数提取流量染色标签 (默认 true，生产公网建议设为 false 防止 URL 拼接蹭灰度)
+     */
+    private boolean allowQueryTag = true;
 
     /**
      * 目标灰度实例全下线或未命中时，是否平滑降级至基线实例 (杜绝 503 报警)
@@ -73,14 +94,63 @@ public class AtengTrafficProperties {
     private Duration cacheTtl = Duration.ofSeconds(3);
 
     /**
-     * 允许放行的合法流量染色标签白名单集合 (为空表示不启用白名单校验，全量放行)
+     * 允许放行的合法流量染色标签白名单集合 (为空表示不启用白名单校验，全量放行合法格式标签；非空时忽略大小写匹配)
      */
     private Set<String> allowedTags = new LinkedHashSet<>();
 
     /**
-     * 当检测到未授权流量染色标签时的安全处置策略 (默认 STRIP: 剥离并降级至基线；REJECT: 阻断抛出 4212 异常)
+     * 当检测到未授权或格式非法流量染色标签时的安全处置策略 (默认 STRIP: 剥离并降级至基线；REJECT: 阻断抛出 4212 异常)
      */
     private TrafficWhitelistAction whitelistAction = TrafficWhitelistAction.STRIP;
+
+    /**
+     * 白名单或格式非法触发 REJECT 阻断时返回的物理 HTTP 状态码 (默认 200 保持统一 Result 契约，可选 400 或 403)
+     */
+    private int rejectHttpStatus = 200;
+
+    /**
+     * 可信反向代理 IP/CIDR 白名单集合 (非空时启用 CIDR Fail-Closed 模式，仅物理对端命中网段时采信代理头解析客户端 IP)
+     */
+    private List<String> trustedProxyCidrs = new ArrayList<>();
+
+    /**
+     * 前置可信反向代理跳数 (仅在 {@link #trustedProxyCidrs} 为空时生效；默认 0 表示 Fail-Closed 不信任代理头，仅取直连 remoteAddr)
+     */
+    private int trustedProxyCount = 0;
+
+    /**
+     * 规则评估提取 USER_ID / TENANT_ID 时，在 ThreadLocal 业务上下文为空时是否允许回退读取请求头 X-User-Id / X-Tenant-Id (默认 true)
+     */
+    private boolean allowHeaderIdentityFallback = true;
+
+    /**
+     * 规则评估提取 USER_ID / TENANT_ID 时，是否允许回退读取 URL Query 参数 userId / tenantId (默认 false，防御 URL 拼接越权)
+     */
+    private boolean allowQueryIdentityFallback = false;
+
+    /**
+     * 响应头流量染色调试回显配置 (默认关闭)
+     */
+    @NestedConfigurationProperty
+    private ResponseEchoProperties responseEcho = new ResponseEchoProperties();
+
+    /**
+     * 监控指标低基数防爆上限配置
+     */
+    @NestedConfigurationProperty
+    private MetricsProperties metrics = new MetricsProperties();
+
+    /**
+     * K8s 纯内存无阻塞健康探针配置
+     */
+    @NestedConfigurationProperty
+    private HealthProperties health = new HealthProperties();
+
+    /**
+     * 响应式网关动态规则桥接配置
+     */
+    @NestedConfigurationProperty
+    private GatewayBridgeProperties gatewayBridge = new GatewayBridgeProperties();
 
     /**
      * Nacos 动态流量规则分级监听配置
@@ -106,6 +176,14 @@ public class AtengTrafficProperties {
 
     public void setEnabled(boolean enabled) {
         this.enabled = enabled;
+    }
+
+    public String getTag() {
+        return tag;
+    }
+
+    public void setTag(String tag) {
+        this.tag = tag != null ? tag.trim() : "";
     }
 
     public String getHeaderName() {
@@ -144,6 +222,30 @@ public class AtengTrafficProperties {
         return paramName != null && !paramName.isBlank()
                 ? paramName.trim()
                 : TrafficConstants.PARAM_TRAFFIC_TAG;
+    }
+
+    public boolean isAllowInboundTag() {
+        return allowInboundTag;
+    }
+
+    public void setAllowInboundTag(boolean allowInboundTag) {
+        this.allowInboundTag = allowInboundTag;
+    }
+
+    public boolean isAllowHeaderTag() {
+        return allowHeaderTag;
+    }
+
+    public void setAllowHeaderTag(boolean allowHeaderTag) {
+        this.allowHeaderTag = allowHeaderTag;
+    }
+
+    public boolean isAllowQueryTag() {
+        return allowQueryTag;
+    }
+
+    public void setAllowQueryTag(boolean allowQueryTag) {
+        this.allowQueryTag = allowQueryTag;
     }
 
     public boolean isFallbackToDefault() {
@@ -199,6 +301,33 @@ public class AtengTrafficProperties {
         return containsIgnoreCase(strictLaneTags, tag);
     }
 
+    /**
+     * 判定指定非基线标签是否在 {@link #allowedTags} 授权白名单中（空集合或仅空白条目视为不限白名单；非空时 trim 并忽略大小写）
+     *
+     * @param tag 待校验标签
+     * @return true 表示允许放行，false 表示未授权
+     */
+    public boolean isTagAllowed(String tag) {
+        if (allowedTags == null || allowedTags.isEmpty()) {
+            return true;
+        }
+        if (!StringUtils.hasText(tag)) {
+            return false;
+        }
+        String target = tag.trim();
+        boolean hasEffectiveRule = false;
+        for (String candidate : allowedTags) {
+            if (!StringUtils.hasText(candidate)) {
+                continue;
+            }
+            hasEffectiveRule = true;
+            if (candidate.trim().equalsIgnoreCase(target)) {
+                return true;
+            }
+        }
+        return !hasEffectiveRule;
+    }
+
     private static boolean containsIgnoreCase(Set<String> candidates, String value) {
         if (candidates == null || candidates.isEmpty() || value == null || value.isBlank()) {
             return false;
@@ -252,12 +381,84 @@ public class AtengTrafficProperties {
         this.whitelistAction = whitelistAction != null ? whitelistAction : TrafficWhitelistAction.STRIP;
     }
 
+    public int getRejectHttpStatus() {
+        return rejectHttpStatus;
+    }
+
+    public void setRejectHttpStatus(int rejectHttpStatus) {
+        this.rejectHttpStatus = rejectHttpStatus;
+    }
+
+    public List<String> getTrustedProxyCidrs() {
+        return trustedProxyCidrs;
+    }
+
+    public void setTrustedProxyCidrs(List<String> trustedProxyCidrs) {
+        this.trustedProxyCidrs = trustedProxyCidrs != null ? new ArrayList<>(trustedProxyCidrs) : new ArrayList<>();
+    }
+
+    public int getTrustedProxyCount() {
+        return trustedProxyCount;
+    }
+
+    public void setTrustedProxyCount(int trustedProxyCount) {
+        this.trustedProxyCount = trustedProxyCount;
+    }
+
+    public boolean isAllowHeaderIdentityFallback() {
+        return allowHeaderIdentityFallback;
+    }
+
+    public void setAllowHeaderIdentityFallback(boolean allowHeaderIdentityFallback) {
+        this.allowHeaderIdentityFallback = allowHeaderIdentityFallback;
+    }
+
+    public boolean isAllowQueryIdentityFallback() {
+        return allowQueryIdentityFallback;
+    }
+
+    public void setAllowQueryIdentityFallback(boolean allowQueryIdentityFallback) {
+        this.allowQueryIdentityFallback = allowQueryIdentityFallback;
+    }
+
+    public ResponseEchoProperties getResponseEcho() {
+        return responseEcho;
+    }
+
+    public void setResponseEcho(ResponseEchoProperties responseEcho) {
+        this.responseEcho = responseEcho != null ? responseEcho : new ResponseEchoProperties();
+    }
+
+    public MetricsProperties getMetrics() {
+        return metrics;
+    }
+
+    public void setMetrics(MetricsProperties metrics) {
+        this.metrics = metrics != null ? metrics : new MetricsProperties();
+    }
+
+    public HealthProperties getHealth() {
+        return health;
+    }
+
+    public void setHealth(HealthProperties health) {
+        this.health = health != null ? health : new HealthProperties();
+    }
+
+    public GatewayBridgeProperties getGatewayBridge() {
+        return gatewayBridge;
+    }
+
+    public void setGatewayBridge(GatewayBridgeProperties gatewayBridge) {
+        this.gatewayBridge = gatewayBridge != null ? gatewayBridge : new GatewayBridgeProperties();
+    }
+
     public TrafficNacosProperties getNacos() {
         return nacos;
     }
 
     public void setNacos(TrafficNacosProperties nacos) {
-        this.nacos = nacos;
+        this.nacos = nacos != null ? nacos : new TrafficNacosProperties();
     }
 
     public List<TrafficRule> getRules() {
@@ -292,5 +493,121 @@ public class AtengTrafficProperties {
 
     public void setActuator(TrafficActuatorProperties actuator) {
         this.actuator = actuator != null ? actuator : new TrafficActuatorProperties();
+    }
+
+    /**
+     * 响应头流量染色调试回显配置
+     */
+    public static class ResponseEchoProperties {
+
+        /**
+         * 是否开启响应头流量三元组调试回显 (默认 false，防止向公网泄露内部泳道与规则信息)
+         */
+        private boolean enabled = false;
+
+        /**
+         * 按需触发调试回显的请求头名称 (为空表示开启 {@link #enabled} 后全量回显；非空如 {@code X-Traffic-Debug} 时，
+         * 仅在请求携带该标头且值非空且不为 {@code false}/{@code 0} 时回写响应头)
+         */
+        private String debugHeaderName = "";
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getDebugHeaderName() {
+            return debugHeaderName;
+        }
+
+        public void setDebugHeaderName(String debugHeaderName) {
+            this.debugHeaderName = debugHeaderName != null ? debugHeaderName.trim() : "";
+        }
+    }
+
+    /**
+     * 监控指标低基数上限守卫配置
+     */
+    public static class MetricsProperties {
+
+        /**
+         * 允许注册至 Micrometer 维度的最大不同服务名基数上限 (默认 128，超限归并至 {@code __overflow__})
+         */
+        private int maxDistinctServices = 128;
+
+        /**
+         * 允许注册至 Micrometer 维度的最大不同合法流量标签基数上限 (默认 64，超限归并至 {@code __overflow__})
+         */
+        private int maxDistinctTags = 64;
+
+        public int getMaxDistinctServices() {
+            return maxDistinctServices;
+        }
+
+        public void setMaxDistinctServices(int maxDistinctServices) {
+            this.maxDistinctServices = maxDistinctServices;
+        }
+
+        public int getMaxDistinctTags() {
+            return maxDistinctTags;
+        }
+
+        public void setMaxDistinctTags(int maxDistinctTags) {
+            this.maxDistinctTags = maxDistinctTags;
+        }
+    }
+
+    /**
+     * K8s 纯内存无阻塞健康探针配置
+     */
+    public static class HealthProperties {
+
+        /**
+         * 是否启用 Traffic 健康探针 (默认 true)
+         */
+        private boolean enabled = true;
+
+        /**
+         * 当 Nacos 规则订阅异常、Fail-Safe 拦截或降级至本地快照时，是否将健康状态切为 DOWN (默认 false 保活 UP + degraded=true，防 K8s 探针雪崩)
+         */
+        private boolean downOnDegraded = false;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isDownOnDegraded() {
+            return downOnDegraded;
+        }
+
+        public void setDownOnDegraded(boolean downOnDegraded) {
+            this.downOnDegraded = downOnDegraded;
+        }
+    }
+
+    /**
+     * 响应式网关动态规则桥接配置
+     */
+    public static class GatewayBridgeProperties {
+
+        /**
+         * 当检测到 {@code ateng-cloud-gateway} 共存时，是否自动注册桥接 {@code TrafficTagResolver} SPI 接入动态分流规则引擎 (默认 true)
+         */
+        private boolean enabled = true;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
     }
 }

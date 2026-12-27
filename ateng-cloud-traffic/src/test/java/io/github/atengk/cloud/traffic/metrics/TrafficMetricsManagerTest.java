@@ -68,7 +68,7 @@ class TrafficMetricsManagerTest {
 
         Counter strippedCounter = registry.get(TrafficMetricsManager.METRIC_REQUESTS_TOTAL)
                 .tag("service", "inbound")
-                .tag("tag", "malicious-tag")
+                .tag("tag", "__unauthorized__")
                 .tag("status", TrafficMetricsManager.STATUS_WHITELIST_STRIPPED)
                 .counter();
         assertThat(strippedCounter.count()).isEqualTo(1.0);

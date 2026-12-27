@@ -14,10 +14,14 @@ import java.util.Map;
  * 流量治理客户端负载均衡基线环境后置处理器
  *
  * <p>核心治理语义：
- * 1. 预设 {@code spring.cloud.loadbalancer.cache.ttl=3s}（从原生 35 秒收敛至 3 秒，消除灰度切流时的实例缓存盲区）；
- * 2. 预设 {@code ateng.cloud.nacos.loadbalancer.client-supplier-enabled=false}，将客户端子上下文完全交付三层复合责任链接管；
- * 3. 挂载至最低优先级，确保业务在 {@code application.yml} 中的显式声明拥有最高优先级并平滑生效；
- * 4. 依循 Spring Boot 3.3 启动加载规范于 {@code META-INF/spring.factories} 仅注册 {@link EnvironmentPostProcessor}（所有 {@code @AutoConfiguration} 仍严格收敛于 {@code AutoConfiguration.imports}）。</p>
+ * <ol>
+ *     <li><b>总开关退让守卫</b>：首行校验 {@code ateng.cloud.traffic.enabled}，当用户显式禁用模块（{@code false}）时立即退让，
+ *     绝不篡改 {@code spring.cloud.loadbalancer.cache.ttl} 或 {@code ateng.cloud.nacos.loadbalancer.client-supplier-enabled}；</li>
+ *     <li>预设 {@code spring.cloud.loadbalancer.cache.ttl=3s}（或跟随 {@code ateng.cloud.traffic.cache-ttl}），消除原生 35 秒实例缓存盲区；</li>
+ *     <li>预设 {@code ateng.cloud.nacos.loadbalancer.client-supplier-enabled=false}，将客户端子上下文交付复合责任链接管；</li>
+ *     <li>挂载至最低优先级，确保业务在 {@code application.yml} 中的显式声明拥有最高优先级并平滑生效。</li>
+ * </ol>
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-29
@@ -29,13 +33,19 @@ public class AtengTrafficEnvironmentPostProcessor implements EnvironmentPostProc
 
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
+        // 总开关关闭时立即退让，杜绝误关 Nacos 独立 LoadBalancer 提供者或篡改全局缓存 TTL
+        Boolean enabled = environment.getProperty("ateng.cloud.traffic.enabled", Boolean.class, Boolean.TRUE);
+        if (Boolean.FALSE.equals(enabled)) {
+            return;
+        }
+
         String cacheTtl = environment.getProperty("ateng.cloud.traffic.cache-ttl");
         if (!StringUtils.hasText(cacheTtl)) {
             cacheTtl = DEFAULT_CACHE_TTL;
         }
 
         Map<String, Object> defaults = new HashMap<>();
-        defaults.put("spring.cloud.loadbalancer.cache.ttl", cacheTtl);
+        defaults.put("spring.cloud.loadbalancer.cache.ttl", cacheTtl.trim());
 
         // 客户端子上下文由 AtengTrafficLoadBalancerClientConfiguration 复合责任链接管，解耦 Nacos 默认独立提供者
         defaults.put("ateng.cloud.nacos.loadbalancer.client-supplier-enabled", "false");

@@ -1,5 +1,8 @@
+io.github.atengk.cloud.traffic.autoconfigure.AtengTrafficNacosAutoConfiguration
 io.github.atengk.cloud.traffic.autoconfigure.AtengTrafficAutoConfiguration
 io.github.atengk.cloud.traffic.autoconfigure.AtengTrafficReactiveAutoConfiguration
+io.github.atengk.cloud.traffic.autoconfigure.AtengTrafficWebClientAutoConfiguration
+io.github.atengk.cloud.traffic.autoconfigure.AtengTrafficGatewayBridgeAutoConfiguration
 io.github.atengk.cloud.traffic.autoconfigure.AtengTrafficLoadBalancerAutoConfiguration
-io.github.atengk.cloud.traffic.autoconfigure.AtengTrafficNacosAutoConfiguration
 io.github.atengk.cloud.traffic.autoconfigure.AtengTrafficFeignAutoConfiguration
+io.github.atengk.cloud.traffic.autoconfigure.AtengTrafficActuatorAutoConfiguration

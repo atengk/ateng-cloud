@@ -76,7 +76,13 @@ import static org.mockito.Mockito.when;
  * @author Ateng
  * @since 2026-10-29
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(
+        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {
+                "ateng.cloud.traffic.nacos.local-snapshot.enabled=false",
+                "ateng.cloud.nacos.drain-timeout=0s"
+        }
+)
 @Import({
         SampleCloudTrafficIntegrationTest.SimulatedTopologyConfig.class,
         SampleCloudTrafficIntegrationTest.OfflineMockConfig.class
@@ -124,6 +130,11 @@ class SampleCloudTrafficIntegrationTest {
         trafficProperties.getNacos().setMergeStrategy(TrafficRuleMergeStrategy.OVERWRITE);
         trafficProperties.setAllowedTags(Collections.emptySet());
         trafficProperties.setWhitelistAction(TrafficWhitelistAction.STRIP);
+        trafficProperties.setRejectHttpStatus(200);
+        trafficProperties.getResponseEcho().setEnabled(false);
+        trafficProperties.getResponseEcho().setDebugHeaderName("");
+        trafficProperties.setTrustedProxyCidrs(Collections.emptyList());
+        trafficProperties.setTrustedProxyCount(0);
 
         // 初始化电商履约微服务沙箱拓扑 (Order Service -> Inventory Service -> Logistics Service)
         // Order Service: 同时拥有基线与 v2 灰度节点
@@ -161,6 +172,11 @@ class SampleCloudTrafficIntegrationTest {
         trafficProperties.getNacos().setMergeStrategy(TrafficRuleMergeStrategy.OVERWRITE);
         trafficProperties.setAllowedTags(Collections.emptySet());
         trafficProperties.setWhitelistAction(TrafficWhitelistAction.STRIP);
+        trafficProperties.setRejectHttpStatus(200);
+        trafficProperties.getResponseEcho().setEnabled(false);
+        trafficProperties.getResponseEcho().setDebugHeaderName("");
+        trafficProperties.setTrustedProxyCidrs(Collections.emptyList());
+        trafficProperties.setTrustedProxyCount(0);
         if (nacosRuleListener != null) {
             nacosRuleListener.receiveAppConfig("[]");
             nacosRuleListener.receiveGlobalConfig("[]");
@@ -1034,6 +1050,193 @@ class SampleCloudTrafficIntegrationTest {
                 ORDER_VO_TYPE_REF
         ));
         assertThat(mergedAppVo.getTrafficTag()).isEqualTo("v2");
+    }
+
+    @Test
+    @DisplayName("增强切片: Traffic Triad 全链路透传、扩展谓词(METHOD+ANT_PATH+EXISTS+万分位+盐值)与按需响应回显")
+    void testPrecisionCanaryTriadPropagationAndResponseEcho() {
+        if (nacosRuleListener == null) {
+            return;
+        }
+        trafficProperties.getResponseEcho().setEnabled(true);
+        trafficProperties.getResponseEcho().setDebugHeaderName("X-Traffic-Debug");
+
+        TrafficRule precisionRule = TrafficRule.builder()
+                .id("rule-precision-triad")
+                .name("精准写接口万分位灰度")
+                .priority(1)
+                .targetTag("v2")
+                .laneName("lane-checkout-v2")
+                .hashSalt("exp-2026-q4")
+                .percentageDecimal(100.0d)
+                .conditions(List.of(
+                        TrafficCondition.builder()
+                                .fieldSource(TrafficFieldSource.METHOD)
+                                .operator(TrafficMatchOperator.EXACT)
+                                .expectedValue("POST")
+                                .build(),
+                        TrafficCondition.builder()
+                                .fieldSource(TrafficFieldSource.PATH)
+                                .operator(TrafficMatchOperator.ANT_PATH)
+                                .expectedValue("/sample/cloud/traffic/order/**")
+                                .build(),
+                        TrafficCondition.builder()
+                                .fieldSource(TrafficFieldSource.HEADER)
+                                .fieldName("X-Experiment-Group")
+                                .operator(TrafficMatchOperator.EXISTS)
+                                .build()
+                ))
+                .build();
+        nacosRuleListener.receiveAppConfig(JsonUtil.toJsonString(List.of(precisionRule)));
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.set("X-Experiment-Group", "beta-cohort");
+        headers.set("X-Traffic-Debug", "1");
+
+        ResponseEntity<Result<OrderFulfillmentVO>> response = restTemplate.exchange(
+                "http://localhost:" + port + "/sample/cloud/traffic/order/precision-canary?orderNo=ORD-TRIAD-001",
+                HttpMethod.POST,
+                new HttpEntity<>(headers),
+                ORDER_VO_TYPE_REF
+        );
+
+        OrderFulfillmentVO vo = extractOrderFulfillment(response);
+        assertThat(vo.getTrafficTag()).isEqualTo("v2");
+        assertThat(vo.getTrafficLane()).isEqualTo("lane-checkout-v2");
+        assertThat(vo.getMatchedRule()).isEqualTo("rule-precision-triad");
+        assertThat(vo.getVisitedNodes()).contains(
+                "PrecisionEntry[tag=v2, lane=lane-checkout-v2, rule=rule-precision-triad]",
+                "OrderService[inst=inst-order-gray, tag=v2]",
+                "LogisticsService[inst=inst-logistics-gray, tag=v2]"
+        );
+        // 验证响应头三元组按需调试回显
+        assertThat(response.getHeaders().getFirst(TrafficConstants.HEADER_TRAFFIC_TAG)).isEqualTo("v2");
+        assertThat(response.getHeaders().getFirst(TrafficConstants.HEADER_TRAFFIC_LANE)).isEqualTo("lane-checkout-v2");
+        assertThat(response.getHeaders().getFirst(TrafficConstants.HEADER_TRAFFIC_RULE)).isEqualTo("rule-precision-triad");
+    }
+
+    @Test
+    @DisplayName("增强切片: Routable Health Guard 提前剔除灰度僵尸节点(unhealthy/weight=0)，平滑降级或 4210 强阻断")
+    void testZombieGrayNodesEliminatedByRoutableHealthGuard() {
+        discoveryClient.setInstances("order-service", List.of(
+                new DefaultServiceInstance("inst-order-base", "order-service", "127.0.0.1", port, false,
+                        Map.of("tag", "default", "nacos.healthy", "true", "nacos.weight", "1.0")),
+                new DefaultServiceInstance("inst-order-gray-zombie1", "order-service", "127.0.0.1", port, false,
+                        Map.of("tag", "v2", "nacos.healthy", "false", "nacos.weight", "1.0")),
+                new DefaultServiceInstance("inst-order-gray-zombie2", "order-service", "127.0.0.1", port, false,
+                        Map.of("tag", "v2", "nacos.healthy", "true", "nacos.weight", "0"))
+        ));
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.set(TrafficConstants.HEADER_TRAFFIC_TAG, "v2");
+
+        // 1. 默认 fallback-to-default=true：前置剔除僵尸后平滑降级至健康基线，零 503
+        OrderFulfillmentVO vo = extractOrderFulfillment(restTemplate.exchange(
+                "http://localhost:" + port + "/sample/cloud/traffic/policy/zombie-health-guard?orderNo=ORD-ZOMBIE-001",
+                HttpMethod.GET,
+                new HttpEntity<>(headers),
+                ORDER_VO_TYPE_REF
+        ));
+        assertThat(vo.getVisitedNodes()).contains(
+                "OrderService[inst=inst-order-base, tag=default]",
+                "LogisticsService[inst=inst-logistics-gray, tag=v2]"
+        );
+
+        // 2. 开启 strict-lane=true：前置剔除僵尸后立即 4210 阻断
+        trafficProperties.setStrictLane(true);
+        ResponseEntity<String> strictResp = restTemplate.exchange(
+                "http://localhost:" + port + "/sample/cloud/traffic/policy/zombie-health-guard?orderNo=ORD-ZOMBIE-002",
+                HttpMethod.GET,
+                new HttpEntity<>(headers),
+                String.class
+        );
+        assertThat(strictResp.getBody()).contains("4210");
+    }
+
+    @Test
+    @DisplayName("增强切片: 显式出站标头覆写线程上下文与声明式 @TrafficTag(\"baseline\") 临时回归基线")
+    void testExplicitOutboundOverrideAndDeclarativeBaseline() {
+        discoveryClient.setInstances("order-service", List.of(
+                new DefaultServiceInstance("inst-order-base", "order-service", "127.0.0.1", port, false, Map.of("tag", "default")),
+                new DefaultServiceInstance("inst-order-gray", "order-service", "127.0.0.1", port, false, Map.of("tag", "v2")),
+                new DefaultServiceInstance("inst-order-v3", "order-service", "127.0.0.1", port, false, Map.of("tag", "v3"))
+        ));
+        discoveryClient.setInstances("logistics-service", List.of(
+                new DefaultServiceInstance("inst-logistics-base", "logistics-service", "127.0.0.1", port, false, Map.of("tag", "default")),
+                new DefaultServiceInstance("inst-logistics-gray", "logistics-service", "127.0.0.1", port, false, Map.of("tag", "v2")),
+                new DefaultServiceInstance("inst-logistics-v3", "logistics-service", "127.0.0.1", port, false, Map.of("tag", "v3"))
+        ));
+
+        HttpHeaders v2Headers = new HttpHeaders();
+        v2Headers.set(TrafficConstants.HEADER_TRAFFIC_TAG, "v2");
+        OrderFulfillmentVO overrideVo = extractOrderFulfillment(restTemplate.exchange(
+                "http://localhost:" + port + "/sample/cloud/traffic/order/explicit-override?overrideTag=v3&orderNo=ORD-OVR-001",
+                HttpMethod.GET,
+                new HttpEntity<>(v2Headers),
+                ORDER_VO_TYPE_REF
+        ));
+        assertThat(overrideVo.getTrafficTag()).isEqualTo("v3");
+        assertThat(overrideVo.getVisitedNodes()).contains(
+                "OrderService[inst=inst-order-v3, tag=v3]",
+                "LogisticsService[inst=inst-logistics-v3, tag=v3]"
+        );
+
+        OrderFulfillmentVO baseVo = extractOrderFulfillment(restTemplate.exchange(
+                "http://localhost:" + port + "/sample/cloud/traffic/policy/declarative-baseline?orderNo=ORD-DECL-BASE",
+                HttpMethod.GET,
+                new HttpEntity<>(v2Headers),
+                ORDER_VO_TYPE_REF
+        ));
+        assertThat(baseVo.getTrafficTag()).isNull();
+        assertThat(baseVo.getVisitedNodes()).contains(
+                "DeclarativeBaselineEntry[tag=none]",
+                "OrderService[inst=inst-order-base, tag=default]",
+                "LogisticsService[inst=inst-logistics-base, tag=default]"
+        );
+    }
+
+    @Test
+    @DisplayName("可观测切片: 验证 /actuator/health 无阻塞 traffic 探针与升级版 /actuator/traffic/simulate 路由预测")
+    void testActuatorHealthProbeAndEnhancedSimulate() {
+        ResponseEntity<Map<String, Object>> healthResp = restTemplate.exchange(
+                "http://localhost:" + port + "/actuator/health",
+                HttpMethod.GET,
+                null,
+                new ParameterizedTypeReference<>() {}
+        );
+        assertThat(healthResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> healthBody = healthResp.getBody();
+        assertThat(healthBody).isNotNull();
+        assertThat(healthBody.get("status")).isEqualTo("UP");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> components = (Map<String, Object>) healthBody.get("components");
+        assertThat(components).containsKey("traffic");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> trafficHealth = (Map<String, Object>) components.get("traffic");
+        assertThat(trafficHealth.get("status")).isEqualTo("UP");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> details = (Map<String, Object>) trafficHealth.get("details");
+        assertThat(details.get("nonBlocking")).isEqualTo(true);
+
+        trafficProperties.setStrictLaneServices(Set.of("order-service"));
+        Map<String, Object> simPayload = Map.of(
+                "headers", "{\"X-Traffic-Tag\":\"v2\"}",
+                "path", "/sample/cloud/traffic/order/dispatch",
+                "method", "GET",
+                "targetService", "order-service"
+        );
+        ResponseEntity<Map<String, Object>> simResp = restTemplate.exchange(
+                "http://localhost:" + port + "/actuator/traffic/simulate",
+                HttpMethod.POST,
+                new HttpEntity<>(simPayload),
+                new ParameterizedTypeReference<>() {}
+        );
+        assertThat(simResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        Map<String, Object> simBody = simResp.getBody();
+        assertThat(simBody).isNotNull();
+        assertThat(simBody.get("resolvedSource")).as("simulate response body: %s", simBody).isEqualTo("HEADER");
+        assertThat(simBody.get("effectiveTag")).isEqualTo("v2");
+        assertThat(simBody.get("strictLaneRequired")).isEqualTo(true);
     }
 
     /**

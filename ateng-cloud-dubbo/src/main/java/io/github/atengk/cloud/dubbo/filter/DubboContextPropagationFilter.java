@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Dubbo 全链路四维上下文透传、零信任边界防卫与无损快照恢复过滤器
@@ -61,6 +62,7 @@ public class DubboContextPropagationFilter implements Filter, BaseFilter.Listene
 
     private static final String PASSTHROUGH_CLEANUP_KEYS_ATTR = DubboContextPropagationFilter.class.getName() + ".PASSTHROUGH_KEYS";
     private static final String DYNAMIC_TRAFFIC_HEADER_ATTR = DubboContextPropagationFilter.class.getName() + ".TRAFFIC_HEADER";
+    private static final Pattern VALID_TRAFFIC_TAG_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
 
     private static final String[] CONSUMER_MANAGED_ATTACHMENT_KEYS = {
             MessageHeaderConstants.TRACE_ID,
@@ -453,12 +455,16 @@ public class DubboContextPropagationFilter implements Filter, BaseFilter.Listene
             }
         }
 
-        // 5. 还原流量染色路由标记与泳道上下文（对齐 ateng.cloud.traffic.enabled 与 header-name）
+        // 5. 还原流量染色路由标记与泳道上下文（对齐 ateng.cloud.traffic.enabled 与 header-name，同步基线归一化与防伪消毒）
         if (DubboTrafficPropagationSupport.isTrafficPropagationEnabled(environment)) {
             String trafficTag = resolveInboundTrafficTag(invocation, trafficHeaderName);
-            String trafficLane = DubboAttachmentSupport.getInboundAttachment(invocation, DubboTrafficPropagationSupport.TRAFFIC_LANE);
-            String trafficRule = DubboAttachmentSupport.getInboundAttachment(invocation, DubboTrafficPropagationSupport.TRAFFIC_RULE);
-            DubboTrafficPropagationSupport.restore(trafficTag, trafficLane, trafficRule, trafficHeaderName);
+            if (trafficTag != null) {
+                String trafficLane = DubboAttachmentSupport.getInboundAttachment(invocation, DubboTrafficPropagationSupport.TRAFFIC_LANE);
+                String trafficRule = DubboAttachmentSupport.getInboundAttachment(invocation, DubboTrafficPropagationSupport.TRAFFIC_RULE);
+                DubboTrafficPropagationSupport.restore(trafficTag, trafficLane, trafficRule, trafficHeaderName);
+            } else {
+                DubboTrafficPropagationSupport.clear();
+            }
         }
 
         // 6. 还原直接上游源服务标识 X-Origin-Service 至 MDC（入站缺失时清空外层残留，出口 finally 精准恢复）
@@ -519,20 +525,39 @@ public class DubboContextPropagationFilter implements Filter, BaseFilter.Listene
 
     @Nullable
     private String resolveInboundTrafficTag(Invocation invocation, String trafficHeaderName) {
+        String rawTag = null;
         if (StringUtils.hasText(trafficHeaderName) && !TRAFFIC_TAG.equals(trafficHeaderName)) {
-            String customTag = DubboAttachmentSupport.getInboundAttachment(invocation, trafficHeaderName);
-            if (StringUtils.hasText(customTag)) {
-                return customTag;
-            }
+            rawTag = DubboAttachmentSupport.getInboundAttachment(invocation, trafficHeaderName);
         }
-        String trafficTag = DubboAttachmentSupport.getInboundAttachment(invocation, TRAFFIC_TAG);
-        if (!StringUtils.hasText(trafficTag)) {
-            trafficTag = DubboAttachmentSupport.getInboundAttachment(invocation, "trafficTag");
+        if (!StringUtils.hasText(rawTag)) {
+            rawTag = DubboAttachmentSupport.getInboundAttachment(invocation, TRAFFIC_TAG);
         }
-        if (!StringUtils.hasText(trafficTag)) {
-            trafficTag = DubboAttachmentSupport.getInboundAttachment(invocation, CommonConstants.TAG_KEY);
+        if (!StringUtils.hasText(rawTag)) {
+            rawTag = DubboAttachmentSupport.getInboundAttachment(invocation, "trafficTag");
         }
-        return trafficTag;
+        if (!StringUtils.hasText(rawTag)) {
+            rawTag = DubboAttachmentSupport.getInboundAttachment(invocation, CommonConstants.TAG_KEY);
+        }
+        return sanitizeInboundTrafficTag(rawTag);
+    }
+
+    @Nullable
+    static String sanitizeInboundTrafficTag(@Nullable String rawTag) {
+        if (!StringUtils.hasText(rawTag) || DubboContextHeaderSupport.containsControlChars(rawTag)) {
+            return null;
+        }
+        String trimmed = rawTag.trim();
+        if ("null".equalsIgnoreCase(trimmed)
+                || "default".equalsIgnoreCase(trimmed)
+                || "baseline".equalsIgnoreCase(trimmed)
+                || "none".equalsIgnoreCase(trimmed)) {
+            return null;
+        }
+        if (!VALID_TRAFFIC_TAG_PATTERN.matcher(trimmed).matches()) {
+            log.debug("[DUBBO-CONTEXT] 忽略非法格式的入站流量染色标签，已归一化丢弃");
+            return null;
+        }
+        return trimmed;
     }
 
     private ProviderLocaleSnapshot handleProviderLocale(Invocation invocation, @Nullable AtengDubboProperties properties) {

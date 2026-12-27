@@ -19,46 +19,44 @@
 
 确立 `ateng-cloud-traffic` 作为微服务全域流量治理、泳道隔离与灰度调度的核心底座：
 
-1. **全域独立 Starter 定位与双模兼容 (Universal Traffic Starter)**：
-   - 独立孵化 `ateng-cloud-traffic`，统管微服务全链路流量染色模型、泳道状态与灰度调度策略；
-   - 核心规则模型与上下文仅依赖 `ateng-boot-core`，天然兼容 WebFlux 响应式网关与 Servlet 阻塞式业务微服务。
-2. **双写双读流量上下文与生命周期管理 (Context Dual-Write & Async Propagation)**：
-   - 构建 `TrafficContextHolder`，基于 `TransmittableThreadLocal` 存储当前请求的流量标签与泳道元数据；
-   - 入站过滤器自动将标签同步双写至 SLF4J MDC（`X-Traffic-Tag`），保证业务日志天然带标；
-   - 接入 `ateng-boot-core` 的 `AsyncContextSnapshotProvider` SPI 与 TTL，实现异步线程池任务 100% 上下文穿透；在 Filter 出口处的 `finally` 块中强制执行幂等清理，彻底杜绝线程复用污染。
-3. **Spring Cloud LoadBalancer 三层复合责任链调度 (Three-Tier Routing Chain)**：
-   - 实现 `TrafficTagServiceInstanceListSupplier` 实例过滤器；
-   - 与 Nacos 前置协议剥离防线、同机房亲和及平滑启动预热构成严格嵌套的复合调度责任链：
-     `DiscoveryClient` ➔ `Caching(3s)` ➔ `NonHttpDubboServiceInstanceListSupplier` (协议剥离防线，可选 Nacos 依赖存在时激活) ➔ `TrafficTagServiceInstanceListSupplier` (灰度版本隔离) ➔ `ZonePreferenceServiceInstanceListSupplier` (机房亲和) ➔ `NacosWarmupLoadBalancer` (平滑预热加权轮询)；
-   - 在 `Caching` 与 `TrafficTag` 之间通过 `context.getClassLoader()` 动态探测并借助内部静态 `Helper` 安全隔离挂载 `NonHttpDubboServiceInstanceListSupplier`（缺失 `ateng-cloud-nacos` 时零异常直通降级），防止东西向 Feign/RestClient/RestTemplate/WebClient 在全灰度 HTTP 实例与未染色 Dubbo 实例共存场景下将 Dubbo 误选为基线节点或干扰严格泳道隔离判定；协议剥离防线优先于业务版本隔离级，业务版本隔离级优先于物理机房亲和级，机房亲和级优先于启动预热加权级。
-4. **轻量内聚规则引擎与一致性哈希粘性切流 (Sticky Hash & Lightweight Matcher)**：
-   - 交付强类型 `TrafficRule` 与 `TrafficCondition` 模型，支持 `EXACT`、`NOT_EXACT`、`IN`、`NOT_IN`、`PREFIX`、`SUFFIX`、`CONTAINS`、`REGEX`（内建线程安全有界 LRU 预编译缓存）高效谓词；坚决杜绝引入 SpEL 等重量级脚本引擎；反向谓词（`NOT_EXACT` / `NOT_IN`）在请求缺失该字段（`null`）时按“不属于排除集合”判定为 `true`；
-   - 百分比抽样基于 `MurmurHash3` 一致性哈希实现，以 **100 桶（`0 ~ 99`）** 作为单值 `percentage` 与区间 `percentageRange: [min, max)` 的统一基准空间，支持指定 hash 依据（userId、IP、Cookie、Header、Query），确保从单值放量演进为多金丝雀分桶时 100% 零横跳且与 `/actuator/traffic/simulate` 的 `hashBucket` 完全自洽。
-5. **三级规则分级消解与 Nacos 原子热更 (Hierarchical Rule Resolution & Hermetic Offline)**：
-   - 构建「Nacos 应用专属规则 `${spring.application.name}-traffic-rules.json` ➔ Nacos 全局通用规则 `traffic-rules.json` ➔ 本地 YAML 静态保底规则 `ateng.cloud.traffic.rules`」三级规则供给体系；
-   - 在 `OVERWRITE` 策略下按三级瀑布非空回退，在 `MERGE` 策略下合并三级规则并按 `priority` 升序排序；内存采用 `AtomicReference<List<TrafficRule>>` 快照实现零锁原子无感热更；
-   - 缺省韧性自检：在配置中心未开启或网络不可达时，自动退化至本地静态规则（`PropertiesTrafficRuleProvider`）与 Header 透传模式，保障本地开发与 CI 离线自洽。
-6. **平滑降级、多粒度严格隔离与跨跳泳道穿透保持 (Resilient Fallback, Selective Strict Isolation & Lane Continuity)**：
-   - 默认策略 `fallbackToDefault: true`：目标灰度实例列表为空时平滑降级至基线实例，杜绝 503 报警；
-   - 多粒度强隔离策略：支持全局开关 `strictLane: true`、按目标服务名集合 `strictLaneServices`、或按特定灰度标签集合 `strictLaneTags`（忽略大小写）精细化激活强隔离，未匹配灰度实例时直接抛出受管业务异常（`4210 STRICT_LANE_BLOCK` Fail-Fast），同时允许非受保护服务继续平滑降级；
-   - 跨跳泳道穿透保持与现代 HTTP 客户端自动透传：中间服务降级至基线后维持原始 `TrafficTag`，`RestTemplateCustomizer` 与 Spring 6 `RestClientCustomizer` 统一复用 `TrafficClientHttpRequestInterceptor` 向下游自动透传（且不覆盖调用方显式有效的同名标头）。
-7. **声明式泳道绑定与确定性恢复 (Declarative Lane Binding & Safe Recovery)**：
-   - 交付 `@TrafficTag` 声明式注解与轻量 AOP 切面，支持在方法或类上显式绑定流量标签（支持常数字符串与 `${...}` 属性占位符，坚决杜绝 SpEL 动态求值以防范 RCE）；
-   - 支持通过 `override = true/false` 控制覆盖与继承语义；出口 `finally` 块 100% 还原上级上下文。
-8. **多金丝雀版本分桶切流与区间放量 (Multi-Canary Partitioning & Range Slicing)**：
-   - 规则模型扩展 `percentageRange: [min, max)` 半开区间，与 MurmurHash3 100 桶基准深度协同，无侵入支持多灰度分支互斥放量与并行验证；向后兼容单值 `percentage`；对越界非法范围执行解析级防御隔离。
-9. **双栈物理隔离评估与全客户端东西向透传 (Dual-Stack Evaluation & Universal Client Propagation)**：
-   - **Servlet 阻塞栈**：自动装配 `TrafficContextFilter`、`RestTemplateCustomizer` 与 Spring 6 `RestClientCustomizer`（复用 `TrafficClientHttpRequestInterceptor`），以及按需独立装配并在 `ateng-cloud-feign` 存在时平滑让位的 `TrafficFeignRequestInterceptor`；
-   - **WebFlux 响应式栈（编译期 `optional` 物理隔离）**：在 `ConditionalOnWebApplication.Type.REACTIVE` 下通过 `AtengTrafficReactiveAutoConfiguration` 独立装配 `ReactiveTrafficContextWebFilter`（适配 `ReactiveTrafficEvaluationContext`）与 `WebClientCustomizer`（`TrafficExchangeFilterFunction`），复用无栈 `TrafficInboundTagResolver` 并通过 Mutated `ServerHttpRequest` Header 与 Reactor `Context` 双通道对称透传流量标签，严守 ADR-0006 零 Servlet 污染铁律。
-10. **全景可观测性端点与内外部纵深防伪白名单 (Observability & Defense-in-Depth Whitelist Guard)**：
-    - 提供 `/actuator/traffic` 端点展示当前内存生效规则快照（含 Nacos 应用/全局与本地静态规则统计），并提供 POST `/actuator/traffic/simulate` 纳秒级无副作用沙箱匹配接口；
-    - 接入 Micrometer 多维状态度量指标（`ateng.cloud.traffic.requests.total`、`ateng.cloud.traffic.rules.active`）；
-    - 引入 `allowed-tags` 白名单机制与 `STRIP | REJECT` 处置策略，对外部入站 Header/Query 及动态规则产出的 `targetTag` 执行统一纵深校验，构筑应用层防伪造与防误配安全屏障。
+1. **全域独立 Starter 定位、启动期防呆与统一实例身份 (Universal Starter & Fail-Fast Boot)**：
+   - 独立孵化 `ateng-cloud-traffic`，统管微服务全链路流量染色模型、泳道状态与灰度调度策略；核心规则模型与上下文仅依赖 `ateng-boot-core`，天然兼容 WebFlux 响应式网关与 Servlet 阻塞式业务微服务；
+   - 提供 `ateng.cloud.traffic.tag` 统一实例身份配置与零依赖 `AtengTrafficPropertiesValidator` 启动期强校验器：对非法配置（非法 `header-name` / `param-name`、`cache-ttl <= 0`、非法 `trusted-proxy-cidrs` / 负 `trusted-proxy-count`、`reject-http-status` 越界、非法 `max-content-size`、非正指标基数上限、非法本地静态规则 `4213`）立即 Fail-Fast 阻断启动，对高危组合（如未配白名单却开启 `REJECT`、全局 `strict-lane=true` 等）输出结构化 `[ATENG-TRAFFIC-DIAG]` 诊断告警。
+2. **三元组流量上下文、异步/响应式桥接与防污染清理 (Traffic Triad & Symmetric Lifecycle)**：
+   - 构建 `TrafficContextHolder`，基于 `TransmittableThreadLocal` 统一维护流量三元组（`Traffic Triad`）：`X-Traffic-Tag`（`tag`）、`X-Traffic-Lane`（`laneName`）与 `X-Traffic-Rule`（`matchedRule`），同步双写至 SLF4J MDC，读路径零写副作用（修复只读回填导致 TTL 残留隐患），并提供 `captureSnapshot` / `restoreSnapshot` / `openScope`（`AutoCloseable`）对称原语；
+   - 接入 `ateng-boot-core` 的 `AsyncContextSnapshotProvider`（支持前序快照捕获还原与同实例去重）及 Micrometer `context-propagation` `TrafficContextThreadLocalAccessor`（可选依赖，零侵入融入 Reactor 3.5+ / Spring 6.1+ 自动上下文传播）；
+   - 入站 Servlet 过滤器在 `finally` 块中无条件幂等清理 `TrafficContextHolder` 与三元组 MDC，彻底杜绝容器工作线程复用污染；并在配置开启 `response-echo`（支持全量或 `debug-header-name` 按需触发）时向响应头回显三元组以便联调排障。
+3. **前置协议剥离 + 可路由健康防线的复合负载均衡责任链 (Routable-Health Three-Tier Chain)**：
+   - 在 Spring Cloud LoadBalancer 责任链中确立五级严格时序：
+     `DiscoveryClient` ➔ `Caching(3s)` ➔ `NonHttpDubboServiceInstanceListSupplier`（可选协议剥离防线）➔ `TrafficRoutableHealthServiceInstanceListSupplier`（可路由健康防线）➔ `TrafficTagServiceInstanceListSupplier`（业务灰度版本隔离）➔ `ZonePreferenceServiceInstanceListSupplier`（机房亲和）➔ `NacosWarmupLoadBalancer`（平滑预热加权轮询）；
+   - `TrafficRoutableHealthServiceInstanceListSupplier` 在灰度过滤之前提前剔除 `nacos.healthy=false`、`nacos.weight <= 0 / NaN / Infinite`、`nacos.enabled=false` / `enabled=false` 僵尸节点以及重试排除实例（`ATTR_RETRY_EXCLUDED_INSTANCES`），彻底杜绝僵尸灰度节点骗过空池检测引发请求黑洞或逃逸严格隔离；
+   - `TrafficTagServiceInstanceListSupplier` 采用 `Flux.deferContextual` 按「显式 `RequestData` 标头（最高优）➔ `lane-continuity` 下 Reactor `ContextView`（`TrafficContext.class` / `ateng.gateway.trafficTag`）➔ `TrafficContextHolder` / MDC」解析有效标签，配合拦截器首位插入确保显式出站覆盖即时生效；
+   - 父上下文通过 `static BeanPostProcessor` 校准全局 `LoadBalancerCacheProperties.ttl` 至 `ateng.cloud.traffic.cache-ttl`（默认 `3s`，仅当用户未显式配置 `spring.cloud.loadbalancer.cache.ttl` 时生效），且 `AtengTrafficEnvironmentPostProcessor` 在 `ateng.cloud.traffic.enabled=false` 时完全让位。
+4. **零 SpEL 16 谓词规则引擎、万分位高精度与正交实验盐值 (16-Operator Engine & Basis-Point Sticky Hash)**：
+   - 强类型 `TrafficRule` 与 `TrafficCondition` 支持 8 种字段源（`HEADER`、`QUERY`、`COOKIE`、`PATH`、`METHOD`、`USER_ID`、`TENANT_ID`、`IP`）与 16 种无 SpEL 原生谓词（`EXACT`、`NOT_EXACT`、`IN`、`NOT_IN`、`PREFIX`、`NOT_PREFIX`、`SUFFIX`、`NOT_SUFFIX`、`CONTAINS`、`NOT_CONTAINS`、`REGEX`、`CIDR`、`NOT_CIDR`、`ANT_PATH`、`EXISTS`、`NOT_EXISTS`）；`CIDR` 复用 `ateng-boot-core` `CidrMatcher` 纯字节零 DNS 匹配，`REGEX` 内建嵌套量词静态 ReDoS 防卫、4096 字符输入长度熔断及 `ReentrantLock` 守护的 256 容量 LRU 缓存；
+   - 规则模型原生支持 `laneName`、`applyServices`（按应用名精准限定作用域）、`[validFrom, validTo)` 生效时间窗（兼容零模块 Jackson ISO-8601 字符串与 Epoch 毫秒时间戳）、`percentageDecimal`（万分位 `0.00 ~ 100.00`，`0.01%` 放量精度）与 `hashSalt`（正交实验盐值）；
+   - 百分比抽样基于 32 位 `MurmurHash3` 扩展至 **10,000 万分位基点空间（`0 ~ 9999`）**，通过 `bucket = basisPoint / 100` 与既有 100 桶（`0 ~ 99`）保持单调兼容；评估优先级严格遵循 `percentageRange ➔ percentageDecimal ➔ percentage`，100% 放行时缺失 `hashKey` 仍命中以防漏放；热路径采用预排序只读规则列表免去每次请求排序分配。
+5. **受管 Nacos 动态规则引擎、语义防暴毙与本地 Failover 快照 (Managed Nacos Rule Engine)**：
+   - 构建「Nacos 应用专属规则 `${spring.application.name}-traffic-rules.json` ➔ Nacos 全局通用规则 `traffic-rules.json` ➔ 本地 YAML 静态保底规则 `ateng.cloud.traffic.rules`」三级规则体系，完整支持 `OVERWRITE` 与 `MERGE` 以及 `prefer-app-rule=false`（全局优先于应用）的对称排序；
+   - `NacosTrafficRuleListener` 遵循「先注册监听器再初始拉取防竞态、同 DataId 物理去重、销毁标志与 `ReentrantLock` 串行更新防虚拟线程 Pinning、`DataSize max-content-size`（默认 `1MB`）与 `FAIL_ON_TRAILING_TOKENS` 防畸形报文、SHA-256 指纹防回声、`TrafficRuleValidator`（`4213`）全量语义校验 Fail-Safe 保留 LKG 快照、`ignore-blank-config` 防空白误清与 `allow-empty-rules` 控制显式 `[]` 下线、反射监听 Nacos `CONNECTED` 重连事件自动补偿拉取」工业级闭环；
+   - 配套 `TrafficLocalSnapshotStore`（复用 `FileUtil` 路径清洗与原子写盘）将校验通过的纯 JSON 快照原子持久化至本地磁盘，在冷启动 Nacos 不可达时自动回放保障业务可用性，并在远端显式清空（`[]`）时同步落盘 `[]` 防止重启后旧快照复活。
+6. **零信任入口防伪、可信代理 IP 守卫与纵深白名单闭环 (Zero-Trust Inbound & Trusted Proxy Guard)**：
+   - 提供三级入口通道门控（`allow-inbound-tag` / `allow-header-tag` / `allow-query-tag`）与 `allowed-tags` 忽略大小写白名单及严格标签格式校验（`^[A-Za-z0-9._-]{1,64}$`，禁 `"null"` 与控制字符）；对未授权或非法标头执行 `STRIP`（Servlet 通过轻量请求包装器对下游隐藏伪造标头并呈现权威三元组，WebFlux 通过 `mutate()` 对称清洗与覆写）或 `REJECT`（返回 `4212` 及可配物理 HTTP 状态码 `200`/`400`/`403`）；所有入站日志均经 CRLF 清洗截断防日志注入；
+   - 真实客户端 IP 解析默认 Fail-Closed（`trusted-proxy-count=0` 且 `trusted-proxy-cidrs=[]` 仅采信物理 `remoteAddr`），支持按 CIDR 白名单（复用 `CidrMatcher`）或受控代理跳数解析并剥离端口与 IPv6 scope；身份回退默认关闭 `allow-query-identity-fallback=false` 防御 URL 拼接越权蹭灰度。
+7. **跨栈与跨协议全链路协同（Servlet/WebFlux/Gateway 桥接/Dubbo/响应式 `@TrafficTag`）**：
+   - **Servlet 与 `WebClient` 解耦**：`AtengTrafficWebClientAutoConfiguration` 按 `@ConditionalOnClass(WebClient.class)` 独立挂载 `TrafficExchangeFilterFunction`（插入首位），使标准 Servlet 微服务内部使用 `WebClient` 时同样无缝透传三元组；`RestTemplate` / `RestClient` 拦截器同样插入首位并按 `TrafficContext` 透传三元组且不覆盖显式有效标头；
+   - **Gateway 无侵入桥接**：`AtengTrafficGatewayBridgeAutoConfiguration`（`@AutoConfigureBefore(AtengGatewayAutoConfiguration)`）在检测到 `ateng-cloud-gateway` 共存时自动注册 `TrafficGatewayTagResolverBridge`，复用网关已验真的身份/IP/规范路径属性直接将 `ateng-cloud-traffic` 动态规则引擎无缝接入边缘网关，零修改网关源码；
+   - **Dubbo 跨协议协同**：`ateng-cloud-dubbo` 的 Provider 标签对齐 `ateng.cloud.traffic.tag` 兜底链、Cluster/Consumer 过滤器的 `tag.force` 与 `ateng.cloud.traffic.strict-lane` / `strict-lane-services` / `strict-lane-tags` / `fallback-to-default=false` 实时联动，入站附件同步执行基线别名归一与格式清洗；
+   - **声明式 `@TrafficTag` 全栈增强**：支持 `lane` 属性、基线别名临时清标（如 `@TrafficTag("baseline")`），并在返回 `Mono` / `Flux` 时经类隔离桥接自动执行 `.contextWrite(...)` 绑定响应式上下文，严守零 SpEL 防 RCE 红线。
+8. **字节码隔离低基数监控、纯内存无阻塞 K8s 探针与升级版诊断沙箱 (Observability & Health)**：
+   - `TrafficMetricsManager` 将全部 `io.micrometer.*` 引用隔离至静态内部类 `MicrometerBridge`（缺失 Micrometer 时零 `NoClassDefFoundError` 且全部上报 `Throwable` 旁路）；白名单异常维度强制归并至 `__unauthorized__`，`service`（默认 128）与 `tag`（默认 64）超限时归并至 `__overflow__` 并记录溢出水位；覆盖 `gray_hit`、`baseline_hit`、`fallback`、`fallback_denied`、`strict_blocked`、`whitelist_stripped`、`whitelist_rejected`、`rule_matched`、`nacos_failsafe` 全状态；
+   - `AtengTrafficActuatorAutoConfiguration` 独立隔离 Actuator 依赖，提供纯内存零网络 I/O 的双栈健康探针（`AtengTrafficHealthIndicator` / `AtengTrafficReactiveHealthIndicator`），默认 `down-on-degraded=false` 保持 `UP` 并透出 `degraded=true` 与详尽诊断详情，防 K8s 探针雪崩；
+   - `/actuator/traffic` 只读端点新增本机 `instanceTag`、Nacos 指纹/Fail-Safe/快照状态、低基数水位及 `include-rule-details` 脱敏门禁；`POST /actuator/traffic/simulate` 严密隔离管理员线程上下文（`fallbackToThreadContext=false`），完整模拟「Header ➔ Query ➔ Rule ➔ Whitelist ➔ 路由强隔离预测」，输出 `resolvedSource`、`effectiveTag`、`hashBasisPoint`、`ruleTraces` 与 `routingPrediction`（受 `simulate-enabled` 门禁管控）。
 
 ## Consequences
 
-- 彻底攻克微服务东西向 Feign / RestTemplate 调用的灰度断流问题，达成端到端闭环的全链路金丝雀灰度能力；
-- 统一了流量染色规则模型与配置规范，消除了各中间件各自定义标签的碎片化乱象；
-- 百分比分流具备会话粘性保障，消除了数据震荡与状态冲突；
-- 兼顾互联网高可用容灾与金融级强隔离需求；
-- 单测与 CI 构建 100% 离线自洽，无物理 Nacos 强依赖。
+- 彻底攻克微服务东西向 HTTP（`RestTemplate`/`RestClient`/`WebClient`/OpenFeign）、响应式网关与 Dubbo RPC 全链路的灰度断流、僵尸节点黑洞与跨协议语义割裂问题；
+- 从入站代理头防伪、白名单防高基数 OOM、规则 ReDoS/语义 Fail-Safe 校验到本地磁盘 Failover 快照，全面补齐生产级零信任安全与高可用容灾闭环；
+- 万分位高精度切流与正交实验盐值支撑大流量精细化放量与多实验并行无干扰；
+- 低基数 Micrometer 指标、纯内存无阻塞 K8s 探针与全管线模拟沙箱让生产观测与发布前演练具备工业级可维护性；
+- 单元测试与 Sample 集成测试默认 100% 离线自洽，并支持 `-Dspring.profiles.active=local` 一键切换真实 Nacos Config/Naming 集群闭环联调。

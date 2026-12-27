@@ -17,11 +17,14 @@ import org.apache.dubbo.rpc.cluster.filter.ClusterFilter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.boot.context.properties.bind.Bindable;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.core.env.Environment;
 import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * Dubbo 消费端集群层金丝雀流量染色与标签路由前置注入过滤器 ({@link ClusterFilter})
@@ -78,7 +81,7 @@ public class DubboTrafficTagClusterFilter implements ClusterFilter, BaseFilter.L
                 ? trafficSnapshot.tag()
                 : resolveFallbackTrafficTag(invocation, headerName);
 
-        if (!DubboAttachmentSupport.isValidAttachmentValue(tag)) {
+        if (!DubboAttachmentSupport.isValidAttachmentValue(tag) || isBaselineTrafficTag(tag)) {
             DubboAttachmentSupport.removeOutboundAttachments(invocation, getManagedKeys(headerName));
             if (invocation != null) {
                 invocation.put(CLUSTER_INJECTED_ROUTE_ATTR, null);
@@ -87,7 +90,7 @@ public class DubboTrafficTagClusterFilter implements ClusterFilter, BaseFilter.L
         }
 
         String trimmedTag = tag.trim();
-        boolean tagForce = resolveTagForce(invocation, trafficProps);
+        boolean tagForce = resolveTagForce(invocation, trafficProps, invoker, environment, trimmedTag);
         String tagForceStr = String.valueOf(tagForce);
 
         if (log.isDebugEnabled()) {
@@ -195,6 +198,20 @@ public class DubboTrafficTagClusterFilter implements ClusterFilter, BaseFilter.L
     }
 
     static boolean resolveTagForce(@Nullable Invocation invocation, @Nullable AtengDubboTrafficProperties traffic) {
+        return resolveTagForce(invocation, traffic, null, null, null);
+    }
+
+    /**
+     * 解析是否启用 Dubbo 强隔离标签路由 ({@code dubbo.force.tag})：
+     * 依次检查显式 Invocation 附件、{@code ateng.cloud.dubbo.traffic.tag-force}，
+     * 并联动同步 {@code ateng.cloud.traffic.strict-lane}、{@code strict-lane-services}（匹配远端应用名与接口名）、
+     * {@code strict-lane-tags} 以及 {@code fallback-to-default=false}。
+     */
+    static boolean resolveTagForce(@Nullable Invocation invocation,
+                                   @Nullable AtengDubboTrafficProperties traffic,
+                                   @Nullable Invoker<?> invoker,
+                                   @Nullable Environment environment,
+                                   @Nullable String activeTag) {
         if (invocation != null) {
             String explicitForce = findTagForceAttachment(invocation, true);
             if (explicitForce != null) {
@@ -207,7 +224,87 @@ public class DubboTrafficTagClusterFilter implements ClusterFilter, BaseFilter.L
                 }
             }
         }
-        return traffic != null && traffic.isTagForce();
+        if (traffic != null && traffic.isTagForce()) {
+            return true;
+        }
+        return isGlobalTrafficStrictLaneRequired(invoker, environment, activeTag);
+    }
+
+    private static boolean isGlobalTrafficStrictLaneRequired(@Nullable Invoker<?> invoker,
+                                                             @Nullable Environment environment,
+                                                             @Nullable String activeTag) {
+        if (environment == null) {
+            return false;
+        }
+        Boolean strictLane = environment.getProperty("ateng.cloud.traffic.strict-lane", Boolean.class);
+        if (Boolean.TRUE.equals(strictLane)) {
+            return true;
+        }
+        Boolean fallbackToDefault = environment.getProperty("ateng.cloud.traffic.fallback-to-default", Boolean.class);
+        if (Boolean.FALSE.equals(fallbackToDefault)) {
+            return true;
+        }
+        if (StringUtils.hasText(activeTag) && containsIgnoreCase(bindStringList(environment, "ateng.cloud.traffic.strict-lane-tags"), activeTag)) {
+            return true;
+        }
+        List<String> strictServices = bindStringList(environment, "ateng.cloud.traffic.strict-lane-services");
+        if (!strictServices.isEmpty() && invoker != null) {
+            String remoteApp = invoker.getUrl() != null ? invoker.getUrl().getRemoteApplication() : null;
+            if (containsIgnoreCase(strictServices, remoteApp)) {
+                return true;
+            }
+            String interfaceName = DubboAttachmentSupport.resolveInterfaceName(invoker);
+            if (containsIgnoreCase(strictServices, interfaceName)) {
+                return true;
+            }
+            String serviceName = DubboAttachmentSupport.resolveServiceName(invoker);
+            return containsIgnoreCase(strictServices, serviceName);
+        }
+        return false;
+    }
+
+    private static List<String> bindStringList(Environment environment, String propertyKey) {
+        try {
+            List<String> bound = Binder.get(environment)
+                    .bind(propertyKey, Bindable.listOf(String.class))
+                    .orElse(List.of());
+            if (!bound.isEmpty()) {
+                return bound;
+            }
+        } catch (Throwable ignored) {
+            // Binder 绑定回退至逗号分隔字符串读取
+        }
+        String raw = environment.getProperty(propertyKey);
+        if (!StringUtils.hasText(raw)) {
+            return List.of();
+        }
+        return Arrays.stream(raw.split(","))
+                .map(String::trim)
+                .filter(StringUtils::hasText)
+                .toList();
+    }
+
+    private static boolean containsIgnoreCase(List<String> candidates, @Nullable String target) {
+        if (candidates == null || candidates.isEmpty() || !StringUtils.hasText(target)) {
+            return false;
+        }
+        String normalized = target.trim();
+        for (String candidate : candidates) {
+            if (candidate != null && candidate.trim().equalsIgnoreCase(normalized)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isBaselineTrafficTag(@Nullable String tag) {
+        if (!StringUtils.hasText(tag)) {
+            return true;
+        }
+        String trimmed = tag.trim();
+        return "default".equalsIgnoreCase(trimmed)
+                || "baseline".equalsIgnoreCase(trimmed)
+                || "none".equalsIgnoreCase(trimmed);
     }
 
     @Nullable

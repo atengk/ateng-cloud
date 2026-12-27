@@ -243,10 +243,12 @@ public class AtengDubboAutoConfiguration {
                 }
                 // 单引擎 Jakarta Validation 3.0 校验由 DubboValidationFilter 全权承接，不再注入原生 validation="true" 杜绝双重校验与 Javassist 开销
                 var trafficProps = properties.getTraffic();
-                if (trafficProps != null && StringUtils.hasText(trafficProps.getProviderTag())
-                        && !StringUtils.hasText(providerConfig.getTag())
+                if (!StringUtils.hasText(providerConfig.getTag())
                         && !hasNativeProperty("dubbo.provider.tag")) {
-                    providerConfig.setTag(trafficProps.getProviderTag().trim());
+                    String resolvedProviderTag = resolveProviderTag(trafficProps);
+                    if (StringUtils.hasText(resolvedProviderTag)) {
+                        providerConfig.setTag(resolvedProviderTag);
+                    }
                 }
                 var overloadProps = properties.getOverload();
                 if (overloadProps != null && overloadProps.isEnabled()) {
@@ -428,6 +430,44 @@ public class AtengDubboAutoConfiguration {
                 return properties.getProtocol().getName().trim();
             }
             return null;
+        }
+
+        @Nullable
+        private String resolveProviderTag(@Nullable io.github.atengk.cloud.dubbo.properties.AtengDubboTrafficProperties trafficProps) {
+            // 统一跨模块实例标签回退链：dubbo.provider.tag (外层已判) -> ateng.cloud.dubbo.traffic.provider-tag
+            // -> ateng.cloud.traffic.tag -> X_TRAFFIC_TAG -> ateng.cloud.nacos.metadata.traffic-tag
+            if (trafficProps != null && StringUtils.hasText(trafficProps.getProviderTag())) {
+                return normalizeNonBaselineTag(trafficProps.getProviderTag());
+            }
+            if (environment != null) {
+                String[] fallbackKeys = {
+                        "ateng.cloud.traffic.tag",
+                        "X_TRAFFIC_TAG",
+                        "ateng.cloud.nacos.metadata.traffic-tag"
+                };
+                for (String key : fallbackKeys) {
+                    String val = environment.getProperty(key);
+                    if (StringUtils.hasText(val)) {
+                        return normalizeNonBaselineTag(val);
+                    }
+                }
+            }
+            return null;
+        }
+
+        @Nullable
+        private static String normalizeNonBaselineTag(@Nullable String raw) {
+            if (!StringUtils.hasText(raw)) {
+                return null;
+            }
+            String trimmed = raw.trim();
+            if ("default".equalsIgnoreCase(trimmed)
+                    || "baseline".equalsIgnoreCase(trimmed)
+                    || "none".equalsIgnoreCase(trimmed)
+                    || "null".equalsIgnoreCase(trimmed)) {
+                return null;
+            }
+            return trimmed;
         }
 
         @Override

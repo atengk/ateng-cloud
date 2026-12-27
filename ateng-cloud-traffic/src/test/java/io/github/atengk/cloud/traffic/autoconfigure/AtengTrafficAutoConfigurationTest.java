@@ -39,10 +39,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 class AtengTrafficAutoConfigurationTest {
 
     private final ApplicationContextRunner nonWebRunner = new ApplicationContextRunner()
-            .withConfiguration(AutoConfigurations.of(AtengTrafficAutoConfiguration.class));
+            .withConfiguration(AutoConfigurations.of(
+                    AtengTrafficAutoConfiguration.class,
+                    AtengTrafficActuatorAutoConfiguration.class
+            ));
 
     private final WebApplicationContextRunner servletRunner = new WebApplicationContextRunner()
-            .withConfiguration(AutoConfigurations.of(AtengTrafficAutoConfiguration.class));
+            .withConfiguration(AutoConfigurations.of(
+                    AtengTrafficAutoConfiguration.class,
+                    AtengTrafficActuatorAutoConfiguration.class
+            ));
 
     @AfterEach
     void tearDown() {
@@ -107,12 +113,17 @@ class AtengTrafficAutoConfigurationTest {
     }
 
     @Test
-    @DisplayName("测试当 Classpath 缺失 MeterRegistry 时，平滑跳过 TrafficMetricsManager 装配")
+    @DisplayName("测试当 Classpath 缺失 MeterRegistry 时，TrafficMetricsManager 以纯内存隔离模式零异常装配且未绑定注册表")
     void testMetricsManagerDisabledWhenMeterRegistryMissing() {
         nonWebRunner
                 .withClassLoader(new org.springframework.boot.test.context.FilteredClassLoader(io.micrometer.core.instrument.MeterRegistry.class))
                 .run(context -> {
-                    assertThat(context).doesNotHaveBean(TrafficMetricsManager.class);
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(TrafficMetricsManager.class);
+                    TrafficMetricsManager manager = context.getBean(TrafficMetricsManager.class);
+                    assertThat(manager.isRegistryBound()).isFalse();
+                    manager.recordGrayHit("order-service", "v2");
+                    assertThat(manager.getTotalRequests()).isEqualTo(1L);
                 });
     }
 

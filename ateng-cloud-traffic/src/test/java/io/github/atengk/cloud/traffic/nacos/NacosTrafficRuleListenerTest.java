@@ -13,12 +13,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.mock.env.MockEnvironment;
 
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 
@@ -46,6 +48,9 @@ class NacosTrafficRuleListenerTest {
     private AtengTrafficProperties properties;
     private MockEnvironment environment;
 
+    @TempDir
+    Path tempSnapshotDir;
+
     @BeforeEach
     void setUp() {
         properties = new AtengTrafficProperties();
@@ -53,6 +58,8 @@ class NacosTrafficRuleListenerTest {
         nacosProps.setEnabled(true);
         nacosProps.setGroup("DEFAULT_GROUP");
         nacosProps.setGlobalDataId("traffic-rules.json");
+        nacosProps.getLocalSnapshot().setEnabled(true);
+        nacosProps.getLocalSnapshot().setDirectory(tempSnapshotDir.toString());
         properties.setNacos(nacosProps);
 
         environment = new MockEnvironment();

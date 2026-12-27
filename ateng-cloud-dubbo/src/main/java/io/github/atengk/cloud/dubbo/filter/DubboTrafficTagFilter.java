@@ -63,11 +63,12 @@ public class DubboTrafficTagFilter implements Filter, BaseFilter.Listener {
             tag = (trafficSnapshot != null && trafficSnapshot.hasTag())
                     ? trafficSnapshot.tag()
                     : DubboTrafficTagClusterFilter.resolveFallbackTrafficTag(invocation, headerName);
-            if (!DubboAttachmentSupport.isValidAttachmentValue(tag)) {
+            if (!DubboAttachmentSupport.isValidAttachmentValue(tag)
+                    || DubboTrafficTagClusterFilter.isBaselineTrafficTag(tag)) {
                 DubboAttachmentSupport.removeOutboundAttachments(invocation, DubboTrafficTagClusterFilter.getManagedKeys(headerName));
                 return invoker.invoke(invocation);
             }
-            tagForce = DubboTrafficTagClusterFilter.resolveTagForce(invocation, traffic);
+            tagForce = DubboTrafficTagClusterFilter.resolveTagForce(invocation, traffic, invoker, environment, tag.trim());
         }
 
         String trimmedTag = tag.trim();

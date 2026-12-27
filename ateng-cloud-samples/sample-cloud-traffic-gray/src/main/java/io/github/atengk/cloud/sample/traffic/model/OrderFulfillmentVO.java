@@ -29,6 +29,16 @@ public class OrderFulfillmentVO implements Serializable {
     private String trafficTag;
 
     /**
+     * 当前执行流所属逻辑泳道名称 (Traffic Triad 成员)
+     */
+    private String trafficLane;
+
+    /**
+     * 命中的动态/静态分流规则标识 (Traffic Triad 成员)
+     */
+    private String matchedRule;
+
+    /**
      * 业务用户 ID
      */
     private String userId;
@@ -106,6 +116,22 @@ public class OrderFulfillmentVO implements Serializable {
 
     public void setTrafficTag(String trafficTag) {
         this.trafficTag = trafficTag;
+    }
+
+    public String getTrafficLane() {
+        return trafficLane;
+    }
+
+    public void setTrafficLane(String trafficLane) {
+        this.trafficLane = trafficLane;
+    }
+
+    public String getMatchedRule() {
+        return matchedRule;
+    }
+
+    public void setMatchedRule(String matchedRule) {
+        this.matchedRule = matchedRule;
     }
 
     public String getUserId() {

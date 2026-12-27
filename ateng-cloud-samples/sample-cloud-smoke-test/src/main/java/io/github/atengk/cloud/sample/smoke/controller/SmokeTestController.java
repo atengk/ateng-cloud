@@ -1,6 +1,10 @@
 package io.github.atengk.cloud.sample.smoke.controller;
 
 import io.github.atengk.boot.core.model.Result;
+import io.github.atengk.cloud.traffic.metrics.TrafficMetricsManager;
+import io.github.atengk.cloud.traffic.properties.AtengTrafficPropertiesValidator;
+import io.github.atengk.cloud.traffic.rule.matcher.TrafficRuleMatcher;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -20,6 +24,19 @@ import java.util.Map;
 @RestController
 @RequestMapping("/sample/cloud/smoke")
 public class SmokeTestController {
+
+    private final ObjectProvider<TrafficRuleMatcher> trafficRuleMatcherProvider;
+    private final ObjectProvider<TrafficMetricsManager> trafficMetricsManagerProvider;
+    private final ObjectProvider<AtengTrafficPropertiesValidator> trafficValidatorProvider;
+
+    public SmokeTestController(
+            ObjectProvider<TrafficRuleMatcher> trafficRuleMatcherProvider,
+            ObjectProvider<TrafficMetricsManager> trafficMetricsManagerProvider,
+            ObjectProvider<AtengTrafficPropertiesValidator> trafficValidatorProvider) {
+        this.trafficRuleMatcherProvider = trafficRuleMatcherProvider;
+        this.trafficMetricsManagerProvider = trafficMetricsManagerProvider;
+        this.trafficValidatorProvider = trafficValidatorProvider;
+    }
 
     /**
      * 冒烟存活心跳探针
@@ -48,7 +65,10 @@ public class SmokeTestController {
         components.put("feign", "LOADED");
         components.put("dubbo", "LOADED");
         components.put("sentinel", "LOADED");
-        components.put("traffic", "LOADED");
+        boolean trafficReady = trafficRuleMatcherProvider.getIfAvailable() != null
+                && trafficMetricsManagerProvider.getIfAvailable() != null
+                && trafficValidatorProvider.getIfAvailable() != null;
+        components.put("traffic", trafficReady ? "LOADED" : "MISSING");
         components.put("gateway", "OPTIONAL_ISOLATED");
         components.put("seata", "STANDALONE_ON_DEMAND");
         statusMap.put("components", components);

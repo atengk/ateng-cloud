@@ -231,7 +231,7 @@ class TrafficRuleMatcherTest {
     }
 
     @Test
-    @DisplayName("ThreadLocal 上下文兜底提取测试 (UserContextHolder 与 TenantContextHolder)")
+    @DisplayName("SimpleTrafficEvaluationContext 默认隔离线程上下文防沙箱误读，显式开启回退后正确提取 Holder")
     void testContextHolderFallback() {
         UserContextHolder.setUserId("user_context_holder_888");
         TenantContextHolder.setTenantId("tenant_holder_bj");
@@ -245,9 +245,15 @@ class TrafficRuleMatcherTest {
                 ))
                 .build();
 
-        // context 中不传显式 userId 和 tenantId，验证自动回退至 Holder
-        TrafficEvaluationContext context = SimpleTrafficEvaluationContext.builder().build();
-        assertThat(matcher.matches(rule, context)).isTrue();
+        // 1. 默认隔离（fallbackToThreadContext=false）：绝不误读当前线程的业务上下文
+        TrafficEvaluationContext isolatedContext = SimpleTrafficEvaluationContext.builder().build();
+        assertThat(matcher.matches(rule, isolatedContext)).isFalse();
+
+        // 2. 显式开启线程上下文回退：命中 UserContextHolder / TenantContextHolder
+        TrafficEvaluationContext fallbackContext = SimpleTrafficEvaluationContext.builder()
+                .fallbackToThreadContext(true)
+                .build();
+        assertThat(matcher.matches(rule, fallbackContext)).isTrue();
     }
 
     @Test

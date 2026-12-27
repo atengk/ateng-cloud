@@ -4,10 +4,12 @@ import io.github.atengk.cloud.nacos.loadbalancer.NacosWarmupLoadBalancer;
 import io.github.atengk.cloud.nacos.loadbalancer.NonHttpDubboServiceInstanceListSupplier;
 import io.github.atengk.cloud.nacos.loadbalancer.ZonePreferenceServiceInstanceListSupplier;
 import io.github.atengk.cloud.nacos.properties.AtengNacosProperties;
+import io.github.atengk.cloud.traffic.autoconfigure.AtengTrafficLoadBalancerAutoConfiguration;
 import io.github.atengk.cloud.traffic.exception.TrafficRoutingException;
 import io.github.atengk.cloud.traffic.properties.AtengTrafficProperties;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.cloud.client.DefaultServiceInstance;
@@ -17,6 +19,7 @@ import org.springframework.cloud.client.discovery.simple.SimpleDiscoveryClient;
 import org.springframework.cloud.client.discovery.simple.SimpleDiscoveryProperties;
 import org.springframework.cloud.client.loadbalancer.DefaultRequest;
 import org.springframework.cloud.loadbalancer.cache.LoadBalancerCacheProperties;
+import org.springframework.cloud.loadbalancer.config.LoadBalancerCacheAutoConfiguration;
 import org.springframework.cloud.loadbalancer.core.ReactorLoadBalancer;
 import org.springframework.cloud.loadbalancer.core.RoundRobinLoadBalancer;
 import org.springframework.cloud.loadbalancer.core.ServiceInstanceListSupplier;
@@ -47,33 +50,53 @@ class AtengTrafficLoadBalancerClientConfigurationTest {
             );
 
     @Test
-    @DisplayName("测试客户端子上下文正确装配三层责任链提供者与轮询选择器")
+    @DisplayName("测试客户端子上下文正确装配复合责任链（ZonePreference -> TrafficTag -> RoutableHealth -> NonHttpDubbo）与轮询选择器")
     void testClientContextBeans() {
         contextRunner.run(context -> {
             assertThat(context).hasSingleBean(ServiceInstanceListSupplier.class);
             ServiceInstanceListSupplier supplier = context.getBean(ServiceInstanceListSupplier.class);
-            // 验证责任链结构：ZonePreference -> TrafficTag -> NonHttpDubbo -> Caching
+            // 验证责任链结构：ZonePreference -> TrafficTag -> TrafficRoutableHealth -> NonHttpDubbo -> Caching
             assertThat(supplier).isInstanceOf(ZonePreferenceServiceInstanceListSupplier.class);
             ZonePreferenceServiceInstanceListSupplier zoneSupplier = (ZonePreferenceServiceInstanceListSupplier) supplier;
             assertThat(zoneSupplier.getDelegate()).isInstanceOf(TrafficTagServiceInstanceListSupplier.class);
             TrafficTagServiceInstanceListSupplier trafficSupplier = (TrafficTagServiceInstanceListSupplier) zoneSupplier.getDelegate();
-            assertThat(trafficSupplier.getDelegate()).isInstanceOf(NonHttpDubboServiceInstanceListSupplier.class);
+            assertThat(trafficSupplier.getDelegate()).isInstanceOf(TrafficRoutableHealthServiceInstanceListSupplier.class);
+            TrafficRoutableHealthServiceInstanceListSupplier healthSupplier =
+                    (TrafficRoutableHealthServiceInstanceListSupplier) trafficSupplier.getDelegate();
+            assertThat(healthSupplier.getDelegate()).isInstanceOf(NonHttpDubboServiceInstanceListSupplier.class);
 
             assertThat(context).hasSingleBean(ReactorLoadBalancer.class);
             assertThat(context.getBean(ReactorLoadBalancer.class)).isInstanceOf(NacosWarmupLoadBalancer.class);
-            assertThat(context).hasSingleBean(LoadBalancerCacheProperties.class);
-
-            LoadBalancerCacheProperties cacheProps = context.getBean(LoadBalancerCacheProperties.class);
-            assertThat(cacheProps.getTtl()).isEqualTo(Duration.ofSeconds(3));
+            // 子上下文不再注册无效的 LoadBalancerCacheProperties 副本，由父容器 BeanPostProcessor 统一收敛
+            assertThat(context).doesNotHaveBean(LoadBalancerCacheProperties.class);
         });
     }
 
     @Test
-    @DisplayName("测试客户端子上下文从环境或配置属性正确读取自定义缓存 TTL")
+    @DisplayName("测试父容器 BeanPostProcessor 对齐全局 LoadBalancerCacheProperties 默认 3s 与自定义 TTL 且尊重显式 Spring 配置")
     void testCustomCacheTtlBinding() {
-        contextRunner.withPropertyValues("ateng.cloud.traffic.cache-ttl=10s").run(context -> {
+        ApplicationContextRunner parentRunner = new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengTrafficLoadBalancerAutoConfiguration.class,
+                        LoadBalancerCacheAutoConfiguration.class
+                ));
+
+        parentRunner.run(context -> {
+            LoadBalancerCacheProperties cacheProps = context.getBean(LoadBalancerCacheProperties.class);
+            assertThat(cacheProps.getTtl()).isEqualTo(Duration.ofSeconds(3));
+        });
+
+        parentRunner.withPropertyValues("ateng.cloud.traffic.cache-ttl=10s").run(context -> {
             LoadBalancerCacheProperties cacheProps = context.getBean(LoadBalancerCacheProperties.class);
             assertThat(cacheProps.getTtl()).isEqualTo(Duration.ofSeconds(10));
+        });
+
+        parentRunner.withPropertyValues(
+                "ateng.cloud.traffic.cache-ttl=10s",
+                "spring.cloud.loadbalancer.cache.ttl=25s"
+        ).run(context -> {
+            LoadBalancerCacheProperties cacheProps = context.getBean(LoadBalancerCacheProperties.class);
+            assertThat(cacheProps.getTtl()).isEqualTo(Duration.ofSeconds(25));
         });
     }
 

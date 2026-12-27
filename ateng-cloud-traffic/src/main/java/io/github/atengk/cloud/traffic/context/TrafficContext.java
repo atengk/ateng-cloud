@@ -65,6 +65,10 @@ public class TrafficContext implements Serializable {
         return new TrafficContext(tag, laneName, matchedRule, null);
     }
 
+    public static TrafficContext of(String tag, String laneName, String matchedRule, Map<String, Object> metadata) {
+        return new TrafficContext(tag, laneName, matchedRule, metadata);
+    }
+
     public String getTag() {
         return tag;
     }
