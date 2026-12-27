@@ -9,6 +9,7 @@ import io.github.atengk.cloud.sentinel.code.SentinelResultCode;
 import io.github.atengk.cloud.sentinel.endpoint.SentinelBlockCounter;
 import io.github.atengk.cloud.sentinel.fallback.SentinelBlockTracked;
 import io.github.atengk.cloud.sentinel.properties.AtengSentinelProperties;
+import io.github.atengk.cloud.sentinel.util.SentinelMaskingUtil;
 import io.github.atengk.cloud.sentinel.util.SentinelServletUtil;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -30,7 +31,7 @@ import java.lang.reflect.UndeclaredThrowableException;
 /**
  * Sentinel {@code @SentinelResource} 切面逃逸与受管降级异常全局兜底处理器
  * <p>
- * 同时覆盖三类场景并统一对齐 HTTP 429/503 物理状态码与 {@code X-Sentinel-Block-Rule} / {@code Retry-After} 响应头：
+ * 同时覆盖三类场景并统一对齐 HTTP 429/503/403 物理状态码与 {@code X-Sentinel-Block-Rule} / {@code Retry-After} 响应头：
  * <ol>
  *   <li>标注 {@code @SentinelResource} 且未配置 {@code blockHandler} 时逃逸的 {@link BlockException}；</li>
  *   <li>动态代理或反射包装的 {@link UndeclaredThrowableException} / {@link InvocationTargetException}；</li>
@@ -131,7 +132,7 @@ public class SentinelBlockExceptionAdvice implements HandlerExceptionResolver, O
         if (response != null) {
             if (response.isCommitted()) {
                 log.warn("Response already committed, skip Sentinel advice response write: path='{}'",
-                        request != null ? request.getRequestURI() : "unknown");
+                        SentinelMaskingUtil.sanitizeForLog(request != null ? request.getRequestURI() : "unknown", 256));
                 return new ModelAndView();
             }
             try {
@@ -149,7 +150,7 @@ public class SentinelBlockExceptionAdvice implements HandlerExceptionResolver, O
      *
      * @param ex      Sentinel 阻断异常
      * @param request 当前 HTTP 请求
-     * @return 对齐 HTTP 429/503 与 {@link SentinelResultCode} 的响应实体
+     * @return 对齐 HTTP 429/503/403 与 {@link SentinelResultCode} 的响应实体
      */
     @ExceptionHandler(BlockException.class)
     public ResponseEntity<Result<Void>> handleBlockException(BlockException ex, HttpServletRequest request) {
@@ -161,7 +162,7 @@ public class SentinelBlockExceptionAdvice implements HandlerExceptionResolver, O
      *
      * @param ex      代理未受检包装异常
      * @param request 当前 HTTP 请求
-     * @return 对齐 HTTP 429/503 与 {@link SentinelResultCode} 的响应实体
+     * @return 对齐 HTTP 429/503/403 与 {@link SentinelResultCode} 的响应实体
      * @throws Throwable 当内部不包含 Sentinel 阻断或受管降级异常时原样重新抛出
      */
     public ResponseEntity<Result<Void>> handleUndeclaredThrowableException(
@@ -179,7 +180,7 @@ public class SentinelBlockExceptionAdvice implements HandlerExceptionResolver, O
      *
      * @param ex      反射调用目标异常
      * @param request 当前 HTTP 请求
-     * @return 对齐 HTTP 429/503 与 {@link SentinelResultCode} 的响应实体
+     * @return 对齐 HTTP 429/503/403 与 {@link SentinelResultCode} 的响应实体
      * @throws Throwable 当内部不包含 Sentinel 阻断或受管降级异常时原样重新抛出
      */
     public ResponseEntity<Result<Void>> handleInvocationTargetException(
@@ -198,7 +199,7 @@ public class SentinelBlockExceptionAdvice implements HandlerExceptionResolver, O
      *
      * @param ex      业务异常实例
      * @param request 当前 HTTP 请求
-     * @return 对齐 HTTP 429/503 与 {@link SentinelResultCode} 的响应实体
+     * @return 对齐 HTTP 429/503/403 与 {@link SentinelResultCode} 的响应实体
      */
     public ResponseEntity<Result<Void>> handleBusinessException(
             BusinessException ex,
@@ -266,10 +267,12 @@ public class SentinelBlockExceptionAdvice implements HandlerExceptionResolver, O
             boolean skipCounter,
             String resource) {
         AtengSentinelProperties.BlockAdviceProperties adviceProps = properties.getBlockAdvice();
+        AtengSentinelProperties.OriginParserProperties originProps = properties.getOriginParser();
         AtengSentinelProperties.BlockCodeMode codeMode = adviceProps.getCodeMode();
         HttpStatus targetStatus = SentinelServletUtil.determineHttpStatus(resultCode, codeMode);
         String ruleType = SentinelServletUtil.determineRuleType(resultCode);
-        String clientIp = SentinelServletUtil.resolveClientIp(request);
+        String clientIp = SentinelServletUtil.resolveClientIp(
+                request, originProps.getTrustedProxyCidrs(), originProps.getTrustedProxyCount());
         String origin = SentinelServletUtil.resolveOriginSafely(originParser, request);
         String traceId = SentinelServletUtil.resolveTraceId();
 
@@ -279,12 +282,17 @@ public class SentinelBlockExceptionAdvice implements HandlerExceptionResolver, O
 
         int bodyCode = SentinelServletUtil.resolveBodyResultCode(resultCode, targetStatus, codeMode);
         HttpHeaders headers = SentinelServletUtil.createBlockHeaders(
-                ruleType, adviceProps.resolveEffectiveRetryAfter(targetStatus));
+                ruleType, adviceProps.resolveEffectiveRetryAfter(targetStatus.value()));
         HttpStatus responseStatus = adviceProps.isHttpStatusAlign() ? targetStatus : HttpStatus.OK;
         String path = request != null ? request.getRequestURI() : "unknown";
 
         log.warn("Sentinel advice intercepted block/degrade: rule={}, code={}, status={}, path='{}', clientIp='{}', origin='{}', traceId='{}', skipCounter={}",
-                ruleType, bodyCode, responseStatus.value(), path, clientIp, origin, traceId, skipCounter);
+                ruleType, bodyCode, responseStatus.value(),
+                SentinelMaskingUtil.sanitizeForLog(path, 256),
+                SentinelMaskingUtil.sanitizeForLog(clientIp, 64),
+                SentinelMaskingUtil.sanitizeForLog(origin, 128),
+                SentinelMaskingUtil.sanitizeForLog(traceId, 64),
+                skipCounter);
 
         return new ResponseEntity<>(Result.fail(bodyCode, resultCode.getMsg()), headers, responseStatus);
     }

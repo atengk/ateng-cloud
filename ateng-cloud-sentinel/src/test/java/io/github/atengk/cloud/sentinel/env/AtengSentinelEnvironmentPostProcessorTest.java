@@ -36,8 +36,9 @@ class AtengSentinelEnvironmentPostProcessorTest {
 
         assertThat(environment.getProperty(AtengSentinelEnvironmentPostProcessor.FEIGN_SENTINEL_ENABLED))
                 .isEqualTo("true");
-        assertThat(environment.getProperty(AtengSentinelEnvironmentPostProcessor.PATH_MAPPING_SENTINEL_PANORAMA))
-                .isEqualTo("sentinel-panorama");
+        // 连字符路径映射已统一收敛至 AtengSentinelActuatorAutoConfiguration 的 PathMapper，后置处理器不再硬注入
+        assertThat(environment.containsProperty(AtengSentinelEnvironmentPostProcessor.PATH_MAPPING_SENTINEL_PANORAMA))
+                .isFalse();
         assertThat(environment.getPropertySources().contains(AtengSentinelEnvironmentPostProcessor.PROPERTY_SOURCE_NAME))
                 .isTrue();
     }

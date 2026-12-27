@@ -8,6 +8,7 @@ import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.cloud.sentinel.code.SentinelResultCode;
 import io.github.atengk.cloud.sentinel.endpoint.SentinelBlockCounter;
 import io.github.atengk.cloud.sentinel.properties.AtengSentinelProperties;
+import io.github.atengk.cloud.sentinel.util.SentinelMaskingUtil;
 import io.github.atengk.cloud.sentinel.util.SentinelServletUtil;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -20,11 +21,11 @@ import org.springframework.http.HttpStatus;
  *
  * <p>实现物理 HTTP 状态码与强类型 {@link Result} 业务契约的双重对齐：
  * <ul>
- *     <li>限流保护 (Flow / Param / System / Authority)：返回 HTTP 429 Too Many Requests</li>
+ *     <li>限流保护 (Flow / Param / System / Authority)：返回 HTTP 429 Too Many Requests（{@code HTTP_STATUS} 模式下授权阻断对齐 403）</li>
  *     <li>降级熔断 (Degrade)：返回 HTTP 503 Service Unavailable</li>
  * </ul>
  * 统一将阻断详情包装为 {@link SentinelResultCode} 对应业务错误体，输出 {@code X-Sentinel-Block-Rule}
- * 及可选 {@code Retry-After} 响应头，杜绝裸文本扩散。
+ * 及可选 {@code Retry-After} 响应头，杜绝裸文本扩散，并对所有日志输出字段执行 CRLF 防注入清洗。
  * </p>
  *
  * @author Ateng
@@ -64,11 +65,13 @@ public class AtengBlockExceptionHandler implements BlockExceptionHandler {
     @Override
     public void handle(HttpServletRequest request, HttpServletResponse response, String resourceName, BlockException e) throws Exception {
         AtengSentinelProperties.BlockHandlerProperties handlerProps = properties.getBlockHandler();
+        AtengSentinelProperties.OriginParserProperties originProps = properties.getOriginParser();
         AtengSentinelProperties.BlockCodeMode codeMode = handlerProps.getCodeMode();
         SentinelResultCode resultCode = determineResultCode(e);
         HttpStatus httpStatus = SentinelServletUtil.determineHttpStatus(e, codeMode);
         String ruleType = determineRuleType(e);
-        String clientIp = SentinelServletUtil.resolveClientIp(request);
+        String clientIp = SentinelServletUtil.resolveClientIp(
+                request, originProps.getTrustedProxyCidrs(), originProps.getTrustedProxyCount());
         String origin = resolveOriginSafely(originParser, request);
         String traceId = SentinelServletUtil.resolveTraceId();
 
@@ -76,16 +79,21 @@ public class AtengBlockExceptionHandler implements BlockExceptionHandler {
             blockCounter.recordBlock(e, resourceName, clientIp, traceId, origin);
         }
 
-        String requestPath = request != null ? request.getRequestURI() : "unknown";
+        String safeResource = SentinelMaskingUtil.sanitizeForLog(resourceName, 256);
+        String safePath = SentinelMaskingUtil.sanitizeForLog(request != null ? request.getRequestURI() : "unknown", 256);
+        String safeIp = SentinelMaskingUtil.sanitizeForLog(clientIp, 64);
+        String safeOrigin = SentinelMaskingUtil.sanitizeForLog(origin, 128);
+        String safeTraceId = SentinelMaskingUtil.sanitizeForLog(traceId, 64);
+
         if (response == null) {
             log.warn("HttpServletResponse is null, skip Sentinel block handler response write: resource='{}', rule={}, code={}, status={}, path='{}', clientIp='{}', origin='{}', traceId='{}'",
-                    resourceName, ruleType, resultCode.name(), httpStatus.value(), requestPath, clientIp, origin, traceId);
+                    safeResource, ruleType, resultCode.name(), httpStatus.value(), safePath, safeIp, safeOrigin, safeTraceId);
             return;
         }
 
         if (response.isCommitted()) {
             log.warn("Response already committed, skip Sentinel block handler response write: resource='{}', rule={}, code={}, status={}, path='{}', clientIp='{}', origin='{}', traceId='{}'",
-                    resourceName, ruleType, resultCode.name(), httpStatus.value(), requestPath, clientIp, origin, traceId);
+                    safeResource, ruleType, resultCode.name(), httpStatus.value(), safePath, safeIp, safeOrigin, safeTraceId);
             return;
         }
 
@@ -93,11 +101,11 @@ public class AtengBlockExceptionHandler implements BlockExceptionHandler {
                 ? httpStatus.value()
                 : HttpStatus.OK.value();
         int bodyCode = SentinelServletUtil.resolveBodyResultCode(resultCode, httpStatus, codeMode);
-        var headers = SentinelServletUtil.createBlockHeaders(ruleType, handlerProps.resolveEffectiveRetryAfter(httpStatus));
+        var headers = SentinelServletUtil.createBlockHeaders(ruleType, handlerProps.resolveEffectiveRetryAfter(httpStatus.value()));
         Result<Void> result = Result.fail(bodyCode, resultCode.getMsg());
 
         log.warn("Sentinel block triggered: resource='{}', rule={}, code={}, bodyCode={}, status={}, path='{}', clientIp='{}', origin='{}', traceId='{}'",
-                resourceName, ruleType, resultCode.name(), bodyCode, targetStatus, requestPath, clientIp, origin, traceId);
+                safeResource, ruleType, resultCode.name(), bodyCode, targetStatus, safePath, safeIp, safeOrigin, safeTraceId);
 
         SentinelServletUtil.writeBlockJsonResponse(response, objectMapper, targetStatus, headers, result);
     }

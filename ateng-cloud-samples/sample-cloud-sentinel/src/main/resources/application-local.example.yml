@@ -32,3 +32,8 @@ ateng:
         namespace: YOUR_NAMESPACE
         group-id: SENTINEL_GROUP
         data-id-prefix: sample-cloud-sentinel
+        read-timeout: 3s
+        allow-empty-rules: false
+        writable-enabled: false
+        local-snapshot:
+          enabled: true

@@ -1,22 +1,27 @@
 package io.github.atengk.cloud.sentinel.endpoint;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import io.github.atengk.cloud.sentinel.datasource.ManagedNacosRuleDataSource;
+import io.github.atengk.cloud.sentinel.event.SentinelCircuitBreakerObserver;
 
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Sentinel 全景健康与动态规则自省结构化报告对象
  *
- * <p>聚合五维全景生产观测视图：
+ * <p>聚合全维全景生产观测视图：
  * <ul>
- *     <li><b>基础概览 (Basic Overview)</b>：应用名、Sentinel 核心版本、健康状态 (UP) 与时间戳；</li>
- *     <li><b>Nacos 动态规则数据源总览 (Nacos Rules Datasource Overview)</b>：订阅开关、DataId 前缀契约、脱敏连接参数与数据源监听状态；</li>
- *     <li><b>内存动态规则快照 (In-Memory Rules Snapshot)</b>：Flow、Degrade、ParamFlow、System、Authority 5 大规则实时数量与核心参数列表；</li>
- *     <li><b>Web MVC 防卫配置快照 (Web MVC Config Snapshot)</b>：RESTful 路径清洗规则、来源解析契约与 HTTP 状态码对齐策略；</li>
- *     <li><b>阻断事件统计 (Block Metrics Snapshot)</b>：原子累加的阻断计数与最近一次阻断事件上下文快照。</li>
+ *     <li><b>基础概览</b>：应用名、Sentinel 版本、动态健康态（{@code UP}/{@code DEGRADED}/{@code DISABLED}）、全局开关、告警摘要与时间戳；</li>
+ *     <li><b>Nacos 受管规则数据源总览</b>：订阅开关、DataId 前缀契约、脱敏连接参数、实时健康态、本地快照与回写状态、Fail-Safe 脱敏记录；</li>
+ *     <li><b>内存动态规则快照</b>：Flow、Degrade、ParamFlow、System、Authority 5 大规则实时数量与明细；</li>
+ *     <li><b>Web MVC 与追踪防卫配置快照</b>：RESTful 路径清洗、可信代理溯源、阻断口径模式与跨入口对称豁免配置；</li>
+ *     <li><b>阻断事件与指标统计</b>：无锁累加阻断计数、最近事件及有界环形历史队列、运行时指标快照；</li>
+ *     <li><b>容量水位与实时熔断态</b>：资源槽链/上下文/来源基数水位及当前处于 {@code OPEN}/{@code HALF_OPEN} 的熔断器明细。</li>
  * </ul>
+ * 完整保留全部存量构造器签名以保障向后兼容。
  * </p>
  *
  * @author Ateng
@@ -30,8 +35,35 @@ public record SentinelPanoramaReport(
         NacosRulesReport nacosRules,
         InMemoryRulesReport inMemoryRules,
         WebMvcConfigReport webMvcConfig,
-        BlockMetricsReport blockMetrics
+        BlockMetricsReport blockMetrics,
+        boolean sentinelSwitchOn,
+        CapacityReport capacity,
+        CircuitBreakersReport circuitBreakers,
+        TraceConfigReport traceConfig,
+        Map<String, Long> telemetryCounters,
+        List<String> warnings
 ) implements Serializable {
+
+    public SentinelPanoramaReport {
+        telemetryCounters = telemetryCounters == null ? Collections.emptyMap() : Map.copyOf(telemetryCounters);
+        warnings = warnings == null ? Collections.emptyList() : List.copyOf(warnings);
+    }
+
+    /**
+     * 兼容存量 8 参数构造器
+     */
+    public SentinelPanoramaReport(
+            String status,
+            String appName,
+            String sentinelVersion,
+            long timestamp,
+            NacosRulesReport nacosRules,
+            InMemoryRulesReport inMemoryRules,
+            WebMvcConfigReport webMvcConfig,
+            BlockMetricsReport blockMetrics) {
+        this(status, appName, sentinelVersion, timestamp, nacosRules, inMemoryRules, webMvcConfig, blockMetrics,
+                true, null, null, null, Collections.emptyMap(), Collections.emptyList());
+    }
 
     /**
      * Nacos 动态规则数据源订阅报告
@@ -50,10 +82,40 @@ public record SentinelPanoramaReport(
             int dataSourceCount,
             List<String> dataSources,
             long failSafeCount,
-            String lastFailSafeError
+            String lastFailSafeError,
+            boolean allowEmptyRules,
+            boolean writableEnabled,
+            boolean localSnapshotEnabled,
+            boolean allSubscriptionsHealthy,
+            boolean usingLocalSnapshot,
+            List<ManagedNacosRuleDataSource.RuleSubscriptionStatus> subscriptions
     ) implements Serializable {
         public NacosRulesReport {
             dataSources = dataSources == null ? Collections.emptyList() : List.copyOf(dataSources);
+            subscriptions = subscriptions == null ? Collections.emptyList() : List.copyOf(subscriptions);
+        }
+
+        /**
+         * 兼容存量 14 参数构造器
+         */
+        public NacosRulesReport(
+                boolean enabled,
+                String prefix,
+                String groupId,
+                String serverAddr,
+                String namespace,
+                String username,
+                String password,
+                String accessKey,
+                String secretKey,
+                boolean subscribed,
+                int dataSourceCount,
+                List<String> dataSources,
+                long failSafeCount,
+                String lastFailSafeError) {
+            this(enabled, prefix, groupId, serverAddr, namespace, username, password, accessKey, secretKey,
+                    subscribed, dataSourceCount, dataSources, failSafeCount, lastFailSafeError,
+                    false, false, false, subscribed, false, Collections.emptyList());
         }
 
         /**
@@ -218,7 +280,11 @@ public record SentinelPanoramaReport(
             String tenantPrefix,
             List<String> originHeaders,
             String originHeadersOrder,
-            String originHeaderPrefix
+            String originHeaderPrefix,
+            int trustedProxyCount,
+            int trustedProxyCidrCount,
+            int maxDistinctOrigins,
+            String overflowOrigin
     ) implements Serializable {
 
         public OriginParserReport {
@@ -230,6 +296,24 @@ public record SentinelPanoramaReport(
                         .map(String::trim)
                         .toList();
             }
+        }
+
+        /**
+         * 兼容存量 9 参数构造器
+         */
+        public OriginParserReport(
+                String originHeader,
+                String gatewayHeader,
+                String defaultOrigin,
+                boolean enableClientIpFallback,
+                boolean enableTenantFallback,
+                String tenantPrefix,
+                List<String> originHeaders,
+                String originHeadersOrder,
+                String originHeaderPrefix) {
+            this(originHeader, gatewayHeader, defaultOrigin, enableClientIpFallback,
+                    enableTenantFallback, tenantPrefix, originHeaders, originHeadersOrder, originHeaderPrefix,
+                    1, 0, 256, "__overflow__");
         }
 
         /**
@@ -264,14 +348,22 @@ public record SentinelPanoramaReport(
     public record BlockHandlerReport(
             boolean enabled,
             boolean httpStatusAlign,
-            int retryAfterSeconds
+            int retryAfterSeconds,
+            String codeMode
     ) implements Serializable {
+
+        /**
+         * 兼容存量 3 参数构造器
+         */
+        public BlockHandlerReport(boolean enabled, boolean httpStatusAlign, int retryAfterSeconds) {
+            this(enabled, httpStatusAlign, retryAfterSeconds, "SENTINEL_CODE");
+        }
 
         /**
          * 兼容存量 2 参数构造器
          */
         public BlockHandlerReport(boolean enabled, boolean httpStatusAlign) {
-            this(enabled, httpStatusAlign, 0);
+            this(enabled, httpStatusAlign, 0, "SENTINEL_CODE");
         }
     }
 
@@ -281,19 +373,27 @@ public record SentinelPanoramaReport(
     public record BlockAdviceReport(
             boolean enabled,
             boolean httpStatusAlign,
-            int retryAfterSeconds
+            int retryAfterSeconds,
+            String codeMode
     ) implements Serializable {
+
+        /**
+         * 兼容存量 3 参数构造器
+         */
+        public BlockAdviceReport(boolean enabled, boolean httpStatusAlign, int retryAfterSeconds) {
+            this(enabled, httpStatusAlign, retryAfterSeconds, "SENTINEL_CODE");
+        }
 
         /**
          * 兼容存量 2 参数构造器
          */
         public BlockAdviceReport(boolean enabled, boolean httpStatusAlign) {
-            this(enabled, httpStatusAlign, 0);
+            this(enabled, httpStatusAlign, 0, "SENTINEL_CODE");
         }
     }
 
     /**
-     * 阻断事件统计
+     * 阻断事件统计（含最近一次事件与有界环形历史队列）
      */
     public record BlockMetricsReport(
             @JsonProperty("blockedTotal")
@@ -304,8 +404,29 @@ public record SentinelPanoramaReport(
             long systemCount,
             long authorityCount,
             long otherCount,
-            SentinelBlockCounter.BlockEventSnapshot lastBlockEvent
+            SentinelBlockCounter.BlockEventSnapshot lastBlockEvent,
+            List<SentinelBlockCounter.BlockEventSnapshot> recentBlockEvents
     ) implements Serializable {
+
+        public BlockMetricsReport {
+            recentBlockEvents = recentBlockEvents == null ? Collections.emptyList() : List.copyOf(recentBlockEvents);
+        }
+
+        /**
+         * 兼容存量 8 参数构造器
+         */
+        public BlockMetricsReport(
+                long blockedTotal,
+                long flowCount,
+                long degradeCount,
+                long paramFlowCount,
+                long systemCount,
+                long authorityCount,
+                long otherCount,
+                SentinelBlockCounter.BlockEventSnapshot lastBlockEvent) {
+            this(blockedTotal, flowCount, degradeCount, paramFlowCount, systemCount, authorityCount, otherCount,
+                    lastBlockEvent, Collections.emptyList());
+        }
 
         /**
          * 兼容存量 getter 与序列化，等同于 {@link #blockedTotal()}
@@ -315,4 +436,45 @@ public record SentinelPanoramaReport(
             return blockedTotal;
         }
     }
+
+    /**
+     * Sentinel 运行时内部容量与来源基数水位报告
+     */
+    public record CapacityReport(
+            int resourceCount,
+            int maxResourceCount,
+            double resourceUsageRatio,
+            int contextCount,
+            int maxContextCount,
+            double contextUsageRatio,
+            int trackedOriginCount,
+            int maxDistinctOrigins,
+            long originOverflowCount
+    ) implements Serializable {}
+
+    /**
+     * 实时熔断器状态快照汇总
+     */
+    public record CircuitBreakersReport(
+            int openCount,
+            int halfOpenCount,
+            List<SentinelCircuitBreakerObserver.CircuitBreakerStateSnapshot> activeBreakers
+    ) implements Serializable {
+        public CircuitBreakersReport {
+            activeBreakers = activeBreakers == null ? Collections.emptyList() : List.copyOf(activeBreakers);
+        }
+    }
+
+    /**
+     * 跨入口对称异常豁免配置快照
+     */
+    public record TraceConfigReport(
+            boolean enabled,
+            boolean traceBusinessException,
+            boolean traceClientError,
+            boolean traceClientAbort,
+            boolean aspectEnabled,
+            boolean feignEnabled,
+            int ignoreExceptionCount
+    ) implements Serializable {}
 }

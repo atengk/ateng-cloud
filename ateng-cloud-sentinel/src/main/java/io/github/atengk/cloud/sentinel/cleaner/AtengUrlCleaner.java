@@ -2,14 +2,10 @@ package io.github.atengk.cloud.sentinel.cleaner;
 
 import com.alibaba.csp.sentinel.adapter.web.common.UrlCleaner;
 import io.github.atengk.cloud.sentinel.properties.AtengSentinelProperties;
-import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.util.AntPathMatcher;
+import org.springframework.util.ClassUtils;
 import org.springframework.util.PathMatcher;
 import org.springframework.util.StringUtils;
-import org.springframework.web.context.request.RequestAttributes;
-import org.springframework.web.context.request.RequestContextHolder;
-import org.springframework.web.context.request.ServletRequestAttributes;
-import org.springframework.web.servlet.HandlerMapping;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -22,9 +18,10 @@ import java.util.regex.PatternSyntaxException;
 /**
  * Sentinel RESTful URL 路径归一化清洗器
  *
- * <p>微服务高并发生产防爆设计：
+ * <p>微服务高并发生产防爆设计（Resource Tree Explosion Defense）：
  * <ul>
- *     <li><b>尾部斜杠归一化</b>：对长度大于 1 的非根路径截除尾部斜杠，避免 {@code /orders/1001} 与 {@code /orders/1001/} 分裂为双节点；</li>
+ *     <li><b>路径规范化防畸形绕过</b>：自动剥离查询串（{@code ?}）、片段（{@code #}）、Servlet 矩阵参数（{@code ;jsessionid=...}），
+ *     折叠连续重复斜杠（{@code //} -> {@code /}）并截除非根路径尾部斜杠；</li>
  *     <li><b>白名单排除模式优先</b>：匹配排除白名单（默认包含 /actuator/**、Swagger/OpenAPI 等探针）时直接返回空字符串跳过资源创建；</li>
  *     <li><b>Spring MVC 模板防串扰提取</b>：仅当当前请求路径匹配且模板非泛化通配符（{@code /**}、{@code /*}）时提取路由模式，并对模板二次校验白名单；</li>
  *     <li><b>有序正则安全保底</b>：依次执行预编译自定义正则（支持捕获组 {@code $1} 等并做构造期 Fail-Fast 校验）、36 位 UUID、24/32 位纯十六进制哈希段及纯数字 ID 替换；</li>
@@ -40,6 +37,8 @@ public class AtengUrlCleaner implements UrlCleaner {
     private static final Pattern UUID_PATTERN = Pattern.compile("/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?=/|$)");
     private static final Pattern HEX_ID_PATTERN = Pattern.compile("/(?:[0-9a-fA-F]{24}|[0-9a-fA-F]{32})(?=/|$)");
     private static final Pattern NUMERIC_ID_PATTERN = Pattern.compile("/\\d+(?=/|$)");
+    private static final Pattern MATRIX_PARAM_PATTERN = Pattern.compile(";[^/]*");
+    private static final Pattern MULTIPLE_SLASH_PATTERN = Pattern.compile("/{2,}");
 
     private final PathMatcher pathMatcher = new AntPathMatcher();
     private final List<String> excludePatterns;
@@ -68,8 +67,11 @@ public class AtengUrlCleaner implements UrlCleaner {
             return originUrl;
         }
 
-        // 1. 归一化非根路径尾部斜杠
-        String normalizedUrl = stripTrailingSlash(originUrl.trim());
+        // 1. 路径规范化：剥离查询串、矩阵参数、折叠重复斜杠并归一化尾部斜杠
+        String normalizedUrl = normalizePath(originUrl);
+        if (!StringUtils.hasText(normalizedUrl)) {
+            return "";
+        }
 
         // 2. 优先判定排除白名单 (匹配成功时返回空字符串，跳过 Sentinel 资源创建)
         if (isExcluded(normalizedUrl)) {
@@ -98,6 +100,25 @@ public class AtengUrlCleaner implements UrlCleaner {
         return cleaned;
     }
 
+    private String normalizePath(String rawUrl) {
+        String path = rawUrl.trim();
+        int queryIdx = path.indexOf('?');
+        if (queryIdx >= 0) {
+            path = path.substring(0, queryIdx);
+        }
+        int fragmentIdx = path.indexOf('#');
+        if (fragmentIdx >= 0) {
+            path = path.substring(0, fragmentIdx);
+        }
+        if (path.indexOf(';') >= 0) {
+            path = MATRIX_PARAM_PATTERN.matcher(path).replaceAll("");
+        }
+        if (path.contains("//")) {
+            path = MULTIPLE_SLASH_PATTERN.matcher(path).replaceAll("/");
+        }
+        return stripTrailingSlash(path);
+    }
+
     private boolean isExcluded(String url) {
         for (String pattern : excludePatterns) {
             if (pathMatcher.match(pattern, url)) {
@@ -107,36 +128,58 @@ public class AtengUrlCleaner implements UrlCleaner {
         return false;
     }
 
+    private static final boolean SERVLET_MVC_PRESENT =
+            ClassUtils.isPresent("jakarta.servlet.http.HttpServletRequest", AtengUrlCleaner.class.getClassLoader())
+                    && ClassUtils.isPresent("org.springframework.web.servlet.HandlerMapping", AtengUrlCleaner.class.getClassLoader());
+
     private String resolveMvcPattern(String normalizedUrl) {
-        RequestAttributes requestAttributes = RequestContextHolder.getRequestAttributes();
-        if (!(requestAttributes instanceof ServletRequestAttributes servletRequestAttributes)) {
+        if (!SERVLET_MVC_PRESENT) {
             return null;
         }
-        HttpServletRequest request = servletRequestAttributes.getRequest();
-        if (!matchesCurrentRequestPath(request, normalizedUrl)) {
-            return null;
-        }
-        Object bestMatchingPattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
-        if (!(bestMatchingPattern instanceof String rawPattern) || !StringUtils.hasText(rawPattern)) {
-            return null;
-        }
-        String pattern = stripTrailingSlash(rawPattern.trim());
-        if ("/**".equals(pattern) || "/*".equals(pattern)) {
-            return null;
-        }
-        return pattern;
+        return ServletMvcPatternResolver.resolve(normalizedUrl, this::normalizePath);
     }
 
-    private boolean matchesCurrentRequestPath(HttpServletRequest request, String normalizedUrl) {
-        if (request == null) {
-            return false;
+    /**
+     * 物理类隔离的 Spring MVC 路由模板提取器（确保缺失 Servlet / WebMVC 依赖时 {@link AtengUrlCleaner} 仍可在纯非 Web 宿主中正常运行）
+     */
+    private static final class ServletMvcPatternResolver {
+
+        private static String resolve(String normalizedUrl, java.util.function.UnaryOperator<String> normalizer) {
+            org.springframework.web.context.request.RequestAttributes requestAttributes =
+                    org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+            if (!(requestAttributes instanceof org.springframework.web.context.request.ServletRequestAttributes servletRequestAttributes)) {
+                return null;
+            }
+            jakarta.servlet.http.HttpServletRequest request = servletRequestAttributes.getRequest();
+            if (!matchesCurrentRequestPath(request, normalizedUrl, normalizer)) {
+                return null;
+            }
+            Object bestMatchingPattern = request.getAttribute(
+                    org.springframework.web.servlet.HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
+            if (!(bestMatchingPattern instanceof String rawPattern) || !StringUtils.hasText(rawPattern)) {
+                return null;
+            }
+            String pattern = normalizer.apply(rawPattern);
+            if ("/**".equals(pattern) || "/*".equals(pattern)) {
+                return null;
+            }
+            return pattern;
         }
-        String requestUri = request.getRequestURI();
-        if (StringUtils.hasText(requestUri) && normalizedUrl.equals(stripTrailingSlash(requestUri.trim()))) {
-            return true;
+
+        private static boolean matchesCurrentRequestPath(
+                jakarta.servlet.http.HttpServletRequest request,
+                String normalizedUrl,
+                java.util.function.UnaryOperator<String> normalizer) {
+            if (request == null) {
+                return false;
+            }
+            String requestUri = request.getRequestURI();
+            if (StringUtils.hasText(requestUri) && normalizedUrl.equals(normalizer.apply(requestUri))) {
+                return true;
+            }
+            String servletPath = request.getServletPath();
+            return StringUtils.hasText(servletPath) && normalizedUrl.equals(normalizer.apply(servletPath));
         }
-        String servletPath = request.getServletPath();
-        return StringUtils.hasText(servletPath) && normalizedUrl.equals(stripTrailingSlash(servletPath.trim()));
     }
 
     private String stripTrailingSlash(String path) {

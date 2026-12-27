@@ -15,8 +15,10 @@ import java.util.Map;
  * Sentinel 运行环境后置处理器
  * <p>
  * 自动探测 classpath 中的 OpenFeign，默认激活 {@code feign.sentinel.enabled=true}，
- * 防御因开发者遗漏配置导致熔断保护失效。
- * 支持通过 {@code application.yml} 显式声明 {@code feign.sentinel.enabled=false} 平滑覆盖。
+ * 防御因开发者遗漏配置导致熔断保护失效。全部属性均以最低优先级挂载，确保 {@code application.yml} 与命令行参数绝对优先；
+ * Actuator 连字符路径映射（{@code sentinelPanorama -> sentinel-panorama}）统一交由
+ * {@code AtengSentinelActuatorAutoConfiguration} 中的原生 {@code PathMapper} 承载并受
+ * {@code ateng.cloud.sentinel.endpoint.hyphenated-path} 控制，避免与用户显式配置冲突。
  *
  * @author Ateng
  * @since 2026-10-29
@@ -32,24 +34,27 @@ public class AtengSentinelEnvironmentPostProcessor implements EnvironmentPostPro
 
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
-        ClassLoader classLoader = application.getClassLoader() != null
+        ClassLoader classLoader = (application != null && application.getClassLoader() != null)
                 ? application.getClassLoader()
                 : ClassUtils.getDefaultClassLoader();
 
         boolean sentinelEnabled = environment.getProperty(ATENG_SENTINEL_ENABLED, Boolean.class, Boolean.TRUE);
-        Map<String, Object> defaultProperties = new HashMap<>(4);
-
-        if (sentinelEnabled && ClassUtils.isPresent(FEIGN_CLIENT_CLASS, classLoader)) {
-            defaultProperties.put(FEIGN_SENTINEL_ENABLED, "true");
+        if (!sentinelEnabled) {
+            return;
         }
-        if (sentinelEnabled && ClassUtils.isPresent(ACTUATOR_ENDPOINT_CLASS, classLoader)) {
-            defaultProperties.put(PATH_MAPPING_SENTINEL_PANORAMA, "sentinel-panorama");
+
+        Map<String, Object> defaultProperties = new HashMap<>(2);
+        if (ClassUtils.isPresent(FEIGN_CLIENT_CLASS, classLoader)) {
+            defaultProperties.put(FEIGN_SENTINEL_ENABLED, "true");
         }
 
         if (!defaultProperties.isEmpty()) {
             MutablePropertySources propertySources = environment.getPropertySources();
-            if (!propertySources.contains(PROPERTY_SOURCE_NAME)) {
-                propertySources.addLast(new MapPropertySource(PROPERTY_SOURCE_NAME, defaultProperties));
+            MapPropertySource propertySource = new MapPropertySource(PROPERTY_SOURCE_NAME, defaultProperties);
+            if (propertySources.contains(PROPERTY_SOURCE_NAME)) {
+                propertySources.replace(PROPERTY_SOURCE_NAME, propertySource);
+            } else {
+                propertySources.addLast(propertySource);
             }
         }
     }

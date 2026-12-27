@@ -4,6 +4,8 @@ import com.alibaba.csp.sentinel.slots.block.BlockException;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.cloud.sentinel.code.SentinelResultCode;
 import io.github.atengk.cloud.sentinel.endpoint.SentinelBlockCounter;
+import io.github.atengk.cloud.sentinel.properties.AtengSentinelProperties;
+import io.github.atengk.cloud.sentinel.util.SentinelMaskingUtil;
 import io.github.atengk.cloud.sentinel.util.SentinelServletUtil;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
@@ -30,15 +32,17 @@ import java.util.SortedMap;
 import java.util.SortedSet;
 
 /**
- * 通用受管 Feign 降级工厂抽象基类
- * <p>
- * 基于 JDK 动态代理自动接管 OpenFeign 客户端的熔断降级生命周期：
+ * 通用受管 Feign 降级工厂抽象基类（含零依赖 Seata 活跃事务柔性降级防卫）
+ *
+ * <p>基于 JDK 动态代理自动接管 OpenFeign 客户端的熔断降级生命周期：
  * <ul>
- *   <li><b>下游业务异常原样透传</b>：若原始异常已是非 {@link SentinelResultCode} 的普通 {@link BusinessException}，直接透传不覆写</li>
- *   <li><b>阻断异常精准映射</b>：若因果链包含 Sentinel {@link BlockException}（或既有 {@link SentinelResultCode} 异常），按规则精准映射为对应语义异常，其余网络/超时异常映射为 {@code DEGRADE (4202)} 并保留原始因果链</li>
- *   <li><b>默认方法放行与空安全兜底</b>：自动放行接口 {@code default} 默认方法，并对 {@code List}/{@code Collection}/{@code Iterable}/{@code Set}/{@code Map}/{@code Optional} 空降级返回值自动提供空容器兜底</li>
- *   <li><b>源头指标联动</b>：支持可选注入 {@link SentinelBlockCounter}，在降级源头精准累加阻断指标并标记防重</li>
+ *   <li><b>下游业务异常原样透传</b>：若原始异常已是非 {@link SentinelResultCode} 的普通 {@link BusinessException}，直接透传不覆写；</li>
+ *   <li><b>阻断异常精准映射</b>：若因果链包含 Sentinel {@link BlockException}（或既有 {@link SentinelResultCode} 异常），按规则精准映射为对应语义异常，其余网络/超时异常映射为 {@code DEGRADE (4202)} 并保留原始因果链；</li>
+ *   <li><b>零依赖 Seata 活跃事务防卫（Transactional Fallback Guard）</b>：当子类覆写 {@link #handleFallback} 试图在活跃 Seata 全局事务内正常返回柔性假数据或空容器时，默认自动阻断并抛出受管降级异常（优先委托 {@code SeataFallbackDefense} 输出 {@code 5104}），防止全局事务脏提交；对非关键只读场景可覆写 {@link #allowSoftFallbackInGlobalTransaction()} 返回 {@code true} 显式放行；</li>
+ *   <li><b>默认方法放行与空安全兜底</b>：自动放行接口 {@code default} 默认方法，并对 {@code List}/{@code Collection}/{@code Iterable}/{@code Set}/{@code Map}/{@code Optional} 空降级返回值自动提供空容器兜底；</li>
+ *   <li><b>源头指标联动</b>：支持可选注入 {@link SentinelBlockCounter}，在降级源头精准累加阻断指标并标记防重。</li>
  * </ul>
+ * </p>
  *
  * @param <T> Feign 客户端接口类型
  * @author Ateng
@@ -51,6 +55,7 @@ public abstract class AtengFallbackFactory<T> implements FallbackFactory<T> {
     private final Class<T> targetType;
 
     private volatile SentinelBlockCounter blockCounter;
+    private volatile AtengSentinelProperties sentinelProperties;
 
     /**
      * 默认构造器，通过子类泛型自动解析 Feign 客户端接口类型（向后兼容纯单测无参实例化）
@@ -117,12 +122,43 @@ public abstract class AtengFallbackFactory<T> implements FallbackFactory<T> {
     }
 
     /**
+     * Spring 可选装配核心配置属性（用于按可信代理配置解析客户端 IP 及读取 Seata 防卫开关）
+     *
+     * @param sentinelProperties Sentinel 核心配置属性（可为 {@code null}）
+     */
+    @Autowired(required = false)
+    public void setSentinelProperties(AtengSentinelProperties sentinelProperties) {
+        this.sentinelProperties = sentinelProperties;
+    }
+
+    /**
      * 获取当前关联的阻断计数器实例
      *
      * @return 阻断计数器，未注入时返回 {@code null}
      */
     protected SentinelBlockCounter getBlockCounter() {
         return blockCounter;
+    }
+
+    /**
+     * 是否允许在活跃 Seata 分布式全局事务内返回柔性降级值/空容器（默认 {@code false}：自动拦截并强制阻断回滚）
+     *
+     * <p>仅对确认不影响分布式数据一致性的弱依赖只读查询（如商品推荐列表、营销角标）覆写返回 {@code true}。</p>
+     *
+     * @return {@code true} 表示放行柔性降级返回；{@code false} 表示在活跃全局事务下强制抛出受管阻断异常
+     */
+    protected boolean allowSoftFallbackInGlobalTransaction() {
+        return false;
+    }
+
+    /**
+     * 按方法粒度决定是否允许在活跃 Seata 分布式全局事务内返回柔性降级值（默认委托无参钩子 {@link #allowSoftFallbackInGlobalTransaction()}）
+     *
+     * @param method 当前被降级的 Feign 接口方法
+     * @return {@code true} 表示允许该方法在活跃全局事务中返回柔性值
+     */
+    protected boolean allowSoftFallbackInGlobalTransaction(Method method) {
+        return allowSoftFallbackInGlobalTransaction();
     }
 
     @Override
@@ -173,7 +209,8 @@ public abstract class AtengFallbackFactory<T> implements FallbackFactory<T> {
             SentinelResultCode resultCode = SentinelServletUtil.determineResultCode(blockEx);
             String ruleType = SentinelServletUtil.determineRuleType(resultCode);
             log.warn("Feign client Sentinel block triggered: client='{}', method='{}', rule={}, code={}, cause='{}'",
-                    targetType.getSimpleName(), method.getName(), ruleType, resultCode.getCode(), effectiveCause.toString());
+                    targetType.getSimpleName(), method.getName(), ruleType, resultCode.getCode(),
+                    SentinelMaskingUtil.maskSensitiveText(effectiveCause.toString(), 256));
             throw new TrackedFallbackBusinessException(
                     resultCode,
                     "Feign 远程调用触发 Sentinel 阻断 (" + ruleType + "): " + targetType.getSimpleName() + "#" + method.getName(),
@@ -182,11 +219,19 @@ public abstract class AtengFallbackFactory<T> implements FallbackFactory<T> {
 
         log.warn("Feign client fallback triggered: client='{}', method='{}', cause='{}'",
                 targetType.getSimpleName(), method.getName(),
-                effectiveCause != null ? effectiveCause.toString() : "unknown");
+                effectiveCause != null ? SentinelMaskingUtil.maskSensitiveText(effectiveCause.toString(), 256) : "unknown");
         throw new TrackedFallbackBusinessException(
                 SentinelResultCode.DEGRADE,
                 "Feign 远程调用熔断降级: " + targetType.getSimpleName() + "#" + method.getName(),
                 effectiveCause);
+    }
+
+    private boolean isSeataDefenseEnabledForInstance() {
+        AtengSentinelProperties props = this.sentinelProperties;
+        if (props != null) {
+            return props.getFallback().isSeataDefenseEnabled();
+        }
+        return SeataTransactionGuard.isGlobalDefenseEnabled();
     }
 
     private boolean recordBlockAtSource(Method method, Throwable cause) {
@@ -202,10 +247,23 @@ public abstract class AtengFallbackFactory<T> implements FallbackFactory<T> {
                 ? rawBlockEx
                 : resolveFallbackBlockForCounter(defaultResource, effectiveCause);
         HttpServletRequest currentRequest = resolveCurrentRequest();
-        String clientIp = currentRequest != null ? SentinelServletUtil.resolveClientIp(currentRequest) : "feign-client";
+        String clientIp = resolveClientIpSafely(currentRequest);
         String traceId = SentinelServletUtil.resolveTraceId();
         counter.recordBlock(blockEx, resource, clientIp, traceId, null);
         return true;
+    }
+
+    private String resolveClientIpSafely(HttpServletRequest currentRequest) {
+        if (currentRequest == null) {
+            return "feign-client";
+        }
+        AtengSentinelProperties props = this.sentinelProperties;
+        if (props != null) {
+            AtengSentinelProperties.OriginParserProperties originProps = props.getOriginParser();
+            return SentinelServletUtil.resolveClientIp(
+                    currentRequest, originProps.getTrustedProxyCidrs(), originProps.getTrustedProxyCount());
+        }
+        return SentinelServletUtil.resolveClientIp(currentRequest);
     }
 
     private static BlockException resolveFallbackBlockForCounter(String resource, Throwable cause) {
@@ -285,6 +343,15 @@ public abstract class AtengFallbackFactory<T> implements FallbackFactory<T> {
                 trackedEx.markSourceCounted(countedAtSource);
                 throw trackedEx;
             }
+
+            // 仅当 handleFallback 准备正常返回柔性降级值或空容器时，核验活跃 Seata 全局事务防卫
+            if (!allowSoftFallbackInGlobalTransaction(method)) {
+                SeataTransactionGuard.failOnActiveTransactionIfPresent(
+                        targetType.getSimpleName() + "#" + method.getName(),
+                        unwrapDecodeBusinessException(cause),
+                        isSeataDefenseEnabledForInstance());
+            }
+
             if (result != null) {
                 return result;
             }

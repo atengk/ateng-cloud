@@ -15,11 +15,12 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.UndeclaredThrowableException;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Sentinel Servlet 请求工具类单元测试
+ * Sentinel Servlet 请求工具类单元测试（含防伪造可信代理 IP 解析测试）
  *
  * @author Ateng
  * @since 2026-10-29
@@ -33,11 +34,55 @@ class SentinelServletUtilTest {
     }
 
     @Test
-    @DisplayName("测试 X-Forwarded-For 多 IP 逗号截取首个 IP")
-    void shouldResolveFirstIpFromForwardedForHeader() {
+    @DisplayName("测试默认跳数模式（trustedProxyCount=1）自右向左提取权威 IP，封堵左侧 XFF 欺诈")
+    void shouldPeelXffFromRightToLeftWithDefaultTrustedProxyCount() {
         MockHttpServletRequest request = new MockHttpServletRequest();
+        // 客户端伪造 203.0.113.195，经过单层反代后最右侧 150.172.238.178 才是权威真实 IP
         request.addHeader("X-Forwarded-For", "203.0.113.195, 70.41.3.18, 150.172.238.178");
-        assertThat(SentinelServletUtil.resolveClientIp(request)).isEqualTo("203.0.113.195");
+        assertThat(SentinelServletUtil.resolveClientIp(request)).isEqualTo("150.172.238.178");
+
+        // 两层可信代理（CDN + Nginx）时倒推 2 跳得到 70.41.3.18
+        assertThat(SentinelServletUtil.resolveClientIp(request, List.of(), 2)).isEqualTo("70.41.3.18");
+
+        // trustedProxyCount=0 时彻底忽略代理头只信物理对端 IP
+        request.setRemoteAddr("192.168.10.25");
+        assertThat(SentinelServletUtil.resolveClientIp(request, List.of(), 0)).isEqualTo("192.168.10.25");
+    }
+
+    @Test
+    @DisplayName("测试可信代理 CIDR 白名单 Fail-Closed：直连来源未命中白名单直接忽略伪造代理头")
+    void shouldEnforceTrustedProxyCidrFailClosedAndPeelTrustedHops() {
+        // 1. 物理对端不在可信代理网段内 -> 坚决无视伪造 XFF 与 X-Real-IP
+        MockHttpServletRequest untrusted = new MockHttpServletRequest();
+        untrusted.setRemoteAddr("198.51.100.99");
+        untrusted.addHeader("X-Forwarded-For", "1.1.1.1, 8.8.8.8");
+        untrusted.addHeader("X-Real-IP", "9.9.9.9");
+        assertThat(SentinelServletUtil.resolveClientIp(untrusted, List.of("10.0.0.0/8", "127.0.0.1"), 1))
+                .isEqualTo("198.51.100.99");
+
+        // 2. 物理对端命中可信网段 -> 自右向左剥离全部可信网段跳，首个非可信公网 IP 为真实客户端 IP
+        MockHttpServletRequest trusted = new MockHttpServletRequest();
+        trusted.setRemoteAddr("10.1.2.3");
+        trusted.addHeader("X-Forwarded-For", "1.2.3.4, 203.0.113.88:54321, 10.2.3.4, 10.9.8.7");
+        assertThat(SentinelServletUtil.resolveClientIp(trusted, List.of("10.0.0.0/8"), 1))
+                .isEqualTo("203.0.113.88");
+    }
+
+    @Test
+    @DisplayName("测试严格 IP 字面量校验：丢弃 unknown、域名、CRLF 控制字符并正确剥离 IPv6 端口与 ScopeID")
+    void shouldRejectInvalidIpLiteralsAndNormalizeIpv6() {
+        MockHttpServletRequest badXff = new MockHttpServletRequest();
+        badXff.setRemoteAddr("192.168.1.50");
+        badXff.addHeader("X-Forwarded-For", "unknown, evil.com, 1.2.3.4\r\nInjected, 198.51.100.12:8080");
+        assertThat(SentinelServletUtil.resolveClientIp(badXff)).isEqualTo("198.51.100.12");
+
+        MockHttpServletRequest ipv6Req = new MockHttpServletRequest();
+        ipv6Req.addHeader("X-Original-Forwarded-For", "[2001:db8::1]:443");
+        assertThat(SentinelServletUtil.resolveClientIp(ipv6Req)).isEqualTo("2001:db8::1");
+
+        MockHttpServletRequest scopeReq = new MockHttpServletRequest();
+        scopeReq.setRemoteAddr("fe80::1%eth0");
+        assertThat(SentinelServletUtil.resolveClientIp(scopeReq, List.of(), 0)).isEqualTo("fe80::1");
     }
 
     @Test

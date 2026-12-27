@@ -46,12 +46,34 @@
     - 在存在 Actuator 时自动暴露只读端点 `/actuator/sentinel-panorama`，一屏汇聚基础信息、精确过滤的已启用 Nacos 数据源订阅状态与 Fail-Safe 容错统计、5 大规则内存快照、清洗器与多维溯源配置，以及包含 `traceId` 与 `origin` 的轻量阻断事件快照。
 12. **阻断响应已提交状态前置防卫 (Committed Response Defense)**：
     - 在 `AtengBlockExceptionHandler` 写入响应前置断言 `response.isCommitted()`，若已提交则记录告警并安全跳过，防止次生异常污染堆栈。
+13. **WebMVC 上游缺陷修复与五入口统一对称异常豁免 (Symmetric Trace Exemption)**：
+    - 通过 `BeanPostProcessor` 将原生 `SentinelWebInterceptor` 无感升级为 `AtengSentinelWebInterceptor`（用户自定义子类自动退让），彻底修复 Sentinel 1.8.8 `webmvc_v6x` 遗漏 `httpMethodSpecify` 方法前缀与配置 `context-path` 击穿 `excludePatterns` 白名单两处上游缺陷，同时兜底 `/**` 通配回落与 `preHandle` 异常路径上下文清理；
+    - 抽取宿主中立的 `SentinelTracePolicy`，贯穿 WebMVC（补齐 `ClientAbortException`/`AsyncRequestNotUsableException`/`Broken pipe` 断连豁免）、`@SentinelResource`（`AtengSentinelResourceAspect` 对默认配置豁免普通 `BusinessException` 并同步跳过 `fallback`）、OpenFeign（`AtengSentinelFeignBuilder` 兼容 `AtengFeignInvocationHandlerFactory` 与 `BaseBuilder.enrich()`，豁免普通 `BusinessException` 与非 408/429 的 4xx，保留下游 5xx/408/429/网络故障 `FeignException` 计入熔断）、编程式门面与出站 HTTP 客户端，消除五入口熔断统计口径割裂。
+14. **可信代理防伪造与来源基数 OOM 守卫 (Trusted Origin Cardinality Guard)**：
+    - 复用 `ateng-boot-core` `CidrMatcher` 引入可信代理 CIDR 白名单（`trusted-proxy-cidrs`）与自右向左跳数剥离（`trusted-proxy-count=1`）提取权威客户端 IP，封堵左侧 `X-Forwarded-For` 欺诈；
+    - 对所有来源渠道统一执行字符清洗与 `origin-max-length` 截断，并设立有界来源基数上限（`max-distinct-origins=256`，超限归并至 `__overflow__`），阻断 `ClusterNode.originCountMap` 无界膨胀与锁风暴；
+    - 抽取零 Servlet 依赖的 `OriginCardinalityStats` 接口供指标、探针与诊断端点消费，确保缺失 `jakarta.servlet-api` 的纯非 Web 宿主零 `NoClassDefFoundError`。
+15. **零依赖 Seata 活跃分布式事务柔性降级防卫 (Transactional Fallback Guard)**：
+    - `AtengFallbackFactory` 集成 `SeataTransactionGuard`（弱探测 Seata 1.x/2.x `RootContext.getXID()`）：仅当子类覆写 `handleFallback` 试图在活跃全局事务内返回柔性假数据或空容器时自动拦截，优先委托 `SeataFallbackDefense` 输出 `5104`（无 Seata 模块时退回保留因果链的 `4202`）强制回滚，并开放 `allowSoftFallbackInGlobalTransaction()` 钩子与配置开关供弱依赖只读场景显式放行。
+16. **编程式同步/异步门面、异步上下文透传与 HTTP 客户端保护**：
+    - 提供 `AtengSentinelTemplate`（同步、热点参数、指定 `EntryType`/`origin`、`CompletableFuture` `SphU.asyncEntry` 确定性单次退出与统一豁免策略）；
+    - 注册 `SentinelAsyncContextSnapshotProvider`（`ServiceLoader` SPI 接入 `ateng-boot-core` `AsyncContext`），为异步子线程安全重建独立 `(contextName, origin)` 上下文并在出口确定性还原，避免跨线程共享可变 `Context` 引发 `curEntry` 竞态；
+    - 提供 `AtengSentinelHttpRequestInterceptor` 保护 Spring `RestClient`/`RestTemplate`，复用 `AtengUrlCleaner` 归一化出站资源并按需通过 `http-client.auto-register=true` 自动挂载。
+17. **受管 Nacos 规则引擎（共享连接、全量语义防暴毙、本地快照与 Dashboard 双向回写）(Managed Nacos Rule Engine)**：
+    - 默认数据源工厂升级为自研 `ManagedNacosRuleDataSource`：连接一致时复用 Spring `NacosConfigManager`，否则跨 5 规则共享单一 `ConfigService` 与单一 `CustomizableThreadFactory` 守护执行器，全程零明文凭据日志且支持可配置 `read-timeout=3s`；
+    - `SentinelRuleValidator` 对齐 Sentinel 1.8.8 执行 5 类规则全量语义校验（封堵 `SystemRule` 尾条非法或 `highestCpuUsage > 1.0` 导致全量系统保护静默失效的缺陷）；
+    - 默认开启空推送防误清空守卫（`allow-empty-rules=false`）与基于 `FileUtil` 的纯 JSON 原子本地 Failover 快照（`local-snapshot.enabled=true`），冷启动 Nacos 不可达时自动回放 Last-Known-Good；
+    - 支持按需开启 `writable-enabled=true` 注册 5 类 `NacosWritableRuleDataSource`（`ReentrantLock` 串行校验 + SHA-256 Anti-Echo 防回环），实现 Sentinel Dashboard 修改实时回写 Nacos 且销毁期对称注销。
+18. **启动期 Fail-Fast 强校验、低基数指标、无阻塞 K8s 探针与停机治理 (Sentinel Telemetry & Capacity Probe)**：
+    - `AtengSentinelPropertiesValidator` 在启动期阻断非法 `retry-after`/CIDR/正则/基数/超时配置并输出高风险告警，所有日志与诊断摘要经 `SentinelMaskingUtil` 脱敏与防 CRLF 注入；
+    - `SentinelMetricsManager` 采用字节码物理类隔离封装低基数 `ateng.sentinel.*` Micrometer 指标（零 `resource`/`origin` 高基数 Tag）与 `LongAdder` 兜底，配合 `SentinelSlotMetricsCallback`、`SentinelCircuitBreakerObserver`（发布 `SentinelCircuitBreakerStateChangeEvent`）与升级为 `LongAdder` + 32 条环形历史的 `SentinelBlockCounter`（可选 `SentinelBlockEvent`）；
+    - `AtengSentinelHealthIndicator` 纯内存零阻塞接管原生阻塞式探针（监控 `Constants.ON`、资源/上下文/来源容量 `0.80` 预警比例、Nacos 订阅健康与活跃熔断数，默认 `down-on-degraded=false` 保活）；`AtengSentinelActuatorAutoConfiguration` 通过原生 `PathMapper` 受控映射连字符路径 `sentinel-panorama`；`AtengSentinelLifecycleManager` 在 JVM 停机阶段幂等优雅关闭 `CommandCenter` 并对称清理全局静态回调。
 
 ## Consequences
 
-- 业务微服务接入 `ateng-cloud-sentinel` 即可获得端到端规范化的流量防卫与熔断降级能力；
-- 统一了阻断异常的外部 HTTP 状态与 JSON 错误码规范，消除了 500 误报警与资源树 OOM 隐患；
-- Feign 客户端熔断具备双模自适应契约安全保障与因果链可追溯性；
-- 规则解析具备防暴毙容错机制与零冗余 Nacos 参数继承能力；
-- 具备开箱即用的运维自省全景可观测性端点；
-- 单测与 CI 构建 100% 离线自洽，无外部中间件强依赖。
+- 业务微服务接入 `ateng-cloud-sentinel` 即可获得端到端规范化的流量防卫与熔断降级能力，且按核心 / Servlet WebMVC / AspectJ / OpenFeign / HTTP Client / Micrometer / Actuator 严格分层类隔离，兼容纯 Dubbo/MQ 非 Servlet 容器；
+- 统一了 WebMVC、切面、Feign、编程式与 HTTP 客户端五入口的异常豁免与阻断响应契约，消除了 500 误报警、上游 `webmvc_v6x` 缺陷、业务异常误熔断及资源/来源基数 OOM 隐患；
+- Feign 客户端熔断兼具 `AtengFeignInvocationHandlerFactory` 兼容、双模空安全保底、因果链可追溯性与活跃 Seata 全局事务防假提交能力；
+- Nacos 规则引擎实现单连接复用、零明文泄密、5 规则全量语义防暴毙、防误清空、本地快照冷启容灾及可选 Dashboard 双向持久化闭环；
+- 具备低基数 Prometheus 指标、纯内存无阻塞 K8s 健康探针、升级版 `/actuator/sentinel-panorama` 五维诊断端点与优雅停机治理；
+- 单测与 Sample 100% 离线自洽，并支持 `local` Profile 直连真实 Nacos 与 Sentinel Dashboard 双模联调验证。

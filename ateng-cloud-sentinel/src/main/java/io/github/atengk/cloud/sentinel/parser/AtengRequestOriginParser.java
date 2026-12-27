@@ -11,33 +11,40 @@ import org.springframework.util.StringUtils;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 
 /**
- * Sentinel 多维请求调用源解析器
+ * Sentinel 多维请求调用源解析器（含可信代理防伪造与来源基数 OOM 守卫）
  *
- * <p>微服务调用溯源与黑白名单授权防卫：
+ * <p>微服务调用溯源与黑白名单授权防卫（Trusted Origin Cardinality Guard）：
  * <ul>
- *     <li><b>可配自定义来源请求头列表（{@code origin-headers}）</b>：支持按声明顺序读取外部应用标识头（如 {@code X-App-Key}），
- *     提供 {@code BEFORE_INTERNAL}/{@code AFTER_INTERNAL} 顺位控制、可选来源前缀（全局或按头映射）及长度截断/非法字符清洗；
- *     未配置时 100% 保持既有四级优先级；</li>
- *     <li><b>微服务调用标头优先</b>：读取配置指定的微服务身份标头（默认 {@code X-Origin-Service}）；</li>
- *     <li><b>网关来源标头二次回溯</b>：读取网关注入的受信调用源标头（默认 {@code X-Gateway-Caller}）；</li>
- *     <li><b>可选多租户上下文回溯</b>：若启用租户回退，读取 {@link TenantContextHolder#getTenantId()} 并附加命名空间前缀；</li>
- *     <li><b>真实客户端 IP 兜底溯源</b>：若启用 IP 回退，解析 {@code X-Forwarded-For} / {@code X-Real-IP} 提取发起方真实 IP；</li>
- *     <li><b>保底默认源</b>：无任何来源特征时回退为配置的默认源（默认 {@code default}）。</li>
+ *     <li><b>全渠道字符清洗与长度封顶</b>：对自定义来源头、{@code X-Origin-Service}、{@code X-Gateway-Caller}、
+ *     租户上下文与客户端 IP 等所有来源渠道统一剔除非白名单字符并按 {@code origin-max-length}（默认 128）截断；</li>
+ *     <li><b>可信代理防伪造 IP 回退</b>：依托 {@link SentinelServletUtil#resolveClientIp(HttpServletRequest, java.util.Collection, int)}
+ *     结合 CIDR 白名单 / 自右向左跳数剥离提取权威客户端 IP，封堵左侧 XFF 欺诈；</li>
+ *     <li><b>来源基数上限防 OOM 守卫</b>：追踪已放行的不同来源集合，当达到 {@code max-distinct-origins}（默认 256）上限时，
+ *     新出现的高基数来源统一归并至固定溢出桶 {@code overflow-origin}（默认 {@code "__overflow__"}），彻底阻断 Sentinel
+ *     {@code ClusterNode.originCountMap} 无界膨胀与锁风暴。</li>
  * </ul>
  * </p>
  *
  * @author Ateng
  * @since 2026-10-29
  */
-public class AtengRequestOriginParser implements RequestOriginParser {
+public class AtengRequestOriginParser implements RequestOriginParser, OriginCardinalityStats {
 
     private static final int DEFAULT_ORIGIN_MAX_LENGTH = 128;
+    private static final String DEFAULT_OVERFLOW_ORIGIN = "__overflow__";
     private static final Pattern DISALLOWED_ORIGIN_CHARS = Pattern.compile("[^a-zA-Z0-9._:@/-]+");
 
     private final AtengSentinelProperties properties;
+    private final Set<String> trackedOrigins = ConcurrentHashMap.newKeySet();
+    private final ReentrantLock cardinalityLock = new ReentrantLock();
+    private final LongAdder overflowCount = new LongAdder();
 
     public AtengRequestOriginParser(AtengSentinelProperties properties) {
         this.properties = properties != null ? properties : new AtengSentinelProperties();
@@ -46,11 +53,24 @@ public class AtengRequestOriginParser implements RequestOriginParser {
     @Override
     public String parseOrigin(HttpServletRequest request) {
         OriginParserProperties parserProps = properties.getOriginParser();
-        String defaultOrigin = parserProps.getDefaultOrigin();
-        String fallbackOrigin = StringUtils.hasText(defaultOrigin) ? defaultOrigin.trim() : "default";
+        int maxLength = resolveMaxLength(parserProps);
+        String fallbackOrigin = sanitizeAndTruncate(parserProps.getDefaultOrigin(), maxLength);
+        if (!StringUtils.hasText(fallbackOrigin)) {
+            fallbackOrigin = "default";
+        }
 
+        String resolved = resolveRawOrigin(request, parserProps, fallbackOrigin, maxLength);
+        return applyCardinalityGuard(resolved, fallbackOrigin, parserProps, maxLength);
+    }
+
+    private String resolveRawOrigin(
+            HttpServletRequest request,
+            OriginParserProperties parserProps,
+            String fallbackOrigin,
+            int maxLength) {
         if (request == null) {
-            return resolveTenantFallbackOrDefault(fallbackOrigin);
+            String tenantOrigin = resolveTenantOrigin(parserProps, maxLength);
+            return tenantOrigin != null ? tenantOrigin : fallbackOrigin;
         }
 
         boolean customBeforeInternal = parserProps.getOriginHeadersOrder() == null
@@ -58,49 +78,47 @@ public class AtengRequestOriginParser implements RequestOriginParser {
 
         // 0. 可配最高优先级：按顺序读取自定义外部来源请求头列表（默认空列表跳过，100% 向后兼容）
         if (customBeforeInternal) {
-            String customOrigin = resolveCustomOriginHeaders(request, parserProps);
+            String customOrigin = resolveCustomOriginHeaders(request, parserProps, maxLength);
             if (customOrigin != null) {
                 return customOrigin;
             }
         }
 
-        // 1. 读取微服务出站注入的服务名标头 (默认 X-Origin-Service)
-        String originHeader = parserProps.getOriginHeader();
-        if (StringUtils.hasText(originHeader)) {
-            String originService = request.getHeader(originHeader.trim());
-            if (StringUtils.hasText(originService)) {
-                return originService.trim();
-            }
+        // 1. 读取微服务出站注入的服务名标头 (默认 X-Origin-Service，全渠道统一清洗与截断)
+        String originService = resolveSanitizedHeader(request, parserProps.getOriginHeader(), maxLength);
+        if (originService != null) {
+            return originService;
         }
 
-        // 2. 读取网关注入的调用方标头 (默认 X-Gateway-Caller)
-        String gatewayHeader = parserProps.getGatewayHeader();
-        if (StringUtils.hasText(gatewayHeader)) {
-            String gatewayCaller = request.getHeader(gatewayHeader.trim());
-            if (StringUtils.hasText(gatewayCaller)) {
-                return gatewayCaller.trim();
-            }
+        // 2. 读取网关注入的调用方标头 (默认 X-Gateway-Caller，全渠道统一清洗与截断)
+        String gatewayCaller = resolveSanitizedHeader(request, parserProps.getGatewayHeader(), maxLength);
+        if (gatewayCaller != null) {
+            return gatewayCaller;
         }
 
         // 2.5 可配次级优先级：位于内部标头之后、租户上下文与客户端 IP 之前
         if (!customBeforeInternal) {
-            String customOrigin = resolveCustomOriginHeaders(request, parserProps);
+            String customOrigin = resolveCustomOriginHeaders(request, parserProps, maxLength);
             if (customOrigin != null) {
                 return customOrigin;
             }
         }
 
-        // 3. 可选多租户上下文溯源 (若启用租户回退)
-        String tenantOrigin = resolveTenantOrigin();
+        // 3. 可选多租户上下文溯源 (若启用租户回退，统一清洗与截断)
+        String tenantOrigin = resolveTenantOrigin(parserProps, maxLength);
         if (tenantOrigin != null) {
             return tenantOrigin;
         }
 
-        // 4. 提取真实客户端 IP (若启用 IP 回退)
+        // 4. 提取可信代理防伪造客户端 IP (若启用 IP 回退)
         if (parserProps.isEnableClientIpFallback()) {
-            String clientIp = SentinelServletUtil.resolveClientIp(request);
+            String clientIp = SentinelServletUtil.resolveClientIp(
+                    request, parserProps.getTrustedProxyCidrs(), parserProps.getTrustedProxyCount());
             if (StringUtils.hasText(clientIp) && !"unknown".equalsIgnoreCase(clientIp)) {
-                return clientIp;
+                String safeIp = sanitizeAndTruncate(clientIp, maxLength);
+                if (safeIp != null) {
+                    return safeIp;
+                }
             }
         }
 
@@ -108,15 +126,102 @@ public class AtengRequestOriginParser implements RequestOriginParser {
         return fallbackOrigin;
     }
 
-    private String resolveCustomOriginHeaders(HttpServletRequest request, OriginParserProperties parserProps) {
+    /**
+     * 对解析后的来源执行有界基数守卫：热路径命中已追踪集合无锁 O(1) 返回；
+     * 仅新来源写入时通过轻量 {@link ReentrantLock} 原子校验上限，超限归并至固定溢出桶防 OOM。
+     */
+    private String applyCardinalityGuard(
+            String candidate,
+            String fallbackOrigin,
+            OriginParserProperties parserProps,
+            int maxLength) {
+        int limit = parserProps.getMaxDistinctOrigins();
+        if (limit <= 0 || !StringUtils.hasText(candidate)) {
+            return candidate;
+        }
+        String overflowOrigin = resolveOverflowOrigin(parserProps, maxLength);
+        if (candidate.equals(fallbackOrigin) || candidate.equals(overflowOrigin)) {
+            return candidate;
+        }
+        if (trackedOrigins.contains(candidate)) {
+            return candidate;
+        }
+        cardinalityLock.lock();
+        try {
+            if (trackedOrigins.contains(candidate)) {
+                return candidate;
+            }
+            if (trackedOrigins.size() < limit) {
+                trackedOrigins.add(candidate);
+                return candidate;
+            }
+        } finally {
+            if (cardinalityLock.isHeldByCurrentThread()) {
+                cardinalityLock.unlock();
+            }
+        }
+        overflowCount.increment();
+        return overflowOrigin;
+    }
+
+    /**
+     * 获取当前已被放行追踪的不同来源（origin）基数
+     *
+     * @return 当前追踪的不同来源数量
+     */
+    public int getTrackedOriginCount() {
+        return trackedOrigins.size();
+    }
+
+    /**
+     * 获取当前配置的来源基数上限（0 表示未限制）
+     *
+     * @return 配置的最大不同来源数量
+     */
+    public int getMaxDistinctOrigins() {
+        return Math.max(0, properties.getOriginParser().getMaxDistinctOrigins());
+    }
+
+    /**
+     * 获取累计因超出基数上限被归并到溢出桶的次数
+     *
+     * @return 溢出归并总次数
+     */
+    public long getOverflowCount() {
+        return overflowCount.sum();
+    }
+
+    /**
+     * 重置已追踪来源集合与溢出计数（用于运维清理或单元测试隔离）
+     */
+    public void resetTrackedOrigins() {
+        cardinalityLock.lock();
+        try {
+            trackedOrigins.clear();
+            overflowCount.reset();
+        } finally {
+            if (cardinalityLock.isHeldByCurrentThread()) {
+                cardinalityLock.unlock();
+            }
+        }
+    }
+
+    private String resolveSanitizedHeader(HttpServletRequest request, String headerName, int maxLength) {
+        if (!StringUtils.hasText(headerName)) {
+            return null;
+        }
+        String rawValue = request.getHeader(headerName.trim());
+        return sanitizeAndTruncate(rawValue, maxLength);
+    }
+
+    private String resolveCustomOriginHeaders(
+            HttpServletRequest request,
+            OriginParserProperties parserProps,
+            int maxLength) {
         List<String> originHeaders = parserProps.getOriginHeaders();
         if (originHeaders == null || originHeaders.isEmpty()) {
             return null;
         }
-        int maxLength = parserProps.getOriginMaxLength() > 0
-                ? parserProps.getOriginMaxLength()
-                : DEFAULT_ORIGIN_MAX_LENGTH;
-
         for (String headerName : originHeaders) {
             if (!StringUtils.hasText(headerName)) {
                 continue;
@@ -128,13 +233,47 @@ public class AtengRequestOriginParser implements RequestOriginParser {
                 continue;
             }
             String prefix = resolveHeaderPrefix(trimmedHeader, parserProps);
-            String combined = prefix + sanitized;
-            if (combined.length() > maxLength) {
-                return combined.substring(0, maxLength);
-            }
-            return combined;
+            String safePrefix = sanitizeOriginValue(prefix);
+            String combined = (safePrefix != null ? safePrefix : "") + sanitized;
+            return truncate(combined, maxLength);
         }
         return null;
+    }
+
+    private String resolveTenantOrigin(OriginParserProperties parserProps, int maxLength) {
+        if (!parserProps.isEnableTenantFallback()) {
+            return null;
+        }
+        String tenantId = TenantContextHolder.getTenantId();
+        String safeTenant = sanitizeOriginValue(tenantId);
+        if (!StringUtils.hasText(safeTenant)) {
+            return null;
+        }
+        String safePrefix = sanitizeOriginValue(parserProps.getTenantPrefix());
+        String combined = (safePrefix != null ? safePrefix : "") + safeTenant;
+        return truncate(combined, maxLength);
+    }
+
+    private static String resolveOverflowOrigin(OriginParserProperties parserProps, int maxLength) {
+        String safe = sanitizeAndTruncate(parserProps.getOverflowOrigin(), maxLength);
+        return StringUtils.hasText(safe) ? safe : DEFAULT_OVERFLOW_ORIGIN;
+    }
+
+    private static int resolveMaxLength(OriginParserProperties parserProps) {
+        int configured = parserProps.getOriginMaxLength();
+        return configured > 0 ? configured : DEFAULT_ORIGIN_MAX_LENGTH;
+    }
+
+    private static String sanitizeAndTruncate(String rawValue, int maxLength) {
+        String cleaned = sanitizeOriginValue(rawValue);
+        return cleaned != null ? truncate(cleaned, maxLength) : null;
+    }
+
+    private static String truncate(String value, int maxLength) {
+        if (value == null || value.length() <= maxLength) {
+            return value;
+        }
+        return value.substring(0, maxLength);
     }
 
     private static String sanitizeOriginValue(String rawValue) {
@@ -162,23 +301,5 @@ public class AtengRequestOriginParser implements RequestOriginParser {
         }
         String globalPrefix = parserProps.getOriginHeaderPrefix();
         return globalPrefix != null ? globalPrefix.trim() : "";
-    }
-
-    private String resolveTenantFallbackOrDefault(String fallbackOrigin) {
-        String tenantOrigin = resolveTenantOrigin();
-        return tenantOrigin != null ? tenantOrigin : fallbackOrigin;
-    }
-
-    private String resolveTenantOrigin() {
-        if (!properties.getOriginParser().isEnableTenantFallback()) {
-            return null;
-        }
-        String tenantId = TenantContextHolder.getTenantId();
-        if (!StringUtils.hasText(tenantId)) {
-            return null;
-        }
-        String prefix = properties.getOriginParser().getTenantPrefix();
-        String safePrefix = prefix != null ? prefix.trim() : "";
-        return safePrefix + tenantId.trim();
     }
 }

@@ -139,9 +139,25 @@ class SentinelNacosRuleDynamicRefreshTest {
         assertThat(blockedJson.get("code").asInt()).isEqualTo(SentinelResultCode.FLOW_LIMIT.getCode());
         assertThat(blockedJson.get("success").asBoolean()).isFalse();
 
-        // 4. 模拟动态清空规则，热更新后立刻恢复畅通
+        // 4. 默认 allow-empty-rules=false：误推空报文 "[]" 被防误清空守卫拦截，保留 Last-Known-Good 规则
         mockNacosFactory.push("sample-cloud-sentinel-flow.json", "[]");
-        assertThat(FlowRuleManager.getRules()).isEmpty();
+        assertThat(FlowRuleManager.getRules()).hasSize(1);
+        assertThat(subscriber.getFailSafeCount()).isEqualTo(1L);
+
+        // 5. 推送放宽后的有效规则（QPS=100），热更新后立刻恢复畅通
+        String relaxedFlowJson = """
+                [
+                    {
+                        "resource": "/sample/cloud/sentinel/seckill/vip-channel",
+                        "grade": 1,
+                        "count": 100.0,
+                        "limitApp": "default"
+                    }
+                ]
+                """;
+        mockNacosFactory.push("sample-cloud-sentinel-flow.json", relaxedFlowJson);
+        assertThat(FlowRuleManager.getRules()).hasSize(1);
+        assertThat(FlowRuleManager.getRules().get(0).getCount()).isEqualTo(100.0);
 
         mockMvc.perform(get("/sample/cloud/sentinel/seckill/vip-channel")).andExpect(status().isOk());
     }

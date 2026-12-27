@@ -6,6 +6,7 @@ import org.springframework.boot.context.properties.NestedConfigurationProperty;
 import org.springframework.core.env.Environment;
 import org.springframework.util.StringUtils;
 
+import java.time.Duration;
 import java.util.Properties;
 
 /**
@@ -18,6 +19,7 @@ import java.util.Properties;
  *     <li>第三级：Spring Cloud Nacos 全局/注册中心参数（{@code spring.cloud.nacos.discovery.*} 或 {@code spring.cloud.nacos.*}）；</li>
  *     <li>第四级（保底）：框架合理生产默认值（如 {@code 127.0.0.1:8848}）。</li>
  * </ul>
+ * 同时支持共享客户端复用、空推送防误清空、本地 Failover 快照与可选 Dashboard 双向回写 Nacos。
  * </p>
  *
  * @author Ateng
@@ -80,6 +82,37 @@ public class AtengSentinelNacosRuleProperties {
      * 阿里云 RAM 或自定义鉴权 SecretKey (显式指定优先，缺省时自动回退继承 Spring Cloud Nacos SecretKey)
      */
     private String secretKey;
+
+    /**
+     * Nacos 初始拉取与同步读超时时间（默认 3s，必须为正数且不超过 Integer.MAX_VALUE 毫秒）
+     */
+    private Duration readTimeout = Duration.ofSeconds(3);
+
+    /**
+     * 当解析后的 Nacos 连接参数与 Spring 容器既有 {@code NacosConfigManager} 一致时，是否直接复用其 {@code ConfigService}（默认 true）
+     */
+    private boolean reuseSpringNacosConfigService = true;
+
+    /**
+     * 当运行期内存已加载非空规则时，是否允许 Nacos 推送空白内容或空数组 {@code []} 清空全部规则（默认 false，防止误清空击穿防护）
+     */
+    private boolean allowEmptyRules = false;
+
+    /**
+     * 是否开启 Sentinel Dashboard 规则修改自动回写 Nacos（注册 5 大规则 {@code WritableDataSource}，默认 false 按需开启）
+     */
+    private boolean writableEnabled = false;
+
+    /**
+     * 控制台回写 Nacos 时是否允许写入空规则列表（未显式配置时自动继承 {@link #allowEmptyRules}）
+     */
+    private Boolean writableAllowEmptyRules;
+
+    /**
+     * 本地磁盘 Failover 规则快照配置（仅在 {@code nacos-rules.enabled=true} 时生效）
+     */
+    @NestedConfigurationProperty
+    private LocalSnapshotProperties localSnapshot = new LocalSnapshotProperties();
 
     /**
      * 流控规则 (FlowRule) 订阅配置
@@ -191,12 +224,69 @@ public class AtengSentinelNacosRuleProperties {
         this.secretKey = secretKey;
     }
 
+    public Duration getReadTimeout() {
+        return readTimeout;
+    }
+
+    public void setReadTimeout(Duration readTimeout) {
+        this.readTimeout = readTimeout;
+    }
+
+    public boolean isReuseSpringNacosConfigService() {
+        return reuseSpringNacosConfigService;
+    }
+
+    public void setReuseSpringNacosConfigService(boolean reuseSpringNacosConfigService) {
+        this.reuseSpringNacosConfigService = reuseSpringNacosConfigService;
+    }
+
+    public boolean isAllowEmptyRules() {
+        return allowEmptyRules;
+    }
+
+    public void setAllowEmptyRules(boolean allowEmptyRules) {
+        this.allowEmptyRules = allowEmptyRules;
+    }
+
+    public boolean isWritableEnabled() {
+        return writableEnabled;
+    }
+
+    public void setWritableEnabled(boolean writableEnabled) {
+        this.writableEnabled = writableEnabled;
+    }
+
+    public Boolean getWritableAllowEmptyRules() {
+        return writableAllowEmptyRules;
+    }
+
+    public void setWritableAllowEmptyRules(Boolean writableAllowEmptyRules) {
+        this.writableAllowEmptyRules = writableAllowEmptyRules;
+    }
+
+    /**
+     * 解析最终生效的控制台回写空规则放行策略
+     *
+     * @return true 表示允许控制台将 Nacos 规则回写清空
+     */
+    public boolean resolveWritableAllowEmptyRules() {
+        return writableAllowEmptyRules != null ? writableAllowEmptyRules : allowEmptyRules;
+    }
+
+    public LocalSnapshotProperties getLocalSnapshot() {
+        return localSnapshot;
+    }
+
+    public void setLocalSnapshot(LocalSnapshotProperties localSnapshot) {
+        this.localSnapshot = localSnapshot != null ? localSnapshot : new LocalSnapshotProperties();
+    }
+
     public RuleItemProperties getFlow() {
         return flow;
     }
 
     public void setFlow(RuleItemProperties flow) {
-        this.flow = flow;
+        this.flow = flow != null ? flow : new RuleItemProperties(true, "-flow.json");
     }
 
     public RuleItemProperties getDegrade() {
@@ -204,7 +294,7 @@ public class AtengSentinelNacosRuleProperties {
     }
 
     public void setDegrade(RuleItemProperties degrade) {
-        this.degrade = degrade;
+        this.degrade = degrade != null ? degrade : new RuleItemProperties(true, "-degrade.json");
     }
 
     public RuleItemProperties getParamFlow() {
@@ -212,7 +302,7 @@ public class AtengSentinelNacosRuleProperties {
     }
 
     public void setParamFlow(RuleItemProperties paramFlow) {
-        this.paramFlow = paramFlow;
+        this.paramFlow = paramFlow != null ? paramFlow : new RuleItemProperties(true, "-param-flow.json");
     }
 
     public RuleItemProperties getSystem() {
@@ -220,7 +310,7 @@ public class AtengSentinelNacosRuleProperties {
     }
 
     public void setSystem(RuleItemProperties system) {
-        this.system = system;
+        this.system = system != null ? system : new RuleItemProperties(true, "-system.json");
     }
 
     public RuleItemProperties getAuthority() {
@@ -228,7 +318,7 @@ public class AtengSentinelNacosRuleProperties {
     }
 
     public void setAuthority(RuleItemProperties authority) {
-        this.authority = authority;
+        this.authority = authority != null ? authority : new RuleItemProperties(true, "-authority.json");
     }
 
     /**
@@ -365,6 +455,38 @@ public class AtengSentinelNacosRuleProperties {
         }
 
         return properties;
+    }
+
+    /**
+     * 本地磁盘 Failover 规则快照配置
+     */
+    public static class LocalSnapshotProperties {
+
+        /**
+         * 是否启用本地磁盘 Failover 快照（推送成功自动原子落盘纯规则 JSON，冷启动 Nacos 不可达时回放 Last-Known-Good，默认 true）
+         */
+        private boolean enabled = true;
+
+        /**
+         * 快照落盘目录（缺省时自动使用 {@code ${java.io.tmpdir}/ateng-sentinel-snapshots/${appName}}）
+         */
+        private String directory = "";
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getDirectory() {
+            return directory;
+        }
+
+        public void setDirectory(String directory) {
+            this.directory = directory != null ? directory : "";
+        }
     }
 
     /**

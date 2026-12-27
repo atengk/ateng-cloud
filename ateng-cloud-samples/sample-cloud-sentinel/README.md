@@ -1,6 +1,6 @@
 # sample-cloud-sentinel 流量防卫与熔断降级体验工程
 
-`ateng-cloud-sentinel` 核心能力端到端 1:1 自验交互沙箱与集成验证工程（父 POM 已声明 `maven.deploy.skip=true`，禁止对外发布）。
+`ateng-cloud-sentinel` 核心能力端到端 1:1 自验交互沙箱与双模集成验证工程（父 POM 已声明 `maven.deploy.skip=true`，禁止对外发布）。
 
 ---
 
@@ -18,8 +18,8 @@ mvn spring-boot:run -pl ateng-cloud-samples/sample-cloud-sentinel
 
 ## 2. 运行环境与双模切换
 
-1. **离线纯本地自洽模式（默认）**：`src/main/resources/application.yml` 已默认关闭外部 Nacos 注册/配置依赖，内置 `RemotePaymentMockProviderController` 本地支付仿真提供者，启动后即可直接通过 HTTP 与自动化测试体验全链路防卫能力。
-2. **远程集群双模联调模式（`local` Profile）**：复制 `src/main/resources/application-local.example.yml` 为 `application-local.yml`（已被 `.gitignore` 忽略，严禁提交 Git），填入真实环境连接参数后，通过 `--spring.profiles.active=local` 激活，容器通过 `optional:classpath:application-local.yml` 增量加载并直连外部 Nacos 与 Sentinel Dashboard 联调（联调结束后及时清理测试规则）。
+1. **离线纯本地自洽模式（默认）**：`src/main/resources/application.yml` 默认关闭外部 Nacos 注册/配置依赖，内置 `RemotePaymentMockProviderController` 本地支付仿真提供者与进程内 `RestClient` 回路演示，启动即可直接通过 HTTP 与自动化测试体验全链路防卫、无阻塞健康探针与全景诊断能力。
+2. **远程集群双模联调模式（`local` Profile）**：复制 `src/main/resources/application-local.example.yml` 为 `application-local.yml`（已被 `.gitignore` 忽略，严禁提交 Git），填入真实 Nacos 与可选 Sentinel Dashboard 连接参数后，通过 `-Dspring.profiles.active=local` 激活，容器经由 `optional:classpath:application-local.yml` 增量加载并执行真实 Nacos 5 规则热推、Fail-Safe 保活、防误清空、本地快照冷启回放及 Dashboard 双向回写验证（测试在 `@AfterEach` 自动清理全部临时 DataId，零环境残留）。
 
 ---
 
@@ -39,16 +39,29 @@ mvn spring-boot:run -pl ateng-cloud-samples/sample-cloud-sentinel
 | **RESTful 动态路径归一化** | `SentinelSecurityAuthorityController#getOrderById` | `GET /sample/cloud/sentinel/security/orders/{id}` | `curl http://localhost:8080/sample/cloud/sentinel/security/orders/987654` |
 | **多维调用源黑白名单鉴权** | `SentinelSecurityAuthorityController#adminDashboard` | `GET /sample/cloud/sentinel/security/admin/dashboard` | `curl -H "X-Origin-Service: trusted-caller" http://localhost:8080/sample/cloud/sentinel/security/admin/dashboard` |
 | **免检白名单旁路探活** | `SentinelSecurityAuthorityController#publicPing` | `GET /sample/cloud/sentinel/security/public/ping` | `curl http://localhost:8080/sample/cloud/sentinel/security/public/ping` |
-| **全景健康与规则自省** | `SentinelPanoramaEndpoint#report` | `GET /actuator/sentinel-panorama` | `curl http://localhost:8080/actuator/sentinel-panorama` |
+| **编程式同步保护与业务豁免** | `SentinelGovernanceController#programmaticSync` | `GET /sample/cloud/sentinel/governance/programmatic/sync` | `curl "http://localhost:8080/sample/cloud/sentinel/governance/programmatic/sync?bizError=false"` |
+| **编程式异步 CompletableFuture 保护** | `SentinelGovernanceController#programmaticAsync` | `GET /sample/cloud/sentinel/governance/programmatic/async` | `curl "http://localhost:8080/sample/cloud/sentinel/governance/programmatic/async"` |
+| **`@SentinelResource` 对称业务异常豁免** | `SentinelGovernanceController#aspectBusinessError` | `GET /sample/cloud/sentinel/governance/aspect/business-error` | `curl "http://localhost:8080/sample/cloud/sentinel/governance/aspect/business-error?bizError=true"` |
+| **`RestClient` 出站流控与路径归一化** | `SentinelGovernanceController#callOrderViaRestClient` | `GET /sample/cloud/sentinel/governance/http-client/call/{id}` | `curl http://localhost:8080/sample/cloud/sentinel/governance/http-client/call/7788` |
+| **Seata 活跃事务柔性降级防卫** | `SentinelGovernanceController#seataGuardDemo` | `GET /sample/cloud/sentinel/governance/seata-guard/demo` | `curl "http://localhost:8080/sample/cloud/sentinel/governance/seata-guard/demo?activeXid=192.168.1.10:8091:998877"` |
+| **内存遥测、熔断态与来源基数摘要** | `SentinelGovernanceController#telemetrySummary` | `GET /sample/cloud/sentinel/governance/telemetry` | `curl http://localhost:8080/sample/cloud/sentinel/governance/telemetry` |
+| **纯内存无阻塞 K8s 健康探针** | `AtengSentinelHealthIndicator` | `GET /actuator/health` | `curl http://localhost:8080/actuator/health` |
+| **全景健康与规则自省端点** | `SentinelPanoramaEndpoint#report` | `GET /actuator/sentinel-panorama` | `curl http://localhost:8080/actuator/sentinel-panorama` |
 
 ---
 
 ## 4. 全真自动化回归命令
 
-执行阶梯二联调自动化测试（不依赖任何外部中间件，CI 与本地离线双绿准出门禁）：
+执行阶梯二离线联调自动化测试（不依赖任何外部中间件，默认离线全绿准出门禁）：
 
 ```bash
-mvn test -pl ateng-cloud-sentinel,ateng-cloud-samples/sample-cloud-sentinel -am -T 1C -nsu -B
+mvn test -pl ateng-cloud-sentinel,ateng-cloud-samples/sample-cloud-sentinel,ateng-cloud-samples/sample-cloud-smoke-test -am -T 1C -nsu -B
+```
+
+本地存在 `application-local.yml` 时，执行 `local` 真机 Nacos 与 Sentinel Dashboard 双模集成测试：
+
+```bash
+mvn test -pl ateng-cloud-sentinel,ateng-cloud-samples/sample-cloud-sentinel -am -Dtest=SampleSentinelLocalMiddlewareDualModeIntegrationTest -Dsurefire.failIfNoSpecifiedTests=false -Dspring.profiles.active=local -nsu -B
 ```
 
 > [!NOTE]

@@ -169,9 +169,9 @@ class SentinelUrlCleanAuthorityTest {
         requestWithService.addHeader("X-Origin-Service", "internal-order");
         assertThat(originParser.parseOrigin(requestWithService)).isEqualTo("internal-order");
 
-        // 场景 3: 无标头时，回退提取真实客户端 IP
+        // 场景 3: 无标头时，按默认可信代理跳数（trusted-proxy-count=1）自右向左剥离提取权威客户端 IP（防左侧伪造）
         MockHttpServletRequest requestFallbackIp = new MockHttpServletRequest();
-        requestFallbackIp.addHeader("X-Forwarded-For", "203.0.113.195, 10.0.0.1");
+        requestFallbackIp.addHeader("X-Forwarded-For", "1.2.3.4, 203.0.113.195");
         assertThat(originParser.parseOrigin(requestFallbackIp)).isEqualTo("203.0.113.195");
     }
 
