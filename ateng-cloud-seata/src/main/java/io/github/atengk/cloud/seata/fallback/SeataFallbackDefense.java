@@ -2,9 +2,12 @@ package io.github.atengk.cloud.seata.fallback;
 
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.cloud.seata.code.SeataResultCode;
+import io.github.atengk.cloud.seata.metrics.SeataMetricsManager;
+import io.github.atengk.cloud.seata.util.SeataMaskingUtil;
 import org.apache.seata.core.context.RootContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 
 /**
@@ -25,7 +28,19 @@ public final class SeataFallbackDefense {
 
     private static final Logger log = LoggerFactory.getLogger(SeataFallbackDefense.class);
 
+    @Nullable
+    private static volatile SeataMetricsManager metricsManager;
+
     private SeataFallbackDefense() {
+    }
+
+    /**
+     * 绑定指标遥测管理器（由自动装配在容器初始化时注册）
+     *
+     * @param manager 指标遥测管理器（可传 null 清除）
+     */
+    public static void setMetricsManager(@Nullable SeataMetricsManager manager) {
+        metricsManager = manager;
     }
 
     /**
@@ -76,11 +91,17 @@ public final class SeataFallbackDefense {
     public static void failOnActiveTransaction(String actionDesc, Throwable cause) {
         String xid = RootContext.getXID();
         if (StringUtils.hasText(xid)) {
+            String safeAction = SeataMaskingUtil.sanitizeForLog(actionDesc, 160);
+            String safeXid = SeataMaskingUtil.sanitizeForLog(xid, 128);
             String message;
-            if (StringUtils.hasText(actionDesc)) {
-                message = "下游调用 [" + actionDesc + "] 触发熔断降级，全局事务 [" + xid + "] 强制阻断回滚";
+            if (StringUtils.hasText(safeAction)) {
+                message = "下游调用 [" + safeAction + "] 触发熔断降级，全局事务 [" + safeXid + "] 强制阻断回滚";
             } else {
-                message = "下游调用触发熔断降级，全局事务 [" + xid + "] 强制阻断回滚";
+                message = "下游调用触发熔断降级，全局事务 [" + safeXid + "] 强制阻断回滚";
+            }
+            SeataMetricsManager manager = metricsManager;
+            if (manager != null) {
+                manager.recordFallbackBlocked(safeXid, safeAction);
             }
             log.warn("[SEATA-FALLBACK-DEFENSE] 触发分布式事务降级防卫，强制阻断并抛出异常回滚全局事务: {}", message);
             if (cause != null) {

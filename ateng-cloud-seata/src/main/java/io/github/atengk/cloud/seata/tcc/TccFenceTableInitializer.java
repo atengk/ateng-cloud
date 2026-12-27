@@ -2,6 +2,7 @@ package io.github.atengk.cloud.seata.tcc;
 
 import io.github.atengk.cloud.seata.constant.SeataConstants;
 import io.github.atengk.cloud.seata.properties.SeataProperties;
+import org.apache.seata.rm.datasource.SeataDataSourceProxy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.InitializingBean;
@@ -65,15 +66,16 @@ public class TccFenceTableInitializer implements InitializingBean {
                 SeataConstants.DEFAULT_TCC_FENCE_TABLE_NAME
         );
 
+        DataSource physicalDataSource = unwrapProxy(dataSource);
         Connection conn = null;
         try {
-            conn = DataSourceUtils.getConnection(dataSource);
+            conn = DataSourceUtils.getConnection(physicalDataSource);
             DatabaseMetaData metaData = conn.getMetaData();
             String catalog = conn.getCatalog();
             String schema = null;
             try {
                 schema = conn.getSchema();
-            } catch (Throwable ignored) {
+            } catch (SQLException | AbstractMethodError | UnsupportedOperationException ignored) {
                 // 部分旧版 JDBC 驱动不支持 getSchema()，静默降级为 null
             }
 
@@ -90,9 +92,17 @@ public class TccFenceTableInitializer implements InitializingBean {
             throw new TccFenceException("TCC 防卫表自愈建表失败: " + e.getMessage(), null, null, e);
         } finally {
             if (conn != null) {
-                DataSourceUtils.releaseConnection(conn, dataSource);
+                DataSourceUtils.releaseConnection(conn, physicalDataSource);
             }
         }
+    }
+
+    private static DataSource unwrapProxy(DataSource ds) {
+        DataSource current = ds;
+        for (int depth = 0; depth < 8 && current instanceof SeataDataSourceProxy proxy && proxy.getTargetDataSource() != null; depth++) {
+            current = proxy.getTargetDataSource();
+        }
+        return current;
     }
 
     private boolean checkTableExists(DatabaseMetaData metaData, String tableName, String catalog, String schema) throws SQLException {

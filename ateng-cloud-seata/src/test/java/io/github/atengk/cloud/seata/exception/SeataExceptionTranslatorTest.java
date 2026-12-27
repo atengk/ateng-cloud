@@ -3,89 +3,109 @@ package io.github.atengk.cloud.seata.exception;
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.cloud.seata.code.SeataResultCode;
+import org.apache.seata.common.exception.FrameworkErrorCode;
+import org.apache.seata.common.exception.FrameworkException;
 import org.apache.seata.core.exception.TransactionException;
 import org.apache.seata.core.exception.TransactionExceptionCode;
+import org.apache.seata.integration.tx.api.fence.exception.CommonFenceException;
+import org.apache.seata.rm.datasource.exec.LockConflictException;
+import org.apache.seata.rm.datasource.exec.LockWaitTimeoutException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.lang.reflect.Constructor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Seata 异常因果转译器单元测试
+ * Seata 底层驱动异常全谱系因果转译器单元测试
  *
  * @author Ateng
  * @since 2026-10-29
  */
+@DisplayName("SeataExceptionTranslator 异常因果转译单测")
 class SeataExceptionTranslatorTest {
 
     @Test
-    @DisplayName("测试受管 BusinessException 原样放行，保留原始错误码与消息")
-    void testBusinessExceptionPassthrough() {
-        BusinessException original = new BusinessException(CommonResultCode.BAD_REQUEST, "商品库存不足");
-        RuntimeException result = SeataExceptionTranslator.translate(original);
-
-        assertThat(result).isSameAs(original);
-        assertThat(((BusinessException) result).getCode()).isEqualTo(CommonResultCode.BAD_REQUEST.getCode());
-        assertThat(result.getMessage()).isEqualTo("商品库存不足");
+    @DisplayName("BusinessException 原样放行并保留原始错误码")
+    void shouldPassThroughBusinessException() {
+        BusinessException origin = new BusinessException(CommonResultCode.BAD_REQUEST, "余额不足");
+        assertThat(SeataExceptionTranslator.translate(origin)).isSameAs(origin);
     }
 
     @Test
-    @DisplayName("测试全局锁冲突 TransactionException 精确转译为 SEATA_LOCK_CONFLICT")
-    void testLockKeyConflictTranslation() {
-        TransactionException te = new TransactionException(TransactionExceptionCode.LockKeyConflict, "Row locked by other tx");
-        RuntimeException result = SeataExceptionTranslator.translate(te);
+    @DisplayName("LockConflictException 与 LockWaitTimeoutException 转译为 5102 并保留因果链")
+    void shouldTranslateLockExceptions() {
+        LockConflictException conflict = new LockConflictException("get global lock fail");
+        RuntimeException translatedConflict = SeataExceptionTranslator.translate(new RuntimeException("wrap", conflict));
+        assertThat(translatedConflict).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) translatedConflict).getCode()).isEqualTo(SeataResultCode.SEATA_LOCK_CONFLICT.getCode());
+        assertThat(translatedConflict.getCause()).isNotNull();
 
-        assertThat(result).isInstanceOf(BusinessException.class);
-        BusinessException be = (BusinessException) result;
-        assertThat(be.getCode()).isEqualTo(SeataResultCode.SEATA_LOCK_CONFLICT.getCode());
-        assertThat(be.getCause()).isSameAs(te);
+        LockWaitTimeoutException timeout = new LockWaitTimeoutException(new RuntimeException("lock wait timeout"));
+        RuntimeException translatedTimeout = SeataExceptionTranslator.translate(timeout);
+        assertThat(translatedTimeout).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) translatedTimeout).getCode()).isEqualTo(SeataResultCode.SEATA_LOCK_CONFLICT.getCode());
     }
 
     @Test
-    @DisplayName("测试 TC 网络不可达 TransactionException 精确转译为 SEATA_TC_UNAVAILABLE")
-    void testTcUnavailableTranslation() {
-        TransactionException te = new TransactionException(TransactionExceptionCode.IO, "Connection refused: 127.0.0.1:8091");
-        RuntimeException result = SeataExceptionTranslator.translate(te);
+    @DisplayName("TransactionTimeout / CommitHeuristic / BeginFailed 分别映射 5106 / 5108 / 5103")
+    void shouldTranslateTransactionExceptionCodesAccurately() {
+        RuntimeException timeout = SeataExceptionTranslator.translate(
+                new TransactionException(TransactionExceptionCode.TransactionTimeout, "tx timeout"));
+        assertThat(((BusinessException) timeout).getCode()).isEqualTo(SeataResultCode.SEATA_TRANSACTION_TIMEOUT.getCode());
 
-        assertThat(result).isInstanceOf(BusinessException.class);
-        BusinessException be = (BusinessException) result;
-        assertThat(be.getCode()).isEqualTo(SeataResultCode.SEATA_TC_UNAVAILABLE.getCode());
-        assertThat(be.getCause()).isSameAs(te);
+        RuntimeException twoPhase = SeataExceptionTranslator.translate(
+                new TransactionException(TransactionExceptionCode.CommitHeuristic, "heuristic commit"));
+        assertThat(((BusinessException) twoPhase).getCode()).isEqualTo(SeataResultCode.SEATA_TWO_PHASE_FAILED.getCode());
+
+        RuntimeException tcDown = SeataExceptionTranslator.translate(
+                new TransactionException(TransactionExceptionCode.BeginFailed, "tc unreachable"));
+        assertThat(((BusinessException) tcDown).getCode()).isEqualTo(SeataResultCode.SEATA_TC_UNAVAILABLE.getCode());
     }
 
     @Test
-    @DisplayName("测试嵌套在其它异常内部的 TransactionException 能被正确检索并转译")
-    void testNestedTransactionException() {
-        TransactionException te = new TransactionException(TransactionExceptionCode.FailedToSendBranchRollbackRequest, "RPC failed");
-        IllegalStateException enclosing = new IllegalStateException("Outer error", te);
+    @DisplayName("SQLUndoDirtyException 转译为 5107 脏写回滚失败异常")
+    void shouldTranslateSqlUndoDirtyException() throws Exception {
+        Class<?> dirtyClass = Class.forName("org.apache.seata.rm.datasource.undo.SQLUndoDirtyException");
+        Constructor<?> ctor = dirtyClass.getDeclaredConstructor(String.class);
+        ctor.setAccessible(true);
+        Throwable dirtyEx = (Throwable) ctor.newInstance("after image check failed");
 
-        RuntimeException result = SeataExceptionTranslator.translate(enclosing);
-
-        assertThat(result).isInstanceOf(BusinessException.class);
-        BusinessException be = (BusinessException) result;
-        assertThat(be.getCode()).isEqualTo(SeataResultCode.SEATA_TC_UNAVAILABLE.getCode());
-        assertThat(be.getCause()).isSameAs(enclosing);
+        RuntimeException translated = SeataExceptionTranslator.translate(new RuntimeException("rollback fail", dirtyEx));
+        assertThat(translated).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) translated).getCode())
+                .isEqualTo(SeataResultCode.SEATA_DIRTY_WRITE_ROLLBACK_FAILED.getCode());
     }
 
     @Test
-    @DisplayName("测试受检异常安全转译为受管 BusinessException")
-    void testCheckedExceptionWrapping() {
-        Exception checkedEx = new Exception("Disk IO failure");
-        RuntimeException result = SeataExceptionTranslator.translate(checkedEx);
+    @DisplayName("FrameworkException 网络类与 CommonFenceException 分别精确映射")
+    void shouldTranslateFrameworkAndCommonFenceExceptions() {
+        FrameworkException netErr = new FrameworkException(FrameworkErrorCode.NoAvailableService);
+        RuntimeException translatedNet = SeataExceptionTranslator.translate(netErr);
+        assertThat(((BusinessException) translatedNet).getCode()).isEqualTo(SeataResultCode.SEATA_TC_UNAVAILABLE.getCode());
 
-        assertThat(result).isInstanceOf(BusinessException.class);
-        BusinessException be = (BusinessException) result;
-        assertThat(be.getCode()).isEqualTo(SeataResultCode.SEATA_TRANSACTION_FAILED.getCode());
-        assertThat(be.getCause()).isSameAs(checkedEx);
+        CommonFenceException dupFence = new CommonFenceException(FrameworkErrorCode.DuplicateKeyException);
+        RuntimeException translatedDup = SeataExceptionTranslator.translate(dupFence);
+        assertThat(((BusinessException) translatedDup).getCode()).isEqualTo(SeataResultCode.TCC_FENCE_SUSPENDED.getCode());
+
+        CommonFenceException notExists = new CommonFenceException(FrameworkErrorCode.RecordNotExists);
+        RuntimeException translatedNotExists = SeataExceptionTranslator.translate(notExists);
+        assertThat(((BusinessException) translatedNotExists).getCode()).isEqualTo(SeataResultCode.TCC_FENCE_RECORD_NOT_EXISTS.getCode());
     }
 
     @Test
-    @DisplayName("测试 null 入参保底返回默认事务异常")
-    void testNullThrowable() {
-        RuntimeException result = SeataExceptionTranslator.translate(null);
+    @DisplayName("受检异常包装为 5101 且因果链存在循环引用时不死循环")
+    void shouldHandleCheckedExceptionAndCyclicCauseChain() {
+        RuntimeException translatedChecked = SeataExceptionTranslator.translate(new IOException("disk io error"));
+        assertThat(translatedChecked).isInstanceOf(BusinessException.class);
+        assertThat(((BusinessException) translatedChecked).getCode())
+                .isEqualTo(SeataResultCode.SEATA_TRANSACTION_FAILED.getCode());
 
-        assertThat(result).isInstanceOf(BusinessException.class);
-        BusinessException be = (BusinessException) result;
-        assertThat(be.getCode()).isEqualTo(SeataResultCode.SEATA_TRANSACTION_FAILED.getCode());
+        RuntimeException a = new RuntimeException("a");
+        RuntimeException b = new RuntimeException("b", a);
+        a.initCause(b);
+        assertThat(SeataExceptionTranslator.translate(a)).isSameAs(a);
     }
 }

@@ -4,11 +4,13 @@ import com.baomidou.dynamic.datasource.toolkit.DynamicDataSourceContextHolder;
 import com.baomidou.dynamic.datasource.tx.TransactionContext;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.cloud.seata.code.SeataResultCode;
+import io.github.atengk.cloud.seata.metrics.SeataMetricsManager;
 import io.github.atengk.cloud.seata.properties.SeataProperties;
 import org.apache.seata.core.context.RootContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.annotation.AnnotatedElementUtils;
+import org.springframework.lang.Nullable;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -25,7 +27,8 @@ import java.util.Objects;
  * <p>
  * 严密协同 Spring 单连接事务、Baomidou 本地多源事务协调器与 Seata 全局分布式事务。
  * 当检测到当前线程处于 Seata 全局分布式事务中（{@link RootContext#getXID()} 非空）时，
- * 合法放行跨库切源操作，彻底消除传统切源守卫将 Seata 分布式事务误判为假切源造成的误杀拦截。
+ * 合法放行跨库切源操作，彻底消除传统切源守卫将 Seata 分布式事务误判为假切源造成的误杀拦截，
+ * 并在拦截或降级告警时同步上报假切源指标。
  * </p>
  *
  * @author Ateng
@@ -46,9 +49,18 @@ public class SeataDynamicDatasourceGuard {
     public static final String TX_BOUND_DATASOURCE_RESOURCE_KEY = "ATENG_TX_BOUND_DATASOURCE_KEY";
 
     private final SeataProperties seataProperties;
+    @Nullable
+    private final SeataMetricsManager metricsManager;
 
     public SeataDynamicDatasourceGuard(SeataProperties seataProperties) {
+        this(seataProperties, null);
+    }
+
+    public SeataDynamicDatasourceGuard(
+            @Nullable SeataProperties seataProperties,
+            @Nullable SeataMetricsManager metricsManager) {
         this.seataProperties = seataProperties != null ? seataProperties : new SeataProperties();
+        this.metricsManager = metricsManager;
     }
 
     /**
@@ -125,7 +137,11 @@ public class SeataDynamicDatasourceGuard {
                 currentTxDsKey, targetDsKey
         );
 
-        if (seataProperties.getDynamicDatasource().isFailOnFalseSwitch()) {
+        boolean failOnFalseSwitch = seataProperties.getDynamicDatasource().isFailOnFalseSwitch();
+        if (metricsManager != null) {
+            metricsManager.recordFalseDatasourceSwitch(failOnFalseSwitch, currentTxDsKey, targetDsKey);
+        }
+        if (failOnFalseSwitch) {
             throw new BusinessException(SeataResultCode.SEATA_FALSE_DATASOURCE_SWITCH, errorMessage);
         }
         log.warn("假切源拦截降级 (failOnFalseSwitch=false): {}", errorMessage);

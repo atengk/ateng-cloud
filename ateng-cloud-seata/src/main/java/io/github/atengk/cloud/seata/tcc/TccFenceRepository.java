@@ -24,6 +24,21 @@ public interface TccFenceRepository {
     Optional<TccFenceRecord> findByXidAndBranchId(String xid, Long branchId);
 
     /**
+     * 根据全局事务 ID 与分支事务 ID 加悲观行锁（{@code SELECT ... FOR UPDATE}）查询防卫日志
+     * <p>
+     * 在本地关系型数据库事务中用于串行化并发 Confirm/Cancel 重试请求，杜绝跨节点并发双执行。
+     * 默认实现回退至 {@link #findByXidAndBranchId(String, Long)} 以兼容内存仓储与自定义实现。
+     * </p>
+     *
+     * @param xid      全局事务 ID
+     * @param branchId 分支事务 ID
+     * @return 防卫日志记录（若不存在返回 Optional.empty()）
+     */
+    default Optional<TccFenceRecord> findByXidAndBranchIdForUpdate(String xid, Long branchId) {
+        return findByXidAndBranchId(xid, branchId);
+    }
+
+    /**
      * 插入新的 TCC Fence 记录
      *
      * @param record 防卫日志记录

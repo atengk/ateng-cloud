@@ -28,7 +28,7 @@
 | `io.github.atengk:ateng-cloud-gateway` | `${project.version}` | Starter | WebFlux 纯响应式网关、2MB 载荷硬防爆、Sa-Token 鉴权与 Same-Token 签发 |
 | `io.github.atengk:ateng-cloud-sentinel` | `${project.version}` | Starter | 流量防卫、熔断降级、路径防爆清洗、受管降级工厂与 Nacos 规则持久化 |
 | `io.github.atengk:ateng-cloud-traffic` | `${project.version}` | Starter | 全链路流量染色、泳道隔离、三层复合灰度责任链与金丝雀平滑降级 |
-| `io.github.atengk:ateng-cloud-seata` | `${project.version}` | Starter | 分布式事务协调、AT/TCC 双核、TCC 防悬挂业务屏障与假切源守卫协同 |
+| `io.github.atengk:ateng-cloud-seata` | `${project.version}` | Starter | Seata 多核分布式事务（AT/TCC/XA）、编程式模板、TCC 防悬挂屏障、多协议透传、假切源守卫与全景诊断 |
 | `io.github.atengk:ateng-cloud-all` | `${project.version}` | Starter | 通用微服务骨干构件全家桶聚合起步包（网关保持可选隔离） |
 
 ---
@@ -37,8 +37,9 @@
 
 | 依赖坐标 (GroupId : ArtifactId) | 纳管版本号 | 作用域与场景 | 核心价值与治理说明 |
 | :--- | :--- | :--- | :--- |
-| `com.alibaba.cloud:spring-cloud-starter-alibaba-seata` | `2023.0.3.4` | 编译 / 运行时 | Seata 官方 Spring Boot 3 起步依赖，对齐 Alibaba 依赖基线 |
+| `org.apache.seata:seata-spring-boot-starter` | `2.5.0` | 编译 / 运行时 | Apache Seata 2.5.0 官方 Spring Boot 3 起步依赖（同步纳管 `seata-spring-autoconfigure-client/core`、`seata-all`） |
 | `org.apache.seata:seata-core` | `2.5.0` | 编译 / 运行时 | Seata 核心事务协调原语与通信协议内核 |
+| `com.alibaba.cloud:spring-cloud-starter-alibaba-seata` | `2023.0.3.4` | 兼容保留 | 兼容历史业务工程过渡引用（`ateng-cloud-seata` 已全面切换至官方 `seata-spring-boot-starter:2.5.0`） |
 | `com.alibaba:transmittable-thread-local` | `2.14.5` | 编译 / 运行时 | 跨线程池四维上下文与链路追踪透明透传增强 |
 | `cn.dev33:sa-token-reactor-spring-boot3-starter` | `1.46.0` | 响应式网关专享 | Sa-Token 响应式网关集中鉴权与零信任凭据签发组件 |
 

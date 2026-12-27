@@ -9,14 +9,14 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.Locale;
 import java.util.Set;
 
 /**
  * Seata 多租户内部表自动排除处理器包装器
  * <p>
- * 自动拦截 MyBatis-Plus 行级多租户插件对表名的判定，强制放行 undo_log 与动态配置的 tcc_fence_log 内部系统表，
- * 彻底消除多租户插件自动追加 WHERE tenant_id = ... 导致分布式事务回滚及 TCC 防卫 SQL 解析崩溃的深水区隐患。
+ * 自动拦截 MyBatis-Plus 行级多租户插件对表名的判定，强制放行 {@code undo_log}（含自定义表名）
+ * 与 {@code tcc_fence_log}（含自定义表名）内部系统表，
+ * 彻底消除多租户插件自动追加 {@code WHERE tenant_id = ...} 导致分布式事务回滚及 TCC 防卫 SQL 解析崩溃的深水区隐患。
  * </p>
  *
  * @author Ateng
@@ -49,8 +49,13 @@ public class SeataTenantLineHandlerWrapper implements TenantLineHandler {
         Set<String> tables = new HashSet<>(SEATA_INTERNAL_TABLES);
         if (additionalIgnoredTables != null) {
             for (String table : additionalIgnoredTables) {
-                if (table != null && !table.isBlank()) {
-                    tables.add(cleanTableName(table));
+                String cleaned = cleanTableName(table);
+                if (!cleaned.isEmpty()) {
+                    tables.add(cleaned);
+                    int dotIndex = cleaned.lastIndexOf('.');
+                    if (dotIndex > 0 && dotIndex < cleaned.length() - 1) {
+                        tables.add(cleaned.substring(dotIndex + 1));
+                    }
                 }
             }
         }
@@ -86,7 +91,13 @@ public class SeataTenantLineHandlerWrapper implements TenantLineHandler {
         if (tableName == null || tableName.isBlank()) {
             return false;
         }
-        return ignoredTables.contains(cleanTableName(tableName));
+        String cleaned = cleanTableName(tableName);
+        if (ignoredTables.contains(cleaned)) {
+            return true;
+        }
+        int dotIndex = cleaned.lastIndexOf('.');
+        return dotIndex > 0 && dotIndex < cleaned.length() - 1
+                && ignoredTables.contains(cleaned.substring(dotIndex + 1));
     }
 
     public TenantLineHandler getDelegate() {
@@ -117,12 +128,6 @@ public class SeataTenantLineHandlerWrapper implements TenantLineHandler {
      * @return 清洗后的规范表名
      */
     public static String cleanTableName(String tableName) {
-        if (tableName == null) {
-            return "";
-        }
-        return tableName.replace("`", "")
-                .replace("\"", "")
-                .trim()
-                .toLowerCase(Locale.ROOT);
+        return SeataTenantIgnoreTableProvider.cleanTableName(tableName);
     }
 }

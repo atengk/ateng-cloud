@@ -55,16 +55,22 @@ public class StorageService {
     }
 
     /**
-     * 声明式 @GlobalLock 轻量全局排他锁防脏读
+     * 声明式 @GlobalLock 轻量全局排他锁防脏读（配合 SELECT ... FOR UPDATE 向 TC 校验全局排他锁）
      *
      * @param commodityCode 商品编码
      * @param count         需求数量
      * @return 库存充裕返回 true
      */
     @GlobalLock
+    @Transactional(rollbackFor = Exception.class)
     public boolean checkAndLockStockDeclarative(String commodityCode, int count) {
         log.info("声明式 @GlobalLock 校验商品库存: [{}]", commodityCode);
-        return getStock(commodityCode) >= count;
+        Integer stock = jdbcTemplate.queryForObject(
+                "SELECT count FROM storage_tbl WHERE commodity_code = ? FOR UPDATE",
+                Integer.class,
+                commodityCode
+        );
+        return (stock != null ? stock : 0) >= count;
     }
 
     /**

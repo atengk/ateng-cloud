@@ -14,7 +14,7 @@
     <packaging>jar</packaging>
 
     <name>${project.groupId}:${project.artifactId}</name>
-    <description>ateng-cloud 分布式事务增强底座 (整合 Spring Cloud Alibaba Seata，支持 AT/TCC 双核模式、TCC 防悬挂屏障与跨进程 XID 透传)</description>
+    <description>ateng-cloud 分布式事务增强底座 (整合 Apache Seata 2.5.0 官方 Starter，支持 AT/TCC/XA 多核模式、编程式事务与 TCC 防悬挂屏障、全链路 XID/BranchType 透传、动态多源协同与全维度可观测治理)</description>
 
     <dependencies>
         <!-- ateng-boot-core 通用基础设施底座 -->
@@ -23,16 +23,26 @@
             <artifactId>ateng-boot-core</artifactId>
         </dependency>
 
-        <!-- Spring Boot 自动装配 -->
+        <!-- Spring Boot 自动装配与 AOP 切面底座 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-autoconfigure</artifactId>
         </dependency>
-
-        <!-- Spring Cloud Alibaba Seata Starter (由 spring-cloud-alibaba-dependencies 统管版本) -->
         <dependency>
-            <groupId>com.alibaba.cloud</groupId>
-            <artifactId>spring-cloud-starter-alibaba-seata</artifactId>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-aop</artifactId>
+        </dependency>
+
+        <!-- Apache Seata 2.5.0 官方 Spring Boot Starter (由 ateng-cloud-bom 统管版本；排除传递的旧 dubbo-filter-seata 统一由 SeataDubboFilter 治理) -->
+        <dependency>
+            <groupId>org.apache.seata</groupId>
+            <artifactId>seata-spring-boot-starter</artifactId>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.apache.dubbo.extensions</groupId>
+                    <artifactId>dubbo-filter-seata</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
 
         <!-- Spring Cloud OpenFeign (编译期可选，微服务 Feign 通信时自动激活 XID 透传拦截器) -->
@@ -56,6 +66,13 @@
             <scope>provided</scope>
         </dependency>
 
+        <!-- Spring WebFlux (编译期可选，仅在响应式 WebClient 存在时激活出站 XID 透传过滤器) -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-webflux</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- MyBatis-Plus 扩展支持 (编译期可选，多租户内部表自动排除) -->
         <dependency>
             <groupId>com.baomidou</groupId>
@@ -72,6 +89,27 @@
         <dependency>
             <groupId>com.baomidou</groupId>
             <artifactId>dynamic-datasource-spring-boot3-starter</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- ateng-boot-datasource 底座动态数据源守卫协同 (编译期可选，零强耦合) -->
+        <dependency>
+            <groupId>io.github.atengk</groupId>
+            <artifactId>ateng-boot-datasource</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- Micrometer 指标体系 (编译期可选，低基数分布式事务度量) -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- Spring Boot Actuator (编译期可选，纯内存健康探针与只读全景诊断端点) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
             <optional>true</optional>
         </dependency>
 

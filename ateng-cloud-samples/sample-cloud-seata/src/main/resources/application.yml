@@ -30,6 +30,16 @@ spring:
       mode: always
       schema-locations: classpath:schema.sql
 
+# Actuator 健康探针与 Seata 全景只读诊断端点暴露
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,atengSeata
+  endpoint:
+    health:
+      show-details: always
+
 # Apache Seata 客户端属性（离线自洽模式）
 seata:
   enabled: false
@@ -51,12 +61,26 @@ ateng:
       enabled: true
       tx:
         default-timeout: 30s
+        slow-threshold: 10s
       lock:
         retry-interval: 50ms
         retry-times: 30
       tcc:
         fence-enabled: true
+        context-json-parser-type: jackson
+        disable-native-clean-task: true
       dynamic-datasource:
         enabled: false
         guard-enabled: true
         fail-on-false-switch: true
+      propagation:
+        enabled: true
+        propagate-branch-type: true
+      metrics:
+        enabled: true
+      health:
+        enabled: true
+        down-on-degraded: false
+      endpoint:
+        enabled: true
+        recent-event-history-size: 50

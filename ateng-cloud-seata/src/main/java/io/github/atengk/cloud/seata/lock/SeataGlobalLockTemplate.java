@@ -3,12 +3,14 @@ package io.github.atengk.cloud.seata.lock;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.cloud.seata.code.SeataResultCode;
 import io.github.atengk.cloud.seata.exception.SeataExceptionTranslator;
+import io.github.atengk.cloud.seata.metrics.SeataMetricsManager;
 import io.github.atengk.cloud.seata.properties.SeataProperties;
 import org.apache.seata.core.context.GlobalLockConfigHolder;
 import org.apache.seata.core.context.RootContext;
 import org.apache.seata.core.model.GlobalLockConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.lang.Nullable;
 
 import java.util.Objects;
 
@@ -17,7 +19,7 @@ import java.util.Objects;
  * <p>
  * 提供函数式与 Lambda 友好的编程式全局锁执行门面，免去手动操作 {@link RootContext} 与 {@link GlobalLockConfigHolder}
  * 的繁琐生命周期，在 finally 块中提供确定性解绑与上下文恢复，杜绝锁标记泄露。
- * 配合 SELECT ... FOR UPDATE 仅向 TC 校验全局排他锁，免去 undo_log 开销。
+ * 配合 SELECT ... FOR UPDATE 仅向 TC 校验全局排他锁，免去 undo_log 开销，并同步上报低基数锁竞争指标。
  * </p>
  *
  * @author Ateng
@@ -28,9 +30,18 @@ public class SeataGlobalLockTemplate {
     private static final Logger log = LoggerFactory.getLogger(SeataGlobalLockTemplate.class);
 
     private final SeataProperties seataProperties;
+    @Nullable
+    private final SeataMetricsManager metricsManager;
 
     public SeataGlobalLockTemplate(SeataProperties seataProperties) {
+        this(seataProperties, null);
+    }
+
+    public SeataGlobalLockTemplate(
+            @Nullable SeataProperties seataProperties,
+            @Nullable SeataMetricsManager metricsManager) {
         this.seataProperties = seataProperties != null ? seataProperties : new SeataProperties();
+        this.metricsManager = metricsManager;
     }
 
     /**
@@ -57,30 +68,48 @@ public class SeataGlobalLockTemplate {
     public <T> T execute(GlobalLockConfig config, GlobalLockCallback<T> action) throws Throwable {
         Objects.requireNonNull(action, "GlobalLock action 必须非空");
 
-        boolean alreadyRequireGlobalLock = RootContext.requireGlobalLock();
-        if (!alreadyRequireGlobalLock) {
-            RootContext.bindGlobalLockFlag();
-            log.debug("编程式模板绑定 Seata GlobalLock 标记 (线程: [{}])", Thread.currentThread().getName());
-        }
-
         GlobalLockConfig effectiveConfig = config != null ? config : defaultGlobalLockConfig();
-        GlobalLockConfig previousConfig = GlobalLockConfigHolder.setAndReturnPrevious(effectiveConfig);
+        boolean alreadyRequireGlobalLock = RootContext.requireGlobalLock();
+        boolean boundGlobalLockFlag = false;
+        boolean configBound = false;
+        GlobalLockConfig previousConfig = null;
 
         try {
-            return action.doInGlobalLock();
+            if (!alreadyRequireGlobalLock) {
+                RootContext.bindGlobalLockFlag();
+                boundGlobalLockFlag = true;
+                log.debug("编程式模板绑定 Seata GlobalLock 标记 (线程: [{}])", Thread.currentThread().getName());
+            }
+            previousConfig = GlobalLockConfigHolder.setAndReturnPrevious(effectiveConfig);
+            configBound = true;
+
+            T result = action.doInGlobalLock();
+            if (metricsManager != null) {
+                metricsManager.recordGlobalLock("acquired");
+            }
+            return result;
         } catch (Error error) {
+            if (metricsManager != null) {
+                metricsManager.recordGlobalLock("failed");
+            }
             throw error;
         } catch (Throwable ex) {
-            throw SeataExceptionTranslator.translate(ex);
+            RuntimeException translated = SeataExceptionTranslator.translate(ex);
+            if (metricsManager != null) {
+                metricsManager.recordGlobalLock(isLockConflict(translated) ? "conflict" : "failed");
+            }
+            throw translated;
         } finally {
-            if (!alreadyRequireGlobalLock) {
+            if (boundGlobalLockFlag) {
                 RootContext.unbindGlobalLockFlag();
                 log.debug("编程式模板解绑 Seata GlobalLock 标记 (线程: [{}])", Thread.currentThread().getName());
             }
-            if (previousConfig != null) {
-                GlobalLockConfigHolder.setAndReturnPrevious(previousConfig);
-            } else {
-                GlobalLockConfigHolder.remove();
+            if (configBound) {
+                if (previousConfig != null) {
+                    GlobalLockConfigHolder.setAndReturnPrevious(previousConfig);
+                } else {
+                    GlobalLockConfigHolder.remove();
+                }
             }
         }
     }
@@ -121,6 +150,9 @@ public class SeataGlobalLockTemplate {
                 RuntimeException translated = SeataExceptionTranslator.translate(ex);
                 if (!isLockConflict(translated) || attempt >= maxRetryTimes) {
                     throw translated;
+                }
+                if (metricsManager != null) {
+                    metricsManager.recordGlobalLock("retry");
                 }
                 waitBeforeRetry(retryIntervalMillis, attempt + 1, maxRetryTimes, translated);
             }

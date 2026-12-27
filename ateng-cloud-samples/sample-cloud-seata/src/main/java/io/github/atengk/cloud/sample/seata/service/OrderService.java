@@ -3,12 +3,17 @@ package io.github.atengk.cloud.sample.seata.service;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.cloud.seata.code.SeataResultCode;
 import io.github.atengk.cloud.seata.fallback.SeataFallbackDefense;
+import io.github.atengk.cloud.seata.tx.SeataTransactionHookSupport;
+import io.github.atengk.cloud.seata.tx.SeataTransactionOptions;
+import io.github.atengk.cloud.seata.tx.SeataTransactionTemplate;
 import org.apache.seata.core.context.RootContext;
+import org.apache.seata.spring.annotation.GlobalTransactional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -34,11 +39,17 @@ public class OrderService {
     private final JdbcTemplate jdbcTemplate;
     private final StorageService storageService;
     private final AccountService accountService;
+    private final SeataTransactionTemplate seataTransactionTemplate;
 
-    public OrderService(JdbcTemplate jdbcTemplate, StorageService storageService, AccountService accountService) {
+    public OrderService(
+            JdbcTemplate jdbcTemplate,
+            StorageService storageService,
+            AccountService accountService,
+            SeataTransactionTemplate seataTransactionTemplate) {
         this.jdbcTemplate = jdbcTemplate;
         this.storageService = storageService;
         this.accountService = accountService;
+        this.seataTransactionTemplate = seataTransactionTemplate;
     }
 
     /**
@@ -49,6 +60,7 @@ public class OrderService {
      * @param orderCount    订购数量
      * @return 订单 ID
      */
+    @GlobalTransactional(name = "sample-create-order", rollbackFor = Exception.class)
     @Transactional(rollbackFor = Exception.class)
     public Long createOrder(String userId, String commodityCode, int orderCount) {
         return createOrder(userId, commodityCode, orderCount, false);
@@ -63,28 +75,58 @@ public class OrderService {
      * @param forceRollback 是否在落库后模拟抛出异常触发全局两阶段原子回滚
      * @return 订单 ID
      */
+    @GlobalTransactional(name = "sample-create-order", rollbackFor = Exception.class)
     @Transactional(rollbackFor = Exception.class)
     public Long createOrder(String userId, String commodityCode, int orderCount, boolean forceRollback) {
-        int orderMoney = orderCount * DEFAULT_UNIT_PRICE;
-        log.info("开启下单事务 (XID: [{}]): 用户 [{}], 商品 [{}], 数量 [{}], 金额 [{}], 模拟回滚 [{}]",
-                RootContext.getXID(), userId, commodityCode, orderCount, orderMoney, forceRollback);
+        return executePurchaseFlow(userId, commodityCode, orderCount, forceRollback);
+    }
 
-        // 1. 扣减库存
-        storageService.deduct(commodityCode, orderCount);
+    /**
+     * 纯 Seata AT 两阶段全局事务编排（不开启外层本地事务，各分支独立提交并生成 undo_log，供真实 TC 二阶段回滚实测）
+     *
+     * @param userId        用户 ID
+     * @param commodityCode 商品编码
+     * @param orderCount    订购数量
+     * @param forceRollback 是否在各分支落库提交后抛异常触发 Seata TC 真实 undo_log 补偿回滚
+     * @return 订单 ID
+     */
+    @GlobalTransactional(name = "sample-global-at-order", rollbackFor = Exception.class)
+    public Long createOrderGlobalAt(String userId, String commodityCode, int orderCount, boolean forceRollback) {
+        return executePurchaseFlow(userId, commodityCode, orderCount, forceRollback);
+    }
 
-        // 2. 扣减账户余额
-        accountService.debit(userId, orderMoney);
-
-        // 3. 创建订单记录
-        Long orderId = insertOrderRecord(userId, commodityCode, orderCount, orderMoney);
-        log.info("订单创建成功，订单 ID: [{}]", orderId);
-
-        // 4. 显式模拟异常触发全局两阶段原子回滚
-        if (forceRollback) {
-            throw new BusinessException(SeataResultCode.SEATA_TRANSACTION_FAILED, "模拟业务异常触发全局两阶段原子回滚: 用户 " + userId);
-        }
-
-        return orderId;
+    /**
+     * 编程式 SeataTransactionTemplate 全局事务编排（演示编程式边界控制与提交/回滚钩子协同）
+     *
+     * @param userId            用户 ID
+     * @param commodityCode     商品编码
+     * @param orderCount        订购数量
+     * @param forceRollback     是否模拟异常触发回滚
+     * @param afterCommitAction 提交成功后钩子（可选）
+     * @param afterRollbackAction 回滚完成后钩子（可选）
+     * @return 订单 ID
+     */
+    public Long createOrderProgrammatic(
+            String userId,
+            String commodityCode,
+            int orderCount,
+            boolean forceRollback,
+            @Nullable Runnable afterCommitAction,
+            @Nullable Runnable afterRollbackAction) {
+        return seataTransactionTemplate.execute(
+                SeataTransactionOptions.named("sample-programmatic-order"),
+                () -> {
+                    if (RootContext.inGlobalTransaction()) {
+                        if (afterCommitAction != null) {
+                            SeataTransactionHookSupport.afterCommit(afterCommitAction);
+                        }
+                        if (afterRollbackAction != null) {
+                            SeataTransactionHookSupport.afterRollback(afterRollbackAction);
+                        }
+                    }
+                    return executePurchaseFlow(userId, commodityCode, orderCount, forceRollback);
+                }
+        );
     }
 
     /**
@@ -117,6 +159,29 @@ public class OrderService {
             // 触发 Sentinel 降级防卫：活跃全局事务下强制抛出 BusinessException 阻断假提交；无事务普通调用静默放行
             SeataFallbackDefense.failOnActiveTransaction("下游外部账户扣费服务", cause);
             log.info("无分布式全局事务，下游调用平滑降级执行");
+        }
+
+        return orderId;
+    }
+
+    private Long executePurchaseFlow(String userId, String commodityCode, int orderCount, boolean forceRollback) {
+        int orderMoney = orderCount * DEFAULT_UNIT_PRICE;
+        log.info("开启下单事务 (XID: [{}]): 用户 [{}], 商品 [{}], 数量 [{}], 金额 [{}], 模拟回滚 [{}]",
+                RootContext.getXID(), userId, commodityCode, orderCount, orderMoney, forceRollback);
+
+        // 1. 扣减库存（独立本地事务分支）
+        storageService.deduct(commodityCode, orderCount);
+
+        // 2. 扣减账户余额（独立本地事务分支）
+        accountService.debit(userId, orderMoney);
+
+        // 3. 创建订单记录
+        Long orderId = insertOrderRecord(userId, commodityCode, orderCount, orderMoney);
+        log.info("订单创建成功，订单 ID: [{}]", orderId);
+
+        // 4. 显式模拟异常触发全局两阶段原子回滚
+        if (forceRollback) {
+            throw new BusinessException(SeataResultCode.SEATA_TRANSACTION_FAILED, "模拟业务异常触发全局两阶段原子回滚: 用户 " + userId);
         }
 
         return orderId;

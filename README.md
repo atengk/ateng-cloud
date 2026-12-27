@@ -35,7 +35,7 @@ flowchart TD
             Nacos["ateng-cloud-nacos<br>(注册发现 / 60s平滑预热 / 机房亲和 / 配置安全热更)"]
             Sentinel["ateng-cloud-sentinel<br>(流量防卫 / 熔断降级 / 路径防爆 / 受管降级工厂)"]
             Traffic["ateng-cloud-traffic<br>(全链路流量染色 X-Traffic-Tag / 泳道隔离 / 金丝雀灰度)"]
-            Seata["ateng-cloud-seata<br>(分布式事务 / AT & TCC 双核 / 防悬挂业务屏障)"]
+            Seata["ateng-cloud-seata<br>(分布式事务 / AT & TCC & XA 多核 / 编程式模板与可观测诊断)"]
         end
 
         RPCLink <--> Governance
@@ -179,7 +179,7 @@ public class OrderController {
 | **响应式微服务网关** | `ateng-cloud-gateway` | WebFlux 纯响应式网关、2MB 载荷硬防爆、Sa-Token 鉴权、Same-Token 签发与动态路由 | [查看文档](./ateng-cloud-gateway/README.md) |
 | **流量防卫与降级** | `ateng-cloud-sentinel` | Sentinel 流量防卫、熔断降级、路径防爆清洗、受管降级工厂与 Nacos 5 大规则持久化 | [查看文档](./ateng-cloud-sentinel/README.md) |
 | **全链路流量染色** | `ateng-cloud-traffic` | 全链路流量染色、泳道隔离、三层复合灰度责任链与金丝雀平滑降级 | [查看文档](./ateng-cloud-traffic/README.md) |
-| **分布式事务增强** | `ateng-cloud-seata` | 分布式事务协调、AT/TCC 双核、TCC 防悬挂业务屏障与假切源守卫协同 | [查看文档](./ateng-cloud-seata/README.md) |
+| **分布式事务增强** | `ateng-cloud-seata` | Seata 2.5.0 多核分布式事务（AT/TCC/XA）、编程式模板、TCC 防悬挂屏障、多协议透传、假切源守卫与全景诊断 | [查看文档](./ateng-cloud-seata/README.md) |
 | **全家桶一键聚合** | `ateng-cloud-all` | 通用微服务骨干构件全家桶聚合起步包（网关保持可选隔离） | [查看文档](./ateng-cloud-all/README.md) |
 | **场景样例与冒烟工程** | `ateng-cloud-samples` | 1:1 场景自验沙箱矩阵与 CI 全家桶离线冒烟门禁工程 | [查看文档](./ateng-cloud-samples/README.md) |
 
@@ -210,7 +210,7 @@ public class OrderController {
 | `ateng-cloud-gateway` | `sample-cloud-gateway` | WebFlux 纯响应式网关、标头防伪造、`Same-Token` 与动态路由 | [`README.md`](./ateng-cloud-samples/sample-cloud-gateway/README.md) |
 | `ateng-cloud-sentinel` | `sample-cloud-sentinel` | 秒杀 QPS 限流、路径防爆清洗、受管降级与 Nacos 规则持久化 | [`README.md`](./ateng-cloud-samples/sample-cloud-sentinel/README.md) |
 | `ateng-cloud-traffic` | `sample-cloud-traffic-gray` | `X-Traffic-Tag` 流量染色、三层复合灰度路由链与金丝雀平滑降级 | [`README.md`](./ateng-cloud-samples/sample-cloud-traffic-gray/README.md) |
-| `ateng-cloud-seata` | `sample-cloud-seata` | 跨境电商 AT/TCC 分布式事务、TCC 防悬挂屏障与 `XID` 透传 | [`README.md`](./ateng-cloud-samples/sample-cloud-seata/README.md) |
+| `ateng-cloud-seata` | `sample-cloud-seata` | 跨境电商 AT/TCC/XA 分布式事务、编程式模板、TCC 防悬挂屏障、多协议 `XID` 透传与全景诊断 | [`README.md`](./ateng-cloud-samples/sample-cloud-seata/README.md) |
 | `ateng-cloud-all` | `sample-cloud-smoke-test` | 全反应堆通用骨干协同装配与多 Controller 冒烟自验 | [`README.md`](./ateng-cloud-samples/sample-cloud-smoke-test/README.md) |
 
 </details>

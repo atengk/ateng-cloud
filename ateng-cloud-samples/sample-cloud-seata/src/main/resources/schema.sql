@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS account_tbl (
     money INT NOT NULL
 );
 
--- Seata TCC Fence 防卫日志表
+-- Seata TCC Fence 防卫日志表（兼容原生 SpringFenceConfig 与编程式 TccFenceBarrier）
 CREATE TABLE IF NOT EXISTS tcc_fence_log (
     xid VARCHAR(128) NOT NULL,
     branch_id BIGINT NOT NULL,
@@ -32,8 +32,9 @@ CREATE TABLE IF NOT EXISTS tcc_fence_log (
     PRIMARY KEY (xid, branch_id)
 );
 
--- Seata AT 模式 undo_log 回滚日志表
+-- Seata AT 模式 undo_log 回滚日志表（兼容 H2 MODE=MySQL 与真实 MySQL/MariaDB）
 CREATE TABLE IF NOT EXISTS undo_log (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
     branch_id BIGINT NOT NULL,
     xid VARCHAR(128) NOT NULL,
     context VARCHAR(128) NOT NULL,
@@ -41,5 +42,5 @@ CREATE TABLE IF NOT EXISTS undo_log (
     log_status INT NOT NULL,
     log_created TIMESTAMP NOT NULL,
     log_modified TIMESTAMP NOT NULL,
-    PRIMARY KEY (branch_id, xid)
+    UNIQUE KEY ux_undo_log (xid, branch_id)
 );

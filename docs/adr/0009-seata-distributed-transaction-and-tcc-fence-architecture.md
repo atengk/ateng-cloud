@@ -2,65 +2,67 @@
 
 ## Context
 
-在分布式微服务与 SaaS 多租户分库架构中，跨微服务 RPC 调用（Feign / Dubbo）与跨物理数据库写入不可避免地打破了传统单体数据库的 ACID 本地事务边界。在实际生产落地中，分布式事务常面临以下核心痛点：
+在分布式微服务与 SaaS 多租户分库架构中，跨微服务 RPC 调用（Feign / Dubbo / `RestClient` / `RestTemplate` / `WebClient`）与跨物理数据库写入不可避免地打破了传统单体数据库的 ACID 本地事务边界。在生产级高可用落地中，分布式事务治理面临以下核心痛点与架构深坑：
 
-1. **场景选型失配与性能雪崩 (Pattern Mismatch & Lock Contention)**：
-   高吞吐高并发场景下盲目使用全局强一致锁（如 Seata AT 模式全局行锁持有），极易在高频并发写操作中造成严重的数据库锁等待排队、TC 线程耗尽与全链路雪崩；
-2. **两阶段 TCC 异常边缘风险 (Empty Rollback, Hanging & Duplicate Action)**：
-   业务编写 TCC 分布式事务时，极易因网络抖动或超时遭遇“空回滚（未执行 Try 即先收到 Cancel）”、“业务悬挂（Cancel 先执行完毕后 Try 延迟到达）”以及“重试导致的重复提交（Confirm/Cancel 多次调用）”，导致账户资金虚增或数据严重错乱；
-3. **数据源代理假切源与双锁冲突 (DataSource Proxy & False Switch Conflict)**：
-   `ateng-boot-datasource` 框架内嵌了 `DynamicDatasourceGuard`（防范 Spring 单连接事务在同一个方法内假切源串库）。在微服务接入 Seata AT 模式时，若数据源代理层与切源守卫未做协同适配，会导致跨库或多租户物理分库场景被误判为非法切源从而触发误杀拦截；
-4. **全链路 XID 穿透断流与异常因果链丢失 (XID Discontinuity & Causal Exception Loss)**：
-   跨微服务 RPC 调用时若未透明透传全局事务唯一标识（XID），会导致下游微服务脱离全局事务管辖；若下游微服务抛出自定义受管业务异常（如库存不足 `BusinessException`），若事务协调切面未正确识别因果链，极易导致全局事务未正常回滚从而产生资损；
-5. **异步线程池与多线程 XID 断流 (Async Thread Pool Loss)**：
-   在 `@GlobalTransactional` 中通过受管线程池或异步执行器执行子任务时，因 `RootContext.getXID()` 默认保存在 `ThreadLocal` 中，异步子线程丢掉 XID，导致子线程操作脱离全局事务管辖；
-6. **MyBatis-Plus 多租户插件与内部表致命冲突 (Tenant Plugin Collision)**：
-   MyBatis-Plus 行级多租户插件（`TenantLineInnerInterceptor`）会自动为所有 SQL 拼接 `WHERE tenant_id = ...`，误将 Seata 的 `undo_log` 与 `tcc_fence_log` 当作普通业务表过滤，导致回滚或防悬挂 SQL 语法解析失败；
-7. **单元测试与 CI 强依赖物理 TC 节点 (Hermetic Violation)**：
-   传统 Seata 模块单元测试必须强依赖物理部署的 Seata Server (TC)，导致本地开发与云端 CI 矩阵因网络不可达或端口冲突频繁崩溃，违背 100% 离线自洽原则。
+1. **上游依赖过时与原生配置空转 (Legacy Wrapper & Configuration Drift)**：
+   历史 `spring-cloud-starter-alibaba-seata` 桥接包装层已停止演进，停留在旧版 Seata 2.1.0；且若框架自定义 `ateng.cloud.seata.*` 超时、锁重试、TCC 序列化与清理参数未桥接至原生 `seata.*`，会出现配置项“写了不生效”、Boot 3 缺少 fastjson 1.x 导致声明式 `@LocalTCC` 序列化崩溃、以及 `seata.client.tm.degrade-check=true` 静默绕过 TC 造成单边脏写等隐患；
+2. **切面顺序倒挂、编程式边界缺失与二阶段故障黑盒 (Aspect Order Inversion & Two-Phase Blind Spot)**：
+   若异常转译切面位于 Seata TM 拦截器（`Integer.MIN_VALUE + 1000`）内侧，TM 提交/回滚阶段抛出的 `TransactionException`、`LockConflictException` 与 `SQLUndoDirtyException` 将逃逸转译；同时缺少与 `@GlobalTransactional` 对齐的编程式事务模板、`REQUIRES_NEW` 钩子隔离保护及可插拔二阶段故障治理中枢；
+3. **两阶段 TCC 并发竞态、AT 劫持与双清理冲突 (TCC Concurrency, AT Hijack & Dual Cleaner)**：
+   业务编写 TCC 分布式事务时，除面临“空回滚”、“业务悬挂”与“重复调用”三大顽疾外，在并发二阶段回调与 Try 竞争中还面临无行锁竞态、业务回调异常后屏障状态残留、在 AT 全局事务中直接操作 `tcc_fence_log` 被 AT 代理误拦截生成多余 `undo_log`，以及 Seata 原生粗粒度清理任务提前物理删除 `SUSPENDED` 护盾等问题；
+4. **数据源双层代理冲突、就地替换误杀连接池与假切源串库 (Dual Proxy & False Switch Conflict)**：
+   在同时引入 Baomidou `dynamic-datasource`、`ateng-boot-datasource` 与 Seata 自动代理时，容易触发 `DynamicRoutingDataSource` 与底层连接池双层代理死锁、启动期 `checkUndoLogTableExist()` 早于 `schema.sql` 失败、调用 `routingDs.addDataSource()` 覆写已有键意外关闭正在服役的 Hikari 连接池，以及 `DynamicDatasourceGuard` 双层误杀或普通单连接事务假切源串库；
+5. **多协议 XID/BranchType 断流、异常标头注入与异步五维上下文缺失 (Propagation & Context Loss)**：
+   微服务不仅使用 OpenFeign 与 Dubbo，还广泛使用 Spring `RestTemplate`、Spring 6 `RestClient` 与 `WebClient`；同时 Seata 原生 HTTP 拦截器无所有权语义容易提前解绑外层事务，入站标头缺乏 CRLF/超长/伪 `"null"` 校验，异步线程池仅透传 `XID` 亦会丢失 `BranchType` 与 `GlobalLockConfig`；
+6. **MyBatis-Plus 多租户优化路径破坏与内部表污染 (Tenant Plugin Collision)**：
+   直接暴力包裹 `DefaultTenantLineHandler` 会破坏 `ateng-boot-mybatis-plus` 内部高速路径；而未放行自定义 `undo_log` 与 `tcc_fence_log` 则会导致回滚与防悬挂 SQL 被拼接 `tenant_id` 崩溃；
+7. **生产可观测缺失、探针雪崩风险与离线自洽诉求 (Observability & Hermetic Testing)**：
+   缺少低基数 Micrometer 指标、无阻塞 K8s 探针与只读脱敏全景诊断端点，且传统 Seata 测试强依赖物理 TC 节点导致 CI 不稳定。
 
 ## Decision
 
-确立 `ateng-cloud-seata` 作为微服务分布式事务协调与数据一致性基础设施 Starter：
+确立 `ateng-cloud-seata` 作为微服务分布式事务协调与数据一致性基础设施 Starter，并按以下架构决策演进与固化：
 
 1. **二元分流架构与按需独立 Starter 定位 (Bifurcated Model & Standalone Starter)**：
-   - 贯彻架构蓝图 3.15 节分级分流矩阵：主干海量高并发业务强制推崇 `ateng-boot-rocketmq` 2PC 事务半消息最终一致性；`ateng-cloud-seata` 专注于中后台、跨服务结算与财务记账等强一致性场景；
-   - 坚持按需依赖原则：`ateng-cloud-seata` 保持独立 Starter，**不**默认打包进入 `ateng-cloud-all` 一键起步包，防止纯无事务微服务引入冗余开销。
-2. **依赖基线与生态官方对齐 (Dependency Baseline Alignment)**：
-   - 遵循 Spring Cloud Alibaba `2023.0.3.4` 规范，依托 `com.alibaba.cloud:spring-cloud-starter-alibaba-seata` 与 Apache Seata `2.1.0` 稳定基线；
-   - 与 Spring 6 / Spring Boot 3.3 原生响应式与 Servlet 体系保持兼容，完全对齐 BOM 统一依赖版本管控。
-3. **AT 与 TCC 双核驱动及 TCC 业务防卫屏障 (Dual-Core AT/TCC & TCC Fence)**：
-   - **AT 模式**：基于 `undo_log` 反向补偿机制，零业务侵入，由数据源代理自动解析 SQL 前后镜像；
-   - **TCC 模式**：提供标准化 `@TwoPhaseBusinessAction` 接口模板，构建受管的 **TCC 业务防卫屏障（TCC Fence）**，依托本地事务表自动识别并刚性拦截“空回滚”、“业务悬挂”与“重复提交”，保障业务端实现真正的防重复与确定性防卫；
-   - **分级生命周期清理 (Hierarchical TCC Retention)**：TCC 终态（COMMITTED/ROLLBACKED）按 `logTtl`（默认 3 天）受管周期批量清理，悬挂态（SUSPENDED）护盾实行 3 倍长效保留（9 天），杜绝迟到 Try 击穿与存储无界膨胀；动态表名（`tableName`）与多租户排除实现 100% 联动；
-   - **标准 DDL 规范与按需自检自愈**：资源目录内嵌 ANSI-SQL DDL 模板，提供 `auto-init-table` 安全开关（生产默认 false 严守权限，开发与测试沙箱按需自愈建表）。
-4. **Baomidou 动态数据源原生代理与假切源安全守卫协同 (Dynamic DataSource Coexistence & False Datasource Switch Guard)**：
-   - 100% 依托 Baomidou dynamic-datasource 内置的 `spring.datasource.dynamic.seata=true` 机制完成各物理连接池的 `SeataDataSourceProxy` 包装，杜绝私造代理切面；
-   - 通过 `SeataDynamicDatasourceGuard` 与声明式切面 `SeataDynamicDatasourceGuardAspect`（实现 `Ordered` 并绑定 `@Around` 最高优先级 `Ordered.HIGHEST_PRECEDENCE`，先于 Baomidou `DynamicDataSourceAnnotationInterceptor` 压栈）协同校验：当处于活跃 Seata 全局事务（`RootContext.inGlobalTransaction()`）、Baomidou `@DSTransactional`、同源切换或 `@Transactional(propagation = Propagation.REQUIRES_NEW)` 时放行跨库调用；而在普通 Spring 单物理连接本地事务中发生非法跨库切源时，默认（`fail-on-false-switch=true`）刚性抛出 `BusinessException(SeataResultCode.SEATA_FALSE_DATASOURCE_SWITCH, 5105)` 阻断执行并避免 `Log-and-Throw`，彻底消除静默假切源造成的串库资损（若配置 `fail-on-false-switch=false` 则输出 `WARN` 降级告警放行）。
-5. **四维上下文 + XID 全链路对称透传、降级熔断防卫与因果回滚 (XID Propagation, Fallback Defense & Causal Rollback)**：
-   - **Feign 链路**：出站通过 `FeignRequestInterceptor` 透明挂载 `TX_XID` 标头，入站通过 Web HandlerInterceptor 绑定 `RootContext.bind(xid)` 并在 `finally` 块中确定性解绑，与四维上下文（MDC traceId, userId, tenantId, ignoreTenant）及流量染色标（`X-Traffic-Tag`）完全对称；
-   - **Dubbo 3.3 RPC 双保险透传**：`ateng-cloud-dubbo` 内置透传，同时 `ateng-cloud-seata` 供给独立 `SeataDubboFilter` SPI（自适应幂等防卫，杜绝二次解绑），确保单用或联用皆开箱即用；
-   - **MDC 事务黄金关联 (MDC XID Correlation)**：在入站/提供端与异步快照恢复时自动将 `xid` 注入 SLF4J MDC，出口对称清理，赋能全链路日志统一检索；
-   - **Sentinel 活跃事务降级 Fail-Fast 防卫 (Seata Fallback Defense)**：微服务降级（Fallback）通常旨在返回兜底数据保障可用性，但当调用处于 Seata 活跃全局事务（`RootContext.getXID() != null`）管控下时，静默返回 Mock 假数据会诱骗 TC 误判成功提交，引发上游提交、下游未落库的单边脏写资损。为此 `SeataFallbackDefense` 强制在检测到活跃 XID 时立即抛出 `BusinessException(SeataResultCode.SEATA_DEGRADE_BLOCKED, 5104)` 阻断假提交并驱动两阶段全局原子回滚；仅在无全局事务的普通调用链路中才允许降级平滑返回业务兜底数据（合并原模块内碎片 ADR-0001 决策）；
-   - **因果回滚契约**：Feign 自适应解包抛出的受管业务异常 `BusinessException` 默认纳入 `@GlobalTransactional` 自动回滚范围，Seata 底层协调异常统一转译为受管业务异常。
-6. **异步多线程 XID 穿透与多租户表自动排除 (Async XID & Tenant Exclusion)**：
-   - **异步线程穿透**：接入 `ateng-boot-core` 的 `AsyncContextSnapshotProvider` SPI，构建 `SeataAsyncContextSnapshotProvider`，自动将 `RootContext.getXID()` 跨线程透传至受管线程池，并在任务结束时安全解绑清理；
-   - **多租户内部表排除**：自动装配 MyBatis-Plus 租户表忽略过滤器，硬编码排除 `undo_log` 与动态 `tableName` 表，彻底解决租户条件误注入导致的 SQL 崩溃。
-7. **高并发 `@GlobalLock` 一等公民与生产强类型调优 (GlobalLock & Safe Config)**：
-   - 在全景矩阵中强推 `@GlobalLock` 作为高并发读写防脏读轻量解法，仅向 TC 校验排他锁而不生成 undo_log；
-   - 在 `ateng.cloud.seata.*` 提供强类型配置：锁重试间隔 `retry-interval: Duration`（默认 50ms）、重试次数 `retry-times: int`（默认 30 次）、全局事务超时 `default-timeout: Duration`（默认 30s）。
-8. **TC 断连刚性熔断防卫 (Fail-Fast Outage Defense)**：
-   - 贯彻金融级刚性熔断策略（Fail-Fast）：当 TC 宕机或网络不可达时立即抛出受管业务异常阻断，彻底取缔诱导性本地降级配置，严禁未经授权静默单边落库造成资损。
-9. **100% 离线自洽测试与 1:1 经典样例工程 (Hermetic Offline Testing & Sample)**：
-   - 单元测试默认离线运行，严密覆盖拦截器装配、状态机与 TCC 防卫逻辑，零物理 TC 强依赖；
-   - 配套专属场景工程 `ateng-cloud-samples/sample-cloud-seata`，构建经典“Order 订单 ➔ Storage 库存 ➔ Account 余额”三微服务沙箱，提供 Mock 离线自洽用例与 `local` 双模真实实测。
+   - 主干海量高并发业务坚持使用 `ateng-boot-rocketmq` 事务消息最终一致性；`ateng-cloud-seata` 专注中后台、跨服务结算与财务记账等强一致场景，保持独立按需引入，**不**默认打包进入 `ateng-cloud-all`；
+   - 依赖基线升级至 Apache 官方 **`org.apache.seata:seata-spring-boot-starter:2.5.0`**（收敛全部 `seata-*` 坐标至 `2.5.0`，显式排除冗余 `dubbo-filter-seata`，新增 `spring-boot-starter-aop` 与可选 `spring-webflux`、`ateng-boot-datasource`、`micrometer-core`、`spring-boot-starter-actuator`）。
+2. **原生属性低优先级桥接与启动期 Fail-Fast 强校验 (Seata Environment Bridge & Validator)**：
+   - 通过 `AtengSeataEnvironmentPostProcessor`（`Ordered.LOWEST_PRECEDENCE` + `PropertySources.addLast`）将 `ateng.cloud.seata.*` 低优先级桥接至原生 `seata.*`（包含全局超时、锁重试、`degrade-check=false`、`http.interceptor-enabled=false`、`tcc.context-json-parser-type=jackson`、`tcc.fence.clean-period=PT0S` 及动态数据源 `excludes-for-auto-proxying`），绝对尊重用户显式原生配置；
+   - 通过 `AtengSeataPropertiesValidator` 在启动期校验时长/批次/表名白名单正则，并在 `allow-degrade-check=false`（默认）下遇到 `seata.client.tm.degrade-check=true` 时直接 Fail-Fast 阻断启动，贯彻金融级零静默单边落库红线。
+3. **外层因果转译、编程式全局事务模板与可插拔二阶段失败治理**：
+   - 将 `SeataExceptionTranslationAspect` 执行顺序提升至 `Ordered.HIGHEST_PRECEDENCE + 500`（严格位于 Seata TM 拦截器 `Integer.MIN_VALUE + 1000` 外侧），同时兼容 `org.apache.seata` 与 `io.seata` 双包注解，自动同步 TM 发起端 MDC `xid`、保护 `REQUIRES_NEW` 外层事务钩子并采集慢事务指标；
+   - `SeataExceptionTranslator` 环安全遍历异常链，精准转译锁冲突/锁等待超时（`5102`）、全局超时（`5106`）、AT 脏写回滚冲突（通过类名识别 package-private `SQLUndoDirtyException` → `5107`）、二阶段提交/回滚失败（`5108`）、TC 断连（`5103`）与 TCC Fence 异常，100% 保留原始 `cause` 链；
+   - 新增编程式 `SeataTransactionTemplate` + 不可变 `SeataTransactionOptions`（默认 `rollbackFor=Exception.class`、`LockStrategyMode.PESSIMISTIC`）+ `SeataTransactionHookSupport`（事务外 Fail-Fast 与 `REQUIRES_NEW` 钩子快照隔离）；
+   - 新增 `AtengSeataFailureHandler`（以 Seata 约定 Bean 名 `failureHandler` 注册并通过懒加载 `Supplier` 解耦业务监听器，规避 `@DependsOn` 循环依赖），向可插拔 `SeataFailureListener` SPI 派发脱敏结构化 `SeataTransactionFailureEvent` 并联动指标上报。
+4. **事务级 TCC Fence 刚性屏障、声明式 `@LocalTCC` 协同与唯一分级清理器**：
+   - `TccFenceBarrier` 在具备 `PlatformTransactionManager` 与 JDBC 仓储时，以本地 `TransactionTemplate` + `SELECT ... FOR UPDATE` 行锁 + 回调前 CAS 状态更新驱动 Try/Confirm/Cancel，回调返回 `false` 或抛异常时原子回滚屏障状态；纯内存/无事务管理器场景退化为 256 分段 `ReentrantLock` 并发防卫与 Try 失败补偿；
+   - 屏障内部增设 **AT 劫持防卫**：执行 `tcc_fence_log` SQL 前将分支类型临时切换为 `BranchType.TCC` 并解绑 `GlobalLockFlag`，`finally` 中完整恢复，避免在 AT 全局事务内触发不必要的 `undo_log` 记录；
+   - `JdbcTccFenceRepository` 实行多数据库方言严格主键冲突码识别（MySQL/MariaDB `1062`、PostgreSQL/H2 `23505`、Oracle `1`、SQL Server `2627`/`2601`、DM8 `-6602`）；
+   - 原生声明式 `@LocalTCC` + `@TwoPhaseBusinessAction(useTCCFence = true)` 协同方面：桥接 `jackson` 上下文解析器、同步自定义表名至 `SpringFenceConfig`/`CommonFenceStoreDataBaseDAO`、支持 `@Qualifier("seataSpringFenceDataSource")` / `@Qualifier("seataSpringFenceTransactionManager")` 独立装配，并默认停用原生粗清理任务（`clean-period=PT0S`），统一由 `TccFenceLogCleanScheduler` 执行“终态 `logTtl`（3d）+ 悬挂态 `3x`（9d）+ `TRIED` 永不删除”的分级批量物理清理。
+5. **高并发 `@GlobalLock` 内侧协同与退避重试**：
+   - 将 `SeataGlobalLockAspect` 默认顺序置为 `Ordered.HIGHEST_PRECEDENCE + 2000`（位于 Seata 原生切面内侧），确保 `SeataProperties.LockProperties` 回退参数不被原生切面覆盖，并与 `SeataGlobalLockTemplate` 统一接入指标计数与 `5102` 精准转译。
+6. **三拆分无环自动装配、动态数据源无损代理与多租户 SPI 零侵入协同**：
+   - 将自动装配拆分为三大无环装配单元并注册于 `AutoConfiguration.imports`：`AtengSeataDatasourceBridgeAutoConfiguration`（数据源与 `undo_log` 桥接）、`AtengSeataAutoConfiguration`（核心事务/TCC/透传/多租户）、`AtengSeataActuatorAutoConfiguration`（健康探针与诊断端点）；
+   - `SeataAutoProxyExcludePostProcessor` 与环境桥接双重将 `DynamicRoutingDataSource` / `AtengDynamicRoutingDataSource` 加入 `seata.excludes-for-auto-proxying`，杜绝双层代理；
+   - `UndoLogPreProxyBeanPostProcessor`（`PriorityOrdered`）配合多方言 `UndoLogTableInitializer` 在 `auto-init-undo-log=true`（仅沙箱开启，生产默认 `false`）时于 Seata 2.5.0 `DataSourceProxy.checkUndoLogTableExist()` 前自动建表；
+   - `SeataDynamicDataSourceCoordinator` 支持双包 `SeataDataSourceProxy` 探测、保留 `p6spy`、默认 `failOnProxyError=true` 阻断静默裸奔，并通过 **无损就地替换（直接更新 `dataSourceMap` 与 `groupDataSources`）** 规避 Baomidou `addDataSource` 意外关闭活跃 Hikari 连接池的致命问题；
+   - 新增 `SeataAwareDynamicDatasourceGuard` 继承并统一接管 `ateng-boot-datasource` 的 `DynamicDatasourceGuard`，消除双层切源守卫在活跃全局事务下互相误杀；`SeataDynamicDatasourceGuardAspect`（`Ordered.HIGHEST_PRECEDENCE`）支持 Baomidou `DsProcessor` `#SpEL` 动态键解析与四重合法放行通道，非法单连接假切源默认抛出 `5105`；
+   - 新增 `SeataTenantIgnoreTableProvider` 实现 `ateng-boot-core` 的 `TenantIgnoreTableProvider` SPI，自动排除 `undo_log` 与自定义 TCC 表并保留 `DefaultTenantLineHandler` 优化路径；`SeataTenantLineHandlerPostProcessor` 仅对非 `DefaultTenantLineHandler` 的业务自定义处理器执行兜底包装。
+7. **多协议对称透传、畸形标头防卫与五维异步快照**：
+   - 通过 `SeataContextPropagationSupport` 统一执行 XID 合法性校验（拒绝 CRLF、超长、伪 `"null"`）、多键兼容提取（`TX_XID` / `TX-XID` / `tx_xid`）与 `TX_BRANCH_TYPE` 同步透传及自适应幂等所有权快照；
+   - 覆盖 OpenFeign（`SeataFeignContextInterceptor`）、Servlet WebMVC（`SeataWebHandlerInterceptor`）、Dubbo 3.3（`SeataDubboFilter` 实现 `BaseFilter.Listener` 清理消费端 `ClientAttachment`）、Spring `RestTemplate` & Spring 6 `RestClient`（`SeataClientHttpRequestInterceptor`）以及可选 `WebClient`（`SeataWebClientExchangeFilterFunction`）；
+   - `SeataAsyncContextSnapshotProvider` 升级为五维事务上下文快照（`XID`、`explicitBranchType`、`globalLockRequired`、`globalLockConfig`、`MDC xid`）并按 LIFO 确定性还原清理；
+   - `SeataFallbackDefense` 坚守活跃全局事务下 Sentinel 降级强制抛出 `5104` 阻断假提交红线，并接入指标与日志脱敏。
+8. **低基数 Micrometer 遥测、无阻塞 K8s 探针与只读全景诊断**：
+   - `SeataMetricsManager` 严守低基数 Tag 规范（严禁 XID/branchId/SQL 作为 Tag），无 Micrometer 依赖时自动零开销退化为纯内存 `LongAdder` 计数与有界最近事件环；
+   - `AtengSeataHealthIndicator` 为纯内存无阻塞 K8s 健康探针，零网络调用、零懒加载 Netty，默认 `down-on-degraded=false` 保持 `UP + degraded=true` 防探针雪崩；
+   - `SeataPanoramaEndpoint`（`@Endpoint(id = "atengSeata")`，可选 `PathMapper` 映射 `/actuator/ateng-seata`）只读输出经 `SeataMaskingUtil` 全量脱敏的身份、配置快照、已注册 RM 资源、计数器与故障事件。
+9. **双模真假全验与 1:1 场景工程闭环**：
+   - 单元测试与 `sample-cloud-seata` 默认 100% 离线自洽通过；同时在 `local` Profile 下完成真实 MariaDB + Apache Seata Server 2.5.0 TC 端到端闭环实测（涵盖 AT 两阶段提交与 `undo_log` 补偿回滚、跨双物理库动态多数据源 AT、强一致 XA 两阶段、`SeataTransactionTemplate`+钩子、声明式 `@LocalTCC(useTCCFence = true)`、跨线程 `GlobalLock` 锁冲突 `5102` 及 `/actuator/health` & `/actuator/atengSeata`）。
 
 ## Consequences
 
-- 规范了分布式事务的选型边界，彻底杜绝了高并发场景滥用 Seata 全局锁导致的系统雪崩；
-- 彻底攻克了多线程异步任务 XID 丢失以及 MyBatis-Plus 行级多租户插件误拼内部表的深层隐患；
-- 解决了 TCC 模式下空回滚、业务悬挂与幂等三大深坑痛点，业务研发只需聚焦业务 Try/Confirm/Cancel 逻辑；
-- 实现了与 `ateng-boot-datasource` 多数据源底座的无缝契合与假切源守卫协同；
-- 保障了跨 Feign 与 Dubbo 的 XID 全链路透明穿透与因果异常确定性回滚；
-- 默认金融级刚性熔断策略保障了 TC 异常时不产生单边脏写资损；
-- 100% 离线自洽测试守卫保障了 CI 流水线的高稳定与秒级准出。
+- 彻底淘汰停滞的旧桥接包，对齐 Apache Seata 2.5.0 官方生态基线，实现配置“所配即所得”与启动期安全护栏；
+- 消除了切面顺序倒挂、原生 fastjson 缺类、双清理误删悬挂护盾、动态数据源双层代理与就地替换关池等高危生产隐患；
+- 完整打通声明式与编程式全局事务、AT/TCC/XA 多核模式、多协议 HTTP/RPC 与五维异步上下文的端到端治理闭环；
+- 具备低基数可观测指标、防雪崩 K8s 探针与只读脱敏诊断视图，并通过离线自洽单测与真实 TC/数据库双模集成验证确保长期演进可靠性。

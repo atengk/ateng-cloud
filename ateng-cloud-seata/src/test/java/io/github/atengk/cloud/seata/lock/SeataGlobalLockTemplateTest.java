@@ -262,7 +262,7 @@ class SeataGlobalLockTemplateTest {
 
         assertThatThrownBy(() -> template.executeWithRetry(config, () -> {
             attempts.incrementAndGet();
-            throw new TransactionException(TransactionExceptionCode.FailedLockGlobalTranscation, "lock conflict");
+            throw new TransactionException(TransactionExceptionCode.FailedLockGlobalTransaction, "lock conflict");
         }))
                 .isInstanceOf(BusinessException.class)
                 .satisfies(ex -> assertThat(((BusinessException) ex).getCode()).isEqualTo(SeataResultCode.SEATA_LOCK_CONFLICT.getCode()));

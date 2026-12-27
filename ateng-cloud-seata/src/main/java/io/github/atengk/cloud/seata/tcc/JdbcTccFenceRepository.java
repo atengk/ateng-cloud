@@ -23,8 +23,8 @@ import java.util.stream.Collectors;
  * 基于 JDBC 数据源的 TCC Fence 本地日志仓储实现
  * <p>
  * 直连本地物理数据库执行对 {@code tcc_fence_log} 表的原子操作，
- * 采用原生 ANSI-SQL 确保对主流关系型数据库（MySQL, PostgreSQL, Oracle, H2）的弹性兼容。
- * 针对连接获取接入 {@link DataSourceUtils}，无缝协同受管 Spring 本地事务。
+ * 采用原生 ANSI-SQL 确保对主流关系型数据库（MySQL, MariaDB, PostgreSQL, Oracle, H2, DM8）的弹性兼容。
+ * 针对连接获取接入 {@link DataSourceUtils}，无缝协同受管 Spring 本地事务与行级排他锁（{@code SELECT ... FOR UPDATE}）。
  * </p>
  *
  * @author Ateng
@@ -68,15 +68,49 @@ public class JdbcTccFenceRepository implements TccFenceRepository {
         return rawTableName;
     }
 
+    /**
+     * 精确判定 SQL 异常是否为主键/唯一索引冲突，防止吞咽非空（23502）、外键（23503）或检查约束（23514）异常
+     *
+     * @param e 数据库异常
+     * @return true 表示明确为主键或唯一键冲突
+     */
+    static boolean isDuplicateKeyException(SQLException e) {
+        if (e == null) {
+            return false;
+        }
+        String sqlState = e.getSQLState();
+        int errorCode = e.getErrorCode();
+        // PostgreSQL / H2 / DB2 / Derby / CockroachDB 标准唯一约束冲突 SQLState
+        if ("23505".equals(sqlState)) {
+            return true;
+        }
+        // MySQL / MariaDB (1062), Oracle (1), SQL Server (2627/2601), DM8 达梦 (-6602)
+        if (errorCode == 1062 || errorCode == 1 || errorCode == 2627 || errorCode == 2601 || errorCode == -6602) {
+            return true;
+        }
+        // 兼容 SQLState=23000 且厂商错误码为 23505（部分 H2 兼容模式）
+        return "23000".equals(sqlState) && errorCode == 23505;
+    }
+
     @Override
     public Optional<TccFenceRecord> findByXidAndBranchId(String xid, Long branchId) {
+        return queryByXidAndBranchId(xid, branchId, false);
+    }
+
+    @Override
+    public Optional<TccFenceRecord> findByXidAndBranchIdForUpdate(String xid, Long branchId) {
+        return queryByXidAndBranchId(xid, branchId, true);
+    }
+
+    private Optional<TccFenceRecord> queryByXidAndBranchId(String xid, Long branchId, boolean forUpdate) {
         if (xid == null || branchId == null) {
             return Optional.empty();
         }
         String sql = "SELECT xid, branch_id, action_name, status, gmt_create, gmt_modified FROM "
-                + tableName + " WHERE xid = ? AND branch_id = ?";
+                + tableName + " WHERE xid = ? AND branch_id = ?"
+                + (forUpdate ? " FOR UPDATE" : "");
 
-        return executeInConnection("查询 TCC Fence 日志", xid, branchId, conn -> {
+        return executeInConnection(forUpdate ? "加锁查询 TCC Fence 日志" : "查询 TCC Fence 日志", xid, branchId, conn -> {
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, xid);
                 ps.setLong(2, branchId);
@@ -121,10 +155,7 @@ public class JdbcTccFenceRepository implements TccFenceRepository {
 
                 return ps.executeUpdate() > 0;
             } catch (SQLException e) {
-                // 捕获主键冲突异常（MySQL 1062, 标准 SQLState 23000 / 23xxx 完整唯一键冲突）
-                String sqlState = e.getSQLState();
-                int errorCode = e.getErrorCode();
-                if (errorCode == 1062 || (sqlState != null && sqlState.startsWith("23"))) {
+                if (isDuplicateKeyException(e)) {
                     log.debug("插入 TCC Fence 日志主键冲突 [{}#{}], 状态: [{}]",
                             record.getXid(), record.getBranchId(), record.getStatus());
                     return false;

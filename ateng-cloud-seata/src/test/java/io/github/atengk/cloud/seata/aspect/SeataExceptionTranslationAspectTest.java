@@ -62,7 +62,7 @@ class SeataExceptionTranslationAspectTest {
         @Override
         @GlobalLock
         public void executeLockMethod() {
-            throw new RuntimeException("lock failed", new TransactionException(TransactionExceptionCode.FailedLockGlobalTranscation, "Lock failed"));
+            throw new RuntimeException("lock failed", new TransactionException(TransactionExceptionCode.FailedLockGlobalTransaction, "Lock failed"));
         }
     }
 

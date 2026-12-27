@@ -1,20 +1,26 @@
 package io.github.atengk.cloud.seata.interceptor;
 
 import io.github.atengk.cloud.seata.constant.SeataConstants;
+import io.github.atengk.cloud.seata.context.SeataContextPropagationSupport;
+import io.github.atengk.cloud.seata.properties.SeataProperties;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.seata.core.context.RootContext;
+import org.apache.seata.core.model.BranchType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 import org.springframework.web.servlet.HandlerInterceptor;
 
 /**
  * Web 入站请求 Seata 全局事务上下文生命周期拦截器
  * <p>
- * 在微服务入站请求处理前从请求头解析全局事务 XID 并绑定至当前线程 RootContext；
- * 在请求生命周期彻底结束（afterCompletion）时执行确定性解绑，杜绝 Web 容器线程池复用导致的上下文污染。
+ * 在微服务入站请求处理前从请求头解析并校验全局事务 {@code XID}（兼容 {@code TX_XID}/{@code TX-XID}/{@code RootContext.KEY_XID}）
+ * 与 {@code TX_BRANCH_TYPE}，并与 SLF4J {@code MDC[xid]} 联动绑定至当前线程；
+ * 若外层过滤器（如 {@code FeignContextWebFilter}）已绑定相同 XID 则激活自适应幂等防卫，不抢占解绑所有权；
+ * 在请求生命周期彻底结束（{@code afterCompletion}）时执行 100% 确定性解绑与原值保真恢复，杜绝 Web 容器线程池污染。
  * </p>
  *
  * @author Ateng
@@ -34,35 +40,72 @@ public class SeataWebHandlerInterceptor implements HandlerInterceptor {
      */
     public static final String PREVIOUS_MDC_XID_ATTRIBUTE = "ATENG_SEATA_PREVIOUS_MDC_XID";
 
+    /**
+     * 入站绑定完整快照属性标识（包含 XID、BranchType 与 MDC 所有权状态）
+     */
+    public static final String BIND_SNAPSHOT_ATTRIBUTE = "ATENG_SEATA_BIND_SNAPSHOT";
+
+    private final SeataProperties seataProperties;
+
+    public SeataWebHandlerInterceptor() {
+        this(null);
+    }
+
+    public SeataWebHandlerInterceptor(@Nullable SeataProperties seataProperties) {
+        this.seataProperties = seataProperties != null ? seataProperties : new SeataProperties();
+    }
+
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
-        String rpcXid = request.getHeader(SeataConstants.TX_XID_HEADER);
-        if (!StringUtils.hasText(rpcXid)) {
-            // 兼容性尝试读取原生 RootContext KEY_XID
-            rpcXid = request.getHeader(RootContext.KEY_XID);
+        if (!seataProperties.getPropagation().isEnabled()) {
+            return true;
+        }
+        int maxLen = seataProperties.getPropagation().getMaxXidLength();
+        String rpcXid = SeataContextPropagationSupport.extractInboundXid(request, maxLen);
+        if (rpcXid == null) {
+            return true;
         }
 
-        if (StringUtils.hasText(rpcXid)) {
-            String currentXid = RootContext.getXID();
-            if (currentXid == null) {
-                String previousMdc = MDC.get(SeataConstants.MDC_KEY_XID);
-                if (previousMdc != null) {
-                    request.setAttribute(PREVIOUS_MDC_XID_ATTRIBUTE, previousMdc);
-                }
-                RootContext.bind(rpcXid);
-                MDC.put(SeataConstants.MDC_KEY_XID, rpcXid);
-                request.setAttribute(BIND_XID_ATTRIBUTE, rpcXid);
-                log.debug("Seata Web 入站请求成功绑定全局事务 XID 与 MDC 黄金关联: [{}] (URI: [{}])", rpcXid, request.getRequestURI());
-            } else if (!rpcXid.equalsIgnoreCase(currentXid)) {
-                log.warn("Seata Web 入站请求携带 XID [{}] 与当前线程已绑定的 XID [{}] 不一致，跳过重新绑定",
-                        rpcXid, currentXid);
+        BranchType incomingBranchType = seataProperties.getPropagation().isPropagateBranchType()
+                ? SeataContextPropagationSupport.extractInboundBranchType(request)
+                : null;
+
+        SeataContextPropagationSupport.BindSnapshot snapshot = SeataContextPropagationSupport.bindInbound(
+                rpcXid,
+                incomingBranchType != null ? incomingBranchType.name() : null,
+                maxLen,
+                seataProperties.getPropagation().isPropagateBranchType()
+        );
+
+        if (snapshot.hasAnyMutation()) {
+            request.setAttribute(BIND_SNAPSHOT_ATTRIBUTE, snapshot);
+            if (snapshot.xidOwned()) {
+                request.setAttribute(BIND_XID_ATTRIBUTE, snapshot.xid());
             }
+            if (snapshot.mdcModified() && snapshot.previousMdcXid() != null) {
+                request.setAttribute(PREVIOUS_MDC_XID_ATTRIBUTE, snapshot.previousMdcXid());
+            }
+            log.debug("Seata Web 入站请求成功绑定全局事务上下文: xid=[{}], branchType=[{}], owned=[{}] (URI: [{}])",
+                    snapshot.xid(), incomingBranchType, snapshot.xidOwned(), request.getRequestURI());
         }
         return true;
     }
 
     @Override
     public void afterCompletion(HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) {
+        Object rawSnapshot = request.getAttribute(BIND_SNAPSHOT_ATTRIBUTE);
+        if (rawSnapshot instanceof SeataContextPropagationSupport.BindSnapshot snapshot) {
+            try {
+                SeataContextPropagationSupport.unbindInbound(snapshot);
+            } finally {
+                request.removeAttribute(BIND_SNAPSHOT_ATTRIBUTE);
+                request.removeAttribute(BIND_XID_ATTRIBUTE);
+                request.removeAttribute(PREVIOUS_MDC_XID_ATTRIBUTE);
+            }
+            return;
+        }
+
+        // 兼容外部仅设置 BIND_XID_ATTRIBUTE 的历史调用或测试场景
         String boundXid = (String) request.getAttribute(BIND_XID_ATTRIBUTE);
         if (StringUtils.hasText(boundXid)) {
             try {

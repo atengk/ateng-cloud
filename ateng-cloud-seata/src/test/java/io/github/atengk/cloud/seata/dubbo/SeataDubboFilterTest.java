@@ -55,7 +55,7 @@ class SeataDubboFilterTest {
     }
 
     @Test
-    @DisplayName("消费端出站：活跃全局事务自动注入 TX_XID 附件")
+    @DisplayName("消费端出站：活跃全局事务注入 TX_XID 附件并在出口 finally 确定性清理 ClientAttachment")
     void testConsumerSideInjectsXid() {
         String testXid = "192.168.1.100:8091:123456789";
         RootContext.bind(testXid);
@@ -69,13 +69,43 @@ class SeataDubboFilterTest {
         invocation.setMethodName("sayHello");
 
         Result mockResult = mock(Result.class);
-        when(invoker.invoke(invocation)).thenReturn(mockResult);
+        when(invoker.invoke(invocation)).thenAnswer(inv -> {
+            // 调用期间 RpcInvocation 与 ClientAttachment 均持有 TX_XID
+            assertThat(invocation.getAttachment(SeataConstants.TX_XID)).isEqualTo(testXid);
+            assertThat(RpcContext.getClientAttachment().getAttachment(SeataConstants.TX_XID)).isEqualTo(testXid);
+            return mockResult;
+        });
 
         Result result = filter.invoke(invoker, invocation);
 
         assertThat(result).isSameAs(mockResult);
         assertThat(invocation.getAttachment(SeataConstants.TX_XID)).isEqualTo(testXid);
-        assertThat(RpcContext.getClientAttachment().getAttachment(SeataConstants.TX_XID)).isEqualTo(testXid);
+        // 出口 finally 必须已确定性清理当前线程 ClientAttachment，杜绝串染后续 RPC
+        assertThat(RpcContext.getClientAttachment().getAttachment(SeataConstants.TX_XID)).isNull();
+    }
+
+    @Test
+    @DisplayName("消费端出站：同步抛出 RpcException 或非 RpcInvocation 时出口仍对称还原 ClientAttachment")
+    void testConsumerSideCleansClientAttachmentOnExceptionAndNonRpcInvocation() {
+        String testXid = "192.168.1.100:8091:consumer-fail-xid";
+        RootContext.bind(testXid);
+
+        @SuppressWarnings("unchecked")
+        Invoker<Object> invoker = mock(Invoker.class);
+        URL consumerUrl = URL.valueOf("tri://127.0.0.1:20880/DemoService?" + CommonConstants.SIDE_KEY + "=" + CommonConstants.CONSUMER_SIDE);
+        when(invoker.getUrl()).thenReturn(consumerUrl);
+
+        Invocation nonRpcInvocation = mock(Invocation.class);
+        when(invoker.invoke(nonRpcInvocation)).thenAnswer(inv -> {
+            assertThat(RpcContext.getClientAttachment().getAttachment(SeataConstants.TX_XID)).isEqualTo(testXid);
+            throw new RpcException("无可用提供者");
+        });
+
+        assertThatThrownBy(() -> filter.invoke(invoker, nonRpcInvocation))
+                .isInstanceOf(RpcException.class)
+                .hasMessageContaining("无可用提供者");
+
+        assertThat(RpcContext.getClientAttachment().getAttachment(SeataConstants.TX_XID)).isNull();
     }
 
     @Test

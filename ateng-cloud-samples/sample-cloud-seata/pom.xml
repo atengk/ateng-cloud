@@ -52,6 +52,12 @@
             <scope>runtime</scope>
         </dependency>
 
+        <!-- Spring Boot Actuator (提供 /actuator/health 与 /actuator/atengSeata 全景诊断端点实测) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
         <!-- Spring Boot Test 离线单测套件 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

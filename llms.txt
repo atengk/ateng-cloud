@@ -42,4 +42,4 @@
 
 - [ateng-cloud-sentinel 文档](./ateng-cloud-sentinel/README.md) | [上下文词汇表](./ateng-cloud-sentinel/CONTEXT.md) | [示例](./ateng-cloud-samples/sample-cloud-sentinel/README.md): 入站流量防卫、RESTful 路径防爆清洗（`AtengUrlCleaner`）、受管 `AtengFallbackFactory<T>` 熔断转译与 Nacos 五类规则持久化
 - [ateng-cloud-traffic 文档](./ateng-cloud-traffic/README.md) | [上下文词汇表](./ateng-cloud-traffic/CONTEXT.md) | [示例](./ateng-cloud-samples/sample-cloud-traffic-gray/README.md): 全链路流量染色（`X-Traffic-Tag`）、泳道隔离、三层复合灰度责任链调度与金丝雀平滑降级
-- [ateng-cloud-seata 文档](./ateng-cloud-seata/README.md) | [上下文词汇表](./ateng-cloud-seata/CONTEXT.md) | [示例](./ateng-cloud-samples/sample-cloud-seata/README.md): Seata 分布式事务协调、AT / TCC 双核驱动、TCC 防悬挂与幂等屏障、跨进程 `XID` 透传与多租户内部表排除
+- [ateng-cloud-seata 文档](./ateng-cloud-seata/README.md) | [上下文词汇表](./ateng-cloud-seata/CONTEXT.md) | [示例](./ateng-cloud-samples/sample-cloud-seata/README.md): Seata 分布式事务协调（AT / TCC / XA 多核驱动）、原生属性低优先级桥接、编程式事务与生命周期钩子、事务级 TCC 防悬挂屏障、多协议 `XID` 与五维异步透传、动态多数据源无损代理与多租户内部表 SPI 排除、低基数遥测与全景诊断

@@ -1,1 +1,3 @@
+io.github.atengk.cloud.seata.autoconfigure.AtengSeataDatasourceBridgeAutoConfiguration
 io.github.atengk.cloud.seata.autoconfigure.AtengSeataAutoConfiguration
+io.github.atengk.cloud.seata.autoconfigure.AtengSeataActuatorAutoConfiguration

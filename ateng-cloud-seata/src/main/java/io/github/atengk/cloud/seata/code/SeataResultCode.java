@@ -39,6 +39,21 @@ public enum SeataResultCode implements IResultCode {
     SEATA_FALSE_DATASOURCE_SWITCH(5105, "Spring 单连接事务非法跨库假切源阻断"),
 
     /**
+     * 分布式全局事务执行或协调超时
+     */
+    SEATA_TRANSACTION_TIMEOUT(5106, "分布式全局事务执行超时"),
+
+    /**
+     * AT 二阶段回滚镜像校验脏写冲突
+     */
+    SEATA_DIRTY_WRITE_ROLLBACK_FAILED(5107, "分布式事务回滚脏写校验冲突"),
+
+    /**
+     * 分布式事务二阶段提交或回滚失败
+     */
+    SEATA_TWO_PHASE_FAILED(5108, "分布式事务二阶段提交或回滚失败"),
+
+    /**
      * TCC 分支事务已被业务悬挂拦截
      */
     TCC_FENCE_SUSPENDED(5110, "TCC 分支事务已被业务悬挂拦截"),

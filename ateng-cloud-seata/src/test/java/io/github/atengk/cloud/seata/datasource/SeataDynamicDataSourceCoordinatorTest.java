@@ -68,10 +68,14 @@ class SeataDynamicDataSourceCoordinatorTest {
         when(meta.getDatabaseProductVersion()).thenReturn("8.0.32");
 
         when(conn.prepareStatement(anyString())).thenReturn(ps);
-        when(ps.executeQuery()).thenReturn(rs);
-        when(rs.next()).thenReturn(true);
-        when(rs.getString(anyString())).thenReturn("8.0.32");
-        when(rs.getString(1)).thenReturn("8.0.32");
+        when(ps.executeQuery()).thenAnswer(inv -> {
+            ResultSet freshRs = mock(ResultSet.class);
+            when(freshRs.next()).thenReturn(true, false);
+            when(freshRs.getString(anyString())).thenReturn("8.0.32");
+            when(freshRs.getString(1)).thenReturn("version");
+            when(freshRs.getString(2)).thenReturn("8.0.32");
+            return freshRs;
+        });
         return ds;
     }
 
@@ -159,5 +163,43 @@ class SeataDynamicDataSourceCoordinatorTest {
 
         DataSource currentDs = routingDs.getDataSource("master");
         assertThat(coordinator.isSeataProxied(currentDs)).isTrue();
+    }
+
+    @Test
+    @DisplayName("就地防御性包装必须无损保留底层物理连接池（严禁触发 DynamicRoutingDataSource.addDataSource 关闭原池）并同步分组路由")
+    void shouldReplaceInPlaceWithoutClosingUnderlyingAutoCloseablePool() throws Exception {
+        SeataProperties seataProperties = new SeataProperties();
+        SeataDynamicDataSourceCoordinator coordinator = new SeataDynamicDataSourceCoordinator(seataProperties);
+
+        DataSource closeableDs = mock(DataSource.class, withSettings().extraInterfaces(AutoCloseable.class));
+        Connection conn = mock(Connection.class);
+        DatabaseMetaData meta = mock(DatabaseMetaData.class);
+        PreparedStatement ps = mock(PreparedStatement.class);
+        when(closeableDs.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(meta.getURL()).thenReturn("jdbc:mysql://localhost:3306/in_place_test_db");
+        when(meta.getUserName()).thenReturn("root");
+        when(meta.getDatabaseProductName()).thenReturn("MySQL");
+        when(meta.getDatabaseProductVersion()).thenReturn("8.0.32");
+        when(conn.prepareStatement(anyString())).thenReturn(ps);
+        when(ps.executeQuery()).thenAnswer(inv -> {
+            ResultSet freshRs = mock(ResultSet.class);
+            when(freshRs.next()).thenReturn(true, false);
+            when(freshRs.getString(anyString())).thenReturn("8.0.32");
+            when(freshRs.getString(1)).thenReturn("version");
+            when(freshRs.getString(2)).thenReturn("8.0.32");
+            return freshRs;
+        });
+
+        DynamicRoutingDataSource routingDs = new DynamicRoutingDataSource(Collections.emptyList());
+        routingDs.addDataSource("order_1", closeableDs);
+
+        coordinator.ensureDataSourcesProxied("dynamicDataSource", routingDs);
+
+        // 严禁调用原底层物理池的 close()
+        org.mockito.Mockito.verify((AutoCloseable) closeableDs, org.mockito.Mockito.never()).close();
+        assertThat(coordinator.isSeataProxied(routingDs.getDataSource("order_1"))).isTrue();
+        // 分组路由 "order" 也必须同步指向包装后的代理数据源
+        assertThat(coordinator.isSeataProxied(routingDs.getDataSource("order"))).isTrue();
     }
 }

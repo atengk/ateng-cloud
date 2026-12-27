@@ -8,6 +8,11 @@ import java.time.Duration;
 
 /**
  * 分布式事务增强配置属性类
+ * <p>
+ * 统管 {@code ateng.cloud.seata.*} 全域强类型配置，涵盖全局事务控制与原生属性桥接、
+ * 全局排他锁调优、TCC 防卫屏障与分级清理、动态多数据源协同守卫、全链路跨进程透传、
+ * Micrometer 指标、纯内存无阻塞 K8s 健康探针与只读全景诊断端点。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-29
@@ -21,7 +26,7 @@ public class SeataProperties {
     private boolean enabled = true;
 
     /**
-     * 全局事务控制配置
+     * 全局事务控制与原生桥接配置
      */
     @NestedConfigurationProperty
     private TxProperties tx = new TxProperties();
@@ -33,16 +38,40 @@ public class SeataProperties {
     private LockProperties lock = new LockProperties();
 
     /**
-     * TCC 模式防卫屏障配置
+     * TCC 模式防卫屏障与分级清理配置
      */
     @NestedConfigurationProperty
     private TccProperties tcc = new TccProperties();
 
     /**
-     * 动态数据源协同配置
+     * 动态数据源协同与假切源守卫配置
      */
     @NestedConfigurationProperty
     private DynamicDatasourceProperties dynamicDatasource = new DynamicDatasourceProperties();
+
+    /**
+     * 跨进程 HTTP/RPC 与异步上下文透传配置
+     */
+    @NestedConfigurationProperty
+    private PropagationProperties propagation = new PropagationProperties();
+
+    /**
+     * Micrometer 指标遥测配置
+     */
+    @NestedConfigurationProperty
+    private MetricsProperties metrics = new MetricsProperties();
+
+    /**
+     * K8s 纯内存无阻塞健康探针配置
+     */
+    @NestedConfigurationProperty
+    private HealthProperties health = new HealthProperties();
+
+    /**
+     * Actuator 只读全景诊断端点配置
+     */
+    @NestedConfigurationProperty
+    private EndpointProperties endpoint = new EndpointProperties();
 
     public boolean isEnabled() {
         return enabled;
@@ -84,15 +113,67 @@ public class SeataProperties {
         this.dynamicDatasource = dynamicDatasource;
     }
 
+    public PropagationProperties getPropagation() {
+        return propagation;
+    }
+
+    public void setPropagation(PropagationProperties propagation) {
+        this.propagation = propagation;
+    }
+
+    public MetricsProperties getMetrics() {
+        return metrics;
+    }
+
+    public void setMetrics(MetricsProperties metrics) {
+        this.metrics = metrics;
+    }
+
+    public HealthProperties getHealth() {
+        return health;
+    }
+
+    public void setHealth(HealthProperties health) {
+        this.health = health;
+    }
+
+    public EndpointProperties getEndpoint() {
+        return endpoint;
+    }
+
+    public void setEndpoint(EndpointProperties endpoint) {
+        this.endpoint = endpoint;
+    }
+
     /**
-     * 全局事务控制配置属性
+     * 全局事务控制、原生属性桥接与沙箱自愈配置属性
      */
     public static class TxProperties {
 
         /**
-         * 全局事务默认超时时间（默认 30 秒，防止长事务阻塞连接池）
+         * 全局事务默认超时时间（默认 30 秒，防止长事务阻塞连接池；自动桥接至 seata.client.tm.default-global-transaction-timeout）
          */
         private Duration defaultTimeout = Duration.ofSeconds(30);
+
+        /**
+         * 慢全局事务 WARN 告警阈值（为空时自动复用 {@link #defaultTimeout}）
+         */
+        private Duration slowThreshold;
+
+        /**
+         * 是否允许开启原生 {@code seata.client.tm.degrade-check=true}（默认 false：遵循金融级 Fail-Fast 禁令启动阻断）
+         */
+        private boolean allowDegradeCheck = false;
+
+        /**
+         * 是否开启 AT 模式 {@code undo_log} 表按需安全自愈建表（生产环境坚决默认 false，仅限开发/测试沙箱开启）
+         */
+        private boolean autoInitUndoLog = false;
+
+        /**
+         * 是否通过 {@code EnvironmentPostProcessor} 将 {@code ateng.cloud.seata.*} 低优先级桥接至原生 {@code seata.*} 属性（默认 true）
+         */
+        private boolean syncNativeProperties = true;
 
         public Duration getDefaultTimeout() {
             return defaultTimeout;
@@ -100,6 +181,47 @@ public class SeataProperties {
 
         public void setDefaultTimeout(Duration defaultTimeout) {
             this.defaultTimeout = defaultTimeout;
+        }
+
+        public Duration getSlowThreshold() {
+            return slowThreshold;
+        }
+
+        public void setSlowThreshold(Duration slowThreshold) {
+            this.slowThreshold = slowThreshold;
+        }
+
+        /**
+         * 解析实际生效的慢事务告警阈值（显式配置 slowThreshold 优先，否则回退 defaultTimeout）
+         *
+         * @return 生效的慢事务阈值
+         */
+        public Duration resolveEffectiveSlowThreshold() {
+            return slowThreshold != null ? slowThreshold : defaultTimeout;
+        }
+
+        public boolean isAllowDegradeCheck() {
+            return allowDegradeCheck;
+        }
+
+        public void setAllowDegradeCheck(boolean allowDegradeCheck) {
+            this.allowDegradeCheck = allowDegradeCheck;
+        }
+
+        public boolean isAutoInitUndoLog() {
+            return autoInitUndoLog;
+        }
+
+        public void setAutoInitUndoLog(boolean autoInitUndoLog) {
+            this.autoInitUndoLog = autoInitUndoLog;
+        }
+
+        public boolean isSyncNativeProperties() {
+            return syncNativeProperties;
+        }
+
+        public void setSyncNativeProperties(boolean syncNativeProperties) {
+            this.syncNativeProperties = syncNativeProperties;
         }
     }
 
@@ -109,12 +231,12 @@ public class SeataProperties {
     public static class LockProperties {
 
         /**
-         * 全局锁获取重试间隔（默认 50ms，避免高频自旋打爆网络）
+         * 全局锁获取重试间隔（默认 50ms，避免高频自旋打爆网络；自动桥接至 seata.client.rm.lock.retry-interval）
          */
         private Duration retryInterval = Duration.ofMillis(50);
 
         /**
-         * 全局锁获取最大重试次数（默认 30 次，总计约 1.5 秒后 Fail-Fast 释放本地事务）
+         * 全局锁获取最大重试次数（默认 30 次，总计约 1.5 秒后 Fail-Fast 释放本地事务；自动桥接至 seata.client.rm.lock.retry-times）
          */
         private int retryTimes = 30;
 
@@ -151,7 +273,7 @@ public class SeataProperties {
         private Duration cleanPeriod = Duration.ofDays(1);
 
         /**
-         * TCC 防卫日志存活保留时长（超过此时间的历史日志被自动物理清理）
+         * TCC 防卫日志存活保留时长（超过此时间的终态历史日志被自动物理清理）
          */
         private Duration logTtl = Duration.ofDays(3);
 
@@ -176,9 +298,19 @@ public class SeataProperties {
         private boolean autoInitTable = false;
 
         /**
-         * TCC 防卫日志存储数据表名
+         * TCC 防卫日志存储数据表名（同步至原生 SpringFenceConfig 与多租户排除）
          */
         private String tableName = SeataConstants.DEFAULT_TCC_FENCE_TABLE_NAME;
+
+        /**
+         * Seata 原生 TCC BusinessActionContext JSON 序列化解析器类型（默认 jackson，规避 Boot 3 下原生默认 fastjson 1.x 缺类故障）
+         */
+        private String contextJsonParserType = "jackson";
+
+        /**
+         * 是否停用 Seata 原生 {@code CommonFenceConfig} 的粗粒度清理任务（默认 true，统一交由 {@code TccFenceLogCleanScheduler} 分级清理，防止 1 天误删悬挂护盾）
+         */
+        private boolean disableNativeCleanTask = true;
 
         public boolean isFenceEnabled() {
             return fenceEnabled;
@@ -243,6 +375,22 @@ public class SeataProperties {
         public void setTableName(String tableName) {
             this.tableName = tableName;
         }
+
+        public String getContextJsonParserType() {
+            return contextJsonParserType;
+        }
+
+        public void setContextJsonParserType(String contextJsonParserType) {
+            this.contextJsonParserType = contextJsonParserType;
+        }
+
+        public boolean isDisableNativeCleanTask() {
+            return disableNativeCleanTask;
+        }
+
+        public void setDisableNativeCleanTask(boolean disableNativeCleanTask) {
+            this.disableNativeCleanTask = disableNativeCleanTask;
+        }
     }
 
     /**
@@ -274,6 +422,16 @@ public class SeataProperties {
          * 检测到假切源时是否抛出异常阻断执行（默认 true：刚性拦截；若为 false 则降级为 warn 日志告警）
          */
         private boolean failOnFalseSwitch = true;
+
+        /**
+         * 物理连接池就地包装 Seata 代理发生异常时是否快速失败阻断启动（默认 true，严禁静默退化裸奔无代理）
+         */
+        private boolean failOnProxyError = true;
+
+        /**
+         * 是否自动将 {@code DynamicRoutingDataSource} 与 {@code AtengDynamicRoutingDataSource} 加入 Seata 自动代理排除名单，杜绝双层代理冲突（默认 true）
+         */
+        private boolean excludeRoutingFromSeataAutoProxy = true;
 
         public boolean isEnabled() {
             return enabled;
@@ -313,6 +471,215 @@ public class SeataProperties {
 
         public void setFailOnFalseSwitch(boolean failOnFalseSwitch) {
             this.failOnFalseSwitch = failOnFalseSwitch;
+        }
+
+        public boolean isFailOnProxyError() {
+            return failOnProxyError;
+        }
+
+        public void setFailOnProxyError(boolean failOnProxyError) {
+            this.failOnProxyError = failOnProxyError;
+        }
+
+        public boolean isExcludeRoutingFromSeataAutoProxy() {
+            return excludeRoutingFromSeataAutoProxy;
+        }
+
+        public void setExcludeRoutingFromSeataAutoProxy(boolean excludeRoutingFromSeataAutoProxy) {
+            this.excludeRoutingFromSeataAutoProxy = excludeRoutingFromSeataAutoProxy;
+        }
+    }
+
+    /**
+     * 跨进程 HTTP/RPC 与异步上下文透传配置属性
+     */
+    public static class PropagationProperties {
+
+        /**
+         * 是否开启跨进程 XID/BranchType 上下文透传治理（默认 true）
+         */
+        private boolean enabled = true;
+
+        /**
+         * 是否同步透传全局事务分支类型 {@code TX_BRANCH_TYPE}（AT/TCC/XA/SAGA，默认 true）
+         */
+        private boolean propagateBranchType = true;
+
+        /**
+         * 入站 {@code TX_XID} 标头允许的最大合法长度（默认 128，防御恶意畸形超长标头注入）
+         */
+        private int maxXidLength = SeataConstants.DEFAULT_MAX_XID_LENGTH;
+
+        /**
+         * 是否自动为 Spring {@code RestTemplate} 注入出站 XID 透传拦截器（默认 true）
+         */
+        private boolean restTemplateEnabled = true;
+
+        /**
+         * 是否自动为 Spring 6 {@code RestClient} 注入出站 XID 透传拦截器（默认 true）
+         */
+        private boolean restClientEnabled = true;
+
+        /**
+         * 是否在类路径存在 {@code WebClient} 时按需提供响应式出站 XID 透传过滤器（默认 true）
+         */
+        private boolean webClientEnabled = true;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isPropagateBranchType() {
+            return propagateBranchType;
+        }
+
+        public void setPropagateBranchType(boolean propagateBranchType) {
+            this.propagateBranchType = propagateBranchType;
+        }
+
+        public int getMaxXidLength() {
+            return maxXidLength;
+        }
+
+        public void setMaxXidLength(int maxXidLength) {
+            this.maxXidLength = maxXidLength;
+        }
+
+        public boolean isRestTemplateEnabled() {
+            return restTemplateEnabled;
+        }
+
+        public void setRestTemplateEnabled(boolean restTemplateEnabled) {
+            this.restTemplateEnabled = restTemplateEnabled;
+        }
+
+        public boolean isRestClientEnabled() {
+            return restClientEnabled;
+        }
+
+        public void setRestClientEnabled(boolean restClientEnabled) {
+            this.restClientEnabled = restClientEnabled;
+        }
+
+        public boolean isWebClientEnabled() {
+            return webClientEnabled;
+        }
+
+        public void setWebClientEnabled(boolean webClientEnabled) {
+            this.webClientEnabled = webClientEnabled;
+        }
+    }
+
+    /**
+     * Micrometer 指标遥测配置属性
+     */
+    public static class MetricsProperties {
+
+        /**
+         * 是否开启低基数 Micrometer 分布式事务度量指标（默认 true）
+         */
+        private boolean enabled = true;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+    }
+
+    /**
+     * K8s 纯内存无阻塞健康探针配置属性
+     */
+    public static class HealthProperties {
+
+        /**
+         * 是否开启纯内存无阻塞 Seata 健康指示器（默认 true）
+         */
+        private boolean enabled = true;
+
+        /**
+         * 探测到降级告警态时是否上报 {@code DOWN}（默认 false：保持 {@code UP + degraded=true} 防 K8s 探针雪崩）
+         */
+        private boolean downOnDegraded = false;
+
+        /**
+         * 累计二阶段提交/回滚失败达到该阈值时触发健康降级预警（默认 1）
+         */
+        private long failureWarningThreshold = 1L;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isDownOnDegraded() {
+            return downOnDegraded;
+        }
+
+        public void setDownOnDegraded(boolean downOnDegraded) {
+            this.downOnDegraded = downOnDegraded;
+        }
+
+        public long getFailureWarningThreshold() {
+            return failureWarningThreshold;
+        }
+
+        public void setFailureWarningThreshold(long failureWarningThreshold) {
+            this.failureWarningThreshold = failureWarningThreshold;
+        }
+    }
+
+    /**
+     * Actuator 只读全景诊断端点配置属性
+     */
+    public static class EndpointProperties {
+
+        /**
+         * 是否开启 {@code /actuator/atengSeata} 只读全景自省诊断端点（默认 true）
+         */
+        private boolean enabled = true;
+
+        /**
+         * 是否通过 Actuator 原生 {@code PathMapper} 将路径映射为连字符风格 {@code /actuator/ateng-seata}（默认 false，严格尊重用户显式 path-mapping）
+         */
+        private boolean hyphenatedPath = false;
+
+        /**
+         * 诊断端点保留的最近故障与慢事务环形历史事件条数上限（默认 50，最大 1000）
+         */
+        private int recentEventHistorySize = 50;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isHyphenatedPath() {
+            return hyphenatedPath;
+        }
+
+        public void setHyphenatedPath(boolean hyphenatedPath) {
+            this.hyphenatedPath = hyphenatedPath;
+        }
+
+        public int getRecentEventHistorySize() {
+            return recentEventHistorySize;
+        }
+
+        public void setRecentEventHistorySize(int recentEventHistorySize) {
+            this.recentEventHistorySize = recentEventHistorySize;
         }
     }
 }

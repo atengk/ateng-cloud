@@ -1,8 +1,10 @@
 package io.github.atengk.cloud.seata.dubbo;
 
 import io.github.atengk.cloud.seata.constant.SeataConstants;
+import io.github.atengk.cloud.seata.context.SeataContextPropagationSupport;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.extension.Activate;
+import org.apache.dubbo.rpc.BaseFilter;
 import org.apache.dubbo.rpc.Filter;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
@@ -11,29 +13,36 @@ import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.seata.core.context.RootContext;
+import org.apache.seata.core.model.BranchType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.slf4j.MDC;
 import org.springframework.util.StringUtils;
 
 /**
- * Dubbo 3.3 RPC 全局事务 XID 透明透传与自适应幂等防卫过滤器
+ * Dubbo 3.3 RPC 全局事务 XID 与分支类型透明透传及自适应幂等防卫过滤器
  * <p>
- * 遵循微服务 7 大架构铁律之二（全链路跨进程透明穿透与严格清理）：
- * 1. 消费端出站：无感提取当前线程的 Seata 全局分布式事务 XID，注入 RPC Attachment (TX_XID)；
- * 2. 服务端入站：从 RPC Attachment 还原全局事务 XID 并绑定至当前工作线程 RootContext；
- * 3. 自适应幂等防卫：若检测到当前线程已被外部过滤器（如 ateng-cloud-dubbo 的 DubboContextPropagationFilter）
- *    绑定了相同 XID，则静默放行并不参与二次解绑，杜绝多 Filter 并存时的重复绑定与次生提前解绑；
- * 4. 确定性生命周期清理：在服务端出口的 finally 块中依据本次入站绑定状态确定性解绑，彻底杜绝 Netty 线程池污染。
+ * 遵循全链路跨进程透明穿透与对称清理契约：
+ * <ol>
+ *     <li><b>消费端出站</b>：提取并校验当前线程的 Seata {@code TX_XID} 与显式 {@code TX_BRANCH_TYPE}，
+ *         注入 RPC Attachment；并在实现 {@link BaseFilter.Listener} 的 {@code onResponse}/{@code onError}
+ *         中对称清理消费端 {@code ClientAttachment}，杜绝复用线程串染下游无关 RPC；</li>
+ *     <li><b>服务端入站</b>：依托 {@link SeataContextPropagationSupport} 校验并还原 {@code TX_XID}（兼容小写 {@code tx_xid}）
+ *         与 {@code TX_BRANCH_TYPE}，联动 SLF4J {@code MDC[xid]}；</li>
+ *     <li><b>自适应幂等防卫</b>：若外部过滤器（如 {@code DubboContextPropagationFilter}）已绑定相同 XID，
+ *         静默放行且不抢占所有权，杜绝多 Filter 并存时二次提前解绑；</li>
+ *     <li><b>确定性生命周期清理</b>：在服务端出口 {@code finally} 块中依据 {@code BindSnapshot} 100% 确定性还原。</li>
+ * </ol>
  * </p>
  *
  * @author Ateng
  * @since 2026-10-31
  */
 @Activate(group = {CommonConstants.CONSUMER, CommonConstants.PROVIDER}, order = -9000)
-public class SeataDubboFilter implements Filter {
+public class SeataDubboFilter implements Filter, BaseFilter.Listener {
 
     private static final Logger log = LoggerFactory.getLogger(SeataDubboFilter.class);
+
+    private static final String CONSUMER_INJECTED_FLAG = "_ateng_seata_consumer_injected";
 
     @Override
     public Result invoke(Invoker<?> invoker, Invocation invocation) throws RpcException {
@@ -45,18 +54,30 @@ public class SeataDubboFilter implements Filter {
 
         boolean isConsumer = isConsumerSide(invoker);
         if (isConsumer) {
-            handleConsumer(invocation);
-            return invoker.invoke(invocation);
-        } else {
-            boolean bound = false;
-            String previousMdc = MDC.get(SeataConstants.MDC_KEY_XID);
+            ConsumerAttachmentSnapshot snapshot = handleConsumer(invocation);
             try {
-                bound = handleProvider(invocation);
                 return invoker.invoke(invocation);
             } finally {
-                cleanContext(bound, previousMdc);
+                restoreConsumerAttachment(snapshot);
+            }
+        } else {
+            SeataContextPropagationSupport.BindSnapshot snapshot = handleProvider(invocation);
+            try {
+                return invoker.invoke(invocation);
+            } finally {
+                SeataContextPropagationSupport.unbindInbound(snapshot);
             }
         }
+    }
+
+    @Override
+    public void onResponse(Result appResponse, Invoker<?> invoker, Invocation invocation) {
+        cleanConsumerAttachmentIfNeeded(invoker, invocation);
+    }
+
+    @Override
+    public void onError(Throwable t, Invoker<?> invoker, Invocation invocation) {
+        cleanConsumerAttachmentIfNeeded(invoker, invocation);
     }
 
     private boolean isConsumerSide(Invoker<?> invoker) {
@@ -72,73 +93,94 @@ public class SeataDubboFilter implements Filter {
         return RpcContext.getContext().isConsumerSide();
     }
 
-    private void handleConsumer(Invocation invocation) {
-        String xid = RootContext.getXID();
-        if (StringUtils.hasText(xid)) {
-            if (invocation instanceof RpcInvocation rpcInvocation) {
-                rpcInvocation.setAttachment(SeataConstants.TX_XID, xid);
+    private ConsumerAttachmentSnapshot handleConsumer(Invocation invocation) {
+        String xid = SeataContextPropagationSupport.normalizeXid(
+                RootContext.getXID(), SeataConstants.DEFAULT_MAX_XID_LENGTH);
+        if (xid == null) {
+            return ConsumerAttachmentSnapshot.NONE;
+        }
+        BranchType branchType = SeataContextPropagationSupport.getExplicitBranchType();
+        if (invocation instanceof RpcInvocation rpcInvocation) {
+            rpcInvocation.setAttachment(SeataConstants.TX_XID, xid);
+            if (branchType != null) {
+                rpcInvocation.setAttachment(SeataConstants.TX_BRANCH_TYPE, branchType.name());
             }
-            RpcContext.getClientAttachment().setAttachment(SeataConstants.TX_XID, xid);
-            if (log.isDebugEnabled()) {
-                log.debug("[SEATA-DUBBO] 消费端成功注入全局事务 XID: [{}]", xid);
+            rpcInvocation.put(CONSUMER_INJECTED_FLAG, Boolean.TRUE);
+        }
+
+        var clientAttachment = RpcContext.getClientAttachment();
+        String previousXid = clientAttachment.getAttachment(SeataConstants.TX_XID);
+        String previousBranchType = clientAttachment.getAttachment(SeataConstants.TX_BRANCH_TYPE);
+        clientAttachment.setAttachment(SeataConstants.TX_XID, xid);
+        boolean branchTypeInjected = false;
+        if (branchType != null) {
+            clientAttachment.setAttachment(SeataConstants.TX_BRANCH_TYPE, branchType.name());
+            branchTypeInjected = true;
+        }
+        if (log.isDebugEnabled()) {
+            log.debug("[SEATA-DUBBO] 消费端成功注入全局事务 XID: [{}], branchType: [{}]", xid, branchType);
+        }
+        return new ConsumerAttachmentSnapshot(true, previousXid, branchTypeInjected, previousBranchType);
+    }
+
+    private void restoreConsumerAttachment(ConsumerAttachmentSnapshot snapshot) {
+        if (snapshot == null || !snapshot.injected()) {
+            return;
+        }
+        var clientAttachment = RpcContext.getClientAttachment();
+        if (snapshot.previousXid() != null) {
+            clientAttachment.setAttachment(SeataConstants.TX_XID, snapshot.previousXid());
+        } else {
+            clientAttachment.removeAttachment(SeataConstants.TX_XID);
+        }
+        if (snapshot.branchTypeInjected()) {
+            if (snapshot.previousBranchType() != null) {
+                clientAttachment.setAttachment(SeataConstants.TX_BRANCH_TYPE, snapshot.previousBranchType());
+            } else {
+                clientAttachment.removeAttachment(SeataConstants.TX_BRANCH_TYPE);
             }
         }
     }
 
-    private boolean handleProvider(Invocation invocation) {
+    private void cleanConsumerAttachmentIfNeeded(Invoker<?> invoker, Invocation invocation) {
+        if (!isConsumerSide(invoker)) {
+            return;
+        }
+        if (invocation instanceof RpcInvocation rpcInvocation
+                && Boolean.TRUE.equals(rpcInvocation.get(CONSUMER_INJECTED_FLAG))) {
+            rpcInvocation.put(CONSUMER_INJECTED_FLAG, null);
+        }
+    }
+
+    private record ConsumerAttachmentSnapshot(
+            boolean injected,
+            String previousXid,
+            boolean branchTypeInjected,
+            String previousBranchType) {
+        private static final ConsumerAttachmentSnapshot NONE = new ConsumerAttachmentSnapshot(false, null, false, null);
+    }
+
+    private SeataContextPropagationSupport.BindSnapshot handleProvider(Invocation invocation) {
         String rpcXid = getAttachment(invocation, SeataConstants.TX_XID);
         if (!StringUtils.hasText(rpcXid)) {
-            rpcXid = getAttachment(invocation, "tx_xid");
+            rpcXid = getAttachment(invocation, SeataConstants.TX_XID_LOWERCASE);
         }
-        if (!StringUtils.hasText(rpcXid) || "null".equalsIgnoreCase(rpcXid.trim())) {
-            return false;
-        }
-
-        String trimmedXid = rpcXid.trim();
-        String currentXid = RootContext.getXID();
-
-        // 1. 若当前线程尚未绑定 XID，则由本过滤器安全绑定并标记 bound = true
-        if (currentXid == null) {
-            RootContext.bind(trimmedXid);
-            MDC.put(SeataConstants.MDC_KEY_XID, trimmedXid);
-            if (log.isDebugEnabled()) {
-                log.debug("[SEATA-DUBBO] 服务端成功为当前线程绑定全局事务 XID 与 MDC 黄金关联: [{}]", trimmedXid);
-            }
-            return true;
+        if (!StringUtils.hasText(rpcXid)) {
+            return SeataContextPropagationSupport.BindSnapshot.NONE;
         }
 
-        // 2. 自适应幂等防卫：若外部环境已经绑定了相同的 XID，静默放行，标记 bound = false 避免二次解绑
-        if (trimmedXid.equalsIgnoreCase(currentXid)) {
-            if (!StringUtils.hasText(MDC.get(SeataConstants.MDC_KEY_XID))) {
-                MDC.put(SeataConstants.MDC_KEY_XID, trimmedXid);
-            }
-            log.trace("[SEATA-DUBBO] 当前线程已被外部环境绑定 XID [{}], 激活自适应幂等防卫，静默放行", currentXid);
-            return false;
+        String rpcBranchType = getAttachment(invocation, SeataConstants.TX_BRANCH_TYPE);
+        if (!StringUtils.hasText(rpcBranchType)) {
+            rpcBranchType = getAttachment(invocation, SeataConstants.TX_BRANCH_TYPE_LOWERCASE);
         }
 
-        // 3. 冲突提示：当前线程已存在不同 XID
-        log.warn("[SEATA-DUBBO] 入站请求携带 XID [{}] 与当前线程已绑定 XID [{}] 冲突，跳过重新绑定",
-                trimmedXid, currentXid);
-        return false;
-    }
-
-    private void cleanContext(boolean bound, String previousMdc) {
-        try {
-            if (bound) {
-                RootContext.unbind();
-                if (log.isDebugEnabled()) {
-                    log.debug("[SEATA-DUBBO] 服务端出口成功对称解绑当前线程全局事务 XID");
-                }
-            }
-        } catch (Throwable t) {
-            log.warn("[SEATA-DUBBO] 服务端出口对称解绑 Seata 全局事务 XID 异常: {}", t.getMessage());
-        } finally {
-            if (previousMdc != null) {
-                MDC.put(SeataConstants.MDC_KEY_XID, previousMdc);
-            } else {
-                MDC.remove(SeataConstants.MDC_KEY_XID);
-            }
+        SeataContextPropagationSupport.BindSnapshot snapshot = SeataContextPropagationSupport.bindInbound(
+                rpcXid, rpcBranchType, SeataConstants.DEFAULT_MAX_XID_LENGTH, true);
+        if (snapshot.hasAnyMutation() && log.isDebugEnabled()) {
+            log.debug("[SEATA-DUBBO] 服务端绑定全局事务上下文: xid=[{}], owned=[{}], branchType=[{}]",
+                    snapshot.xid(), snapshot.xidOwned(), rpcBranchType);
         }
+        return snapshot;
     }
 
     private String getAttachment(Invocation invocation, String key) {

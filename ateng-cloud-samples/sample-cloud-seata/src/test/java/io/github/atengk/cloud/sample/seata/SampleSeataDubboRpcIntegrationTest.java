@@ -54,7 +54,7 @@ class SampleSeataDubboRpcIntegrationTest {
     }
 
     @Test
-    @DisplayName("测试 Dubbo Consumer 消费端出站：活跃事务下自动注入 TX_XID Attachment")
+    @DisplayName("测试 Dubbo Consumer 消费端出站：活跃事务下注入 TX_XID Attachment 并在出口清理 ClientAttachment")
     void shouldPropagateXidOnConsumerSide() {
         RootContext.bind(TEST_XID);
 
@@ -63,7 +63,11 @@ class SampleSeataDubboRpcIntegrationTest {
         URL consumerUrl = URL.valueOf("dubbo://127.0.0.1:20880/io.github.atengk.sample.OrderService?"
                 + CommonConstants.SIDE_KEY + "=" + CommonConstants.CONSUMER_SIDE);
         when(invoker.getUrl()).thenReturn(consumerUrl);
-        when(invoker.invoke(any())).thenReturn(new AppResponse("ok"));
+        AtomicReference<String> attachmentDuringCall = new AtomicReference<>();
+        when(invoker.invoke(any())).thenAnswer(inv -> {
+            attachmentDuringCall.set(RpcContext.getClientAttachment().getAttachment(SeataConstants.TX_XID));
+            return new AppResponse("ok");
+        });
 
         RpcInvocation invocation = new RpcInvocation();
         invocation.setMethodName("queryOrder");
@@ -71,9 +75,10 @@ class SampleSeataDubboRpcIntegrationTest {
         Result result = dubboFilter.invoke(invoker, invocation);
 
         assertThat(result.getValue()).isEqualTo("ok");
-        // 断言 RpcInvocation 与 ClientAttachment 均已成功注入 TX_XID
+        // 断言调用期间 RpcInvocation 与 ClientAttachment 均持有 TX_XID，出口后 ClientAttachment 确定性清零
         assertThat(invocation.getAttachment(SeataConstants.TX_XID)).isEqualTo(TEST_XID);
-        assertThat(RpcContext.getClientAttachment().getAttachment(SeataConstants.TX_XID)).isEqualTo(TEST_XID);
+        assertThat(attachmentDuringCall.get()).isEqualTo(TEST_XID);
+        assertThat(RpcContext.getClientAttachment().getAttachment(SeataConstants.TX_XID)).isNull();
     }
 
     @Test
