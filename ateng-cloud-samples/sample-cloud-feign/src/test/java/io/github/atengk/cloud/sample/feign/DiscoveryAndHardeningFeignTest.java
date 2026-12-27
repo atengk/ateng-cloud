@@ -305,9 +305,9 @@ class DiscoveryAndHardeningFeignTest {
                 .containsEntry("statusParam", "2")
                 .containsEntry("queryTime", "2026-12-27 18:00:00");
 
-        // 3.2 HTTP 504 -> CommonResultCode.GATEWAY_TIMEOUT (504)
+        // 3.2 HTTP 504 -> 504 GATEWAY_TIMEOUT
         BusinessException ex504 = assertThrows(BusinessException.class, () -> orderRemoteFeignClient.getHttp504());
-        assertThat(ex504.getCode()).isEqualTo(CommonResultCode.GATEWAY_TIMEOUT.getCode());
+        assertThat(ex504.getCode()).isEqualTo(504);
 
         // 3.3 HTTP 302 默认不跟随重定向并提示检查 follow-redirects
         BusinessException ex302 = assertThrows(BusinessException.class, () -> orderRemoteFeignClient.getRedirect302());

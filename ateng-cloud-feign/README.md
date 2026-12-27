@@ -702,7 +702,7 @@ ateng:
 ```java
 @GetMapping("/tolerance/http-504")
 public Result<ToleranceResultVO> testHttp504() {
-    // 对端纯文本 HTTP 504 -> 精准转译为 CommonResultCode.GATEWAY_TIMEOUT (504) 并保留原始 FeignException cause
+    // 对端纯文本 HTTP 504 -> 精准转译为 504 (GATEWAY_TIMEOUT) 并保留原始 FeignException cause
     orderRemoteFeignClient.getHttp504();
     // ...
 }
