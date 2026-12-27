@@ -107,4 +107,13 @@ public interface ProductFeignClient {
      */
     @GetMapping("/sample/cloud/feign/remote/product/http-204")
     boolean getPrimitive204();
+
+    /**
+     * 15. 演示时间与 IBaseEnum 统一格式化（SpringQueryMap + RequestParam 协同）
+     */
+    @GetMapping("/sample/cloud/feign/remote/product/codec-search")
+    java.util.Map<String, String> searchWithTemporalAndEnum(
+            @SpringQueryMap io.github.atengk.cloud.sample.feign.model.ProductSearchQueryDTO query,
+            @RequestParam("statusParam") io.github.atengk.cloud.sample.feign.model.ProductStatusEnum statusParam,
+            @RequestParam("queryTime") java.time.LocalDateTime queryTime);
 }

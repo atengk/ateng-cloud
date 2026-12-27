@@ -51,6 +51,26 @@ public class AtengFeignClientProperties {
      */
     private Duration slowCallThreshold;
 
+    /**
+     * Client 级是否允许自动跟随 HTTP 3xx 重定向（未配置则继承全局 {@code httpclient.follow-redirects}，默认 false）
+     */
+    private Boolean followRedirects;
+
+    /**
+     * Client 级是否开启出站全链路上下文注入（未配置则按 {@code context.exclude-clients} 与全局 {@code context.enabled} 判定）
+     */
+    private Boolean propagateContext;
+
+    /**
+     * Client 级是否向该目标注入内网 {@code Same-Token} 凭据（用于对接外部第三方 API 时防内网凭据外泄）
+     */
+    private Boolean propagateSameToken;
+
+    /**
+     * Client 级是否启用出站请求体 GZIP 压缩（未配置则继承全局 {@code compression.request-enabled}）
+     */
+    private Boolean requestCompression;
+
     public Duration getConnectTimeout() {
         return connectTimeout;
     }
@@ -143,5 +163,77 @@ public class AtengFeignClientProperties {
      */
     public void setSlowCallThreshold(Duration slowCallThreshold) {
         this.slowCallThreshold = slowCallThreshold;
+    }
+
+    /**
+     * 获取 Client 级是否跟随重定向开关
+     *
+     * @return {@code true}/{@code false}，未配置返回 {@code null}
+     */
+    public Boolean getFollowRedirects() {
+        return followRedirects;
+    }
+
+    /**
+     * 设置 Client 级是否跟随重定向开关
+     *
+     * @param followRedirects 重定向开关
+     */
+    public void setFollowRedirects(Boolean followRedirects) {
+        this.followRedirects = followRedirects;
+    }
+
+    /**
+     * 获取 Client 级出站上下文透传覆盖开关
+     *
+     * @return {@code true}/{@code false}，未配置返回 {@code null}
+     */
+    public Boolean getPropagateContext() {
+        return propagateContext;
+    }
+
+    /**
+     * 设置 Client 级出站上下文透传覆盖开关
+     *
+     * @param propagateContext 出站上下文透传开关
+     */
+    public void setPropagateContext(Boolean propagateContext) {
+        this.propagateContext = propagateContext;
+    }
+
+    /**
+     * 获取 Client 级出站 {@code Same-Token} 注入覆盖开关
+     *
+     * @return {@code true}/{@code false}，未配置返回 {@code null}
+     */
+    public Boolean getPropagateSameToken() {
+        return propagateSameToken;
+    }
+
+    /**
+     * 设置 Client 级出站 {@code Same-Token} 注入覆盖开关
+     *
+     * @param propagateSameToken {@code Same-Token} 注入开关
+     */
+    public void setPropagateSameToken(Boolean propagateSameToken) {
+        this.propagateSameToken = propagateSameToken;
+    }
+
+    /**
+     * 获取 Client 级请求体 GZIP 压缩覆盖开关
+     *
+     * @return {@code true}/{@code false}，未配置返回 {@code null}
+     */
+    public Boolean getRequestCompression() {
+        return requestCompression;
+    }
+
+    /**
+     * 设置 Client 级请求体 GZIP 压缩覆盖开关
+     *
+     * @param requestCompression 请求体压缩开关
+     */
+    public void setRequestCompression(Boolean requestCompression) {
+        this.requestCompression = requestCompression;
     }
 }

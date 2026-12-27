@@ -430,6 +430,55 @@ public class AtengFeignStreamAndPayloadUnitTest {
         assertEquals("库存不足", be.getMsg());
     }
 
+    @Test
+    @DisplayName("11. 验证 Deflate（标准 zlib 与 raw RFC 1951）透明解压与解压炸弹防爆熔断")
+    void testDeflateDecompressionAndBombGuard() throws Exception {
+        AtengFeignProperties properties = new AtengFeignProperties();
+        AtengFeignDecoder decoder = new AtengFeignDecoder((resp, type) -> null, properties, objectMapper);
+
+        String json = "{\"code\":200,\"msg\":\"ok\",\"data\":{\"id\":77,\"name\":\"deflate-ok\"}}";
+        byte[] raw = json.getBytes(StandardCharsets.UTF_8);
+
+        // 11.1 标准 zlib 包装 deflate
+        byte[] zlibDeflated = deflateCompress(raw, false);
+        Response zlibResp = createMockResponse(zlibDeflated, Map.of("Content-Encoding", List.of("deflate")));
+        GzipSampleUser user1 = (GzipSampleUser) decoder.decode(zlibResp, GzipSampleUser.class);
+        assertEquals(77L, user1.id());
+        assertEquals("deflate-ok", user1.name());
+
+        // 11.2 raw nowrap RFC 1951 deflate
+        byte[] rawDeflated = deflateCompress(raw, true);
+        Response rawResp = createMockResponse(rawDeflated, Map.of("Content-Encoding", List.of("deflate")));
+        GzipSampleUser user2 = (GzipSampleUser) decoder.decode(rawResp, GzipSampleUser.class);
+        assertEquals(77L, user2.id());
+        assertEquals("deflate-ok", user2.name());
+
+        // 11.3 deflate 解压炸弹拦截抛出 PAYLOAD_TOO_LARGE 并计数
+        AtengFeignProperties smallProps = new AtengFeignProperties();
+        smallProps.getPayload().setMaxResponseSize(DataSize.ofKilobytes(1));
+        io.github.atengk.cloud.feign.metrics.FeignMetricsManager metrics =
+                new io.github.atengk.cloud.feign.metrics.FeignMetricsManager(null, null);
+        AtengFeignDecoder guardedDecoder = new AtengFeignDecoder((resp, type) -> null, smallProps, objectMapper, metrics);
+
+        byte[] bombRaw = ("{\"code\":200,\"data\":\"" + "Z".repeat(32 * 1024) + "\"}").getBytes(StandardCharsets.UTF_8);
+        byte[] bombDeflated = deflateCompress(bombRaw, false);
+        Response bombResp = createMockResponse(bombDeflated, Map.of("Content-Encoding", List.of("deflate")));
+        BusinessException bombEx = assertThrows(BusinessException.class, () -> guardedDecoder.decode(bombResp, String.class));
+        assertEquals(CommonResultCode.PAYLOAD_TOO_LARGE.getCode(), bombEx.getCode());
+        assertEquals(1L, metrics.getGovernanceCountersSnapshot().get("payloadGuardRejected"));
+    }
+
+    private static byte[] deflateCompress(byte[] raw, boolean nowrap) throws IOException {
+        java.util.zip.Deflater deflater = new java.util.zip.Deflater(java.util.zip.Deflater.DEFAULT_COMPRESSION, nowrap);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (java.util.zip.DeflaterOutputStream out = new java.util.zip.DeflaterOutputStream(baos, deflater)) {
+            out.write(raw);
+        } finally {
+            deflater.end();
+        }
+        return baos.toByteArray();
+    }
+
     private static byte[] gzipCompress(byte[] raw) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         try (GZIPOutputStream gzipOut = new GZIPOutputStream(baos)) {

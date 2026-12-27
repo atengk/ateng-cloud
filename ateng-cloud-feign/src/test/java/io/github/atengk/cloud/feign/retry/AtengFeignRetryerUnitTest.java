@@ -302,4 +302,70 @@ public class AtengFeignRetryerUnitTest {
         assertThrows(RetryableException.class, () -> overrideRetryer.continueOrPropagate(ex));
         assertEquals(1, overrideRetryer.getAttempt(), "contextId 级 retry 配置必须优先覆盖服务名配置");
     }
+
+    @Test
+    @DisplayName("12. 验证 NoRouteToHostException 在 GET/HEAD 允许建连重试且写请求仍绝对禁重试")
+    void testNoRouteToHostRetryAllowedForGetHeadAndBlockedForWrite() {
+        AtengFeignRetryer getRetryer = new AtengFeignRetryer(5, 20, 2);
+        RetryableException getEx = createRetryableException(
+                Request.HttpMethod.GET,
+                new java.net.NoRouteToHostException("No route to host"),
+                "inventory-service"
+        );
+        assertDoesNotThrow(() -> getRetryer.continueOrPropagate(getEx));
+        assertEquals(2, getRetryer.getAttempt());
+        assertThrows(RetryableException.class, () -> getRetryer.continueOrPropagate(getEx));
+
+        AtengFeignRetryer headRetryer = new AtengFeignRetryer(5, 20, 2);
+        RetryableException headEx = createRetryableException(
+                Request.HttpMethod.HEAD,
+                new java.net.NoRouteToHostException("No route to host"),
+                "inventory-service"
+        );
+        assertDoesNotThrow(() -> headRetryer.continueOrPropagate(headEx));
+        assertEquals(2, headRetryer.getAttempt());
+
+        AtengFeignRetryer postRetryer = new AtengFeignRetryer(5, 20, 2);
+        RetryableException postEx = createRetryableException(
+                Request.HttpMethod.POST,
+                new java.net.NoRouteToHostException("No route to host"),
+                "inventory-service"
+        );
+        assertThrows(RetryableException.class, () -> postRetryer.continueOrPropagate(postEx));
+        assertEquals(1, postRetryer.getAttempt());
+    }
+
+    @Test
+    @DisplayName("13. 验证非正数 period/maxPeriod/maxAttempts 防呆不抛异常，且联动 FeignMetricsManager 记录重试指标")
+    void testNonPositiveBackoffGuardsAndMetricsRecording() {
+        AtengFeignProperties props = new AtengFeignProperties();
+        props.getRetry().setPeriod(Duration.ofMillis(-50));
+        props.getRetry().setMaxPeriod(Duration.ZERO);
+        props.getRetry().setMaxAttempts(2);
+
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        io.github.atengk.cloud.feign.metrics.FeignMetricsManager metrics =
+                new io.github.atengk.cloud.feign.metrics.FeignMetricsManager(registry, null);
+
+        AtengFeignRetryer retryer = new AtengFeignRetryer(props, metrics);
+        // 非正 period/maxPeriod 必须安全退回非负休眠间隔，绝不抛出 IllegalArgumentException
+        long sleep = retryer.calculateSleepInterval(-100, -10, 2);
+        assertTrue(sleep >= 0);
+
+        RetryableException ex = createRetryableException(
+                Request.HttpMethod.GET,
+                new ConnectTimeoutException("Connect timed out"),
+                "order-service"
+        );
+        assertDoesNotThrow(() -> retryer.continueOrPropagate(ex));
+        assertThrows(RetryableException.class, () -> retryer.continueOrPropagate(ex));
+
+        // 1 次 scheduled + 1 次 exhausted = 2 次计数
+        assertEquals(2L, metrics.getGovernanceCountersSnapshot().get("retries"));
+        assertEquals(1.0, registry.get(io.github.atengk.cloud.feign.metrics.FeignMetricsManager.METRIC_RETRIES_TOTAL)
+                .tag("client", "order-service").tag("outcome", "scheduled").counter().count());
+        assertEquals(1.0, registry.get(io.github.atengk.cloud.feign.metrics.FeignMetricsManager.METRIC_RETRIES_TOTAL)
+                .tag("client", "order-service").tag("outcome", "exhausted").counter().count());
+    }
 }

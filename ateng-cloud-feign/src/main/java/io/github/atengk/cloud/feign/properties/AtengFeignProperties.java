@@ -64,6 +64,18 @@ public class AtengFeignProperties {
     private AtengFeignCompressionProperties compression = new AtengFeignCompressionProperties();
 
     /**
+     * 安全日志脱敏与响应体防爆截断配置
+     */
+    @NestedConfigurationProperty
+    private AtengFeignLoggingProperties logging = new AtengFeignLoggingProperties();
+
+    /**
+     * 参数编码与契约格式化配置
+     */
+    @NestedConfigurationProperty
+    private AtengFeignCodecProperties codec = new AtengFeignCodecProperties();
+
+    /**
      * 单 Client 独立隔离配置映射，Key 为 Feign 客户端的 contextId 或 name
      */
     private Map<String, AtengFeignClientProperties> clients = new LinkedHashMap<>();
@@ -145,6 +157,42 @@ public class AtengFeignProperties {
 
     public void setCompression(AtengFeignCompressionProperties compression) {
         this.compression = compression;
+    }
+
+    /**
+     * 获取安全日志脱敏与体截断配置
+     *
+     * @return 日志配置属性
+     */
+    public AtengFeignLoggingProperties getLogging() {
+        return logging;
+    }
+
+    /**
+     * 设置安全日志脱敏与体截断配置
+     *
+     * @param logging 日志配置属性
+     */
+    public void setLogging(AtengFeignLoggingProperties logging) {
+        this.logging = logging;
+    }
+
+    /**
+     * 获取参数编码与契约格式化配置
+     *
+     * @return 编解码配置属性
+     */
+    public AtengFeignCodecProperties getCodec() {
+        return codec;
+    }
+
+    /**
+     * 设置参数编码与契约格式化配置
+     *
+     * @param codec 编解码配置属性
+     */
+    public void setCodec(AtengFeignCodecProperties codec) {
+        this.codec = codec;
     }
 
     public Map<String, AtengFeignClientProperties> getClients() {

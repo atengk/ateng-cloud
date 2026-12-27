@@ -199,7 +199,7 @@ class AtengFeignInvocationExceptionTranslationTest {
         assertThat(conflictEx.getCode()).isEqualTo(CommonResultCode.CONFLICT.getCode());
         assertThat(conflictEx.getTraceId()).isEqualTo("trace-409-header");
 
-        // 2. HTTP 504 -> SERVICE_UNAVAILABLE (503) + JSON Result.traceId 优先
+        // 2. HTTP 504 -> GATEWAY_TIMEOUT (504) + JSON Result.traceId 优先，纯文本 504 同样映射 504
         DemoRemoteApi gatewayTimeoutClient = buildClient(properties, (request, options) -> Response.builder()
                 .status(504)
                 .reason("Gateway Timeout")
@@ -211,15 +211,37 @@ class AtengFeignInvocationExceptionTranslationTest {
         assertThat(timeoutEx.getCode()).isEqualTo(504);
         assertThat(timeoutEx.getTraceId()).isEqualTo("trace-504-body");
 
-        // 3. 验证 406 / 415 / 504 映射表覆盖完整
+        DemoRemoteApi plain504Client = buildClient(properties, (request, options) -> Response.builder()
+                .status(504)
+                .reason("Gateway Timeout")
+                .request(request)
+                .headers(Collections.emptyMap())
+                .body("<html>504 Gateway Time-out</html>", StandardCharsets.UTF_8)
+                .build(), errorDecoder);
+        BusinessException plain504Ex = assertThrows(BusinessException.class, plain504Client::ping);
+        assertThat(plain504Ex.getCode()).isEqualTo(CommonResultCode.GATEWAY_TIMEOUT.getCode());
+
+        // 3. 验证全量 HTTP 状态码映射表覆盖完整（含 406/408/409/412/415/422/423/501/502/504）
         assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(406))
                 .isEqualTo(CommonResultCode.NOT_ACCEPTABLE);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(408))
+                .isEqualTo(CommonResultCode.REQUEST_TIMEOUT);
         assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(409))
                 .isEqualTo(CommonResultCode.CONFLICT);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(412))
+                .isEqualTo(CommonResultCode.PRECONDITION_FAILED);
         assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(415))
                 .isEqualTo(CommonResultCode.UNSUPPORTED_MEDIA_TYPE);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(422))
+                .isEqualTo(CommonResultCode.UNPROCESSABLE_ENTITY);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(423))
+                .isEqualTo(CommonResultCode.LOCKED);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(501))
+                .isEqualTo(CommonResultCode.NOT_IMPLEMENTED);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(502))
+                .isEqualTo(CommonResultCode.BAD_GATEWAY);
         assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(504))
-                .isEqualTo(CommonResultCode.SERVICE_UNAVAILABLE);
+                .isEqualTo(CommonResultCode.GATEWAY_TIMEOUT);
 
         // 4. 一次性底层 InputStream 在 FeignException.errorStatus 消耗后仍可从缓存字节解析 Result.traceId
         byte[] oneShotBytes = "{\"code\":500,\"msg\":\"server err\",\"traceId\":\"trace-oneshot-500\"}"
@@ -263,5 +285,53 @@ class AtengFeignInvocationExceptionTranslationTest {
         assertThat(oneShotBe.getCode()).isEqualTo(500);
         assertThat(oneShotBe.getMsg()).isEqualTo("server err");
         assertThat(oneShotBe.getTraceId()).isEqualTo("trace-oneshot-500");
+    }
+
+    @Test
+    @DisplayName("验证 AtengFeignResponseInterceptor 在进入外层调用链前即剥壳 DecodeException(BusinessException)")
+    void testResponseInterceptorPreUnwrapsDecodeBusinessException() {
+        AtengFeignProperties properties = new AtengFeignProperties();
+        ObjectFactory<HttpMessageConverters> converters = () ->
+                new HttpMessageConverters(new MappingJackson2HttpMessageConverter(objectMapper));
+        AtengFeignDecoder decoder = new AtengFeignDecoder(
+                new ResponseEntityDecoder(new SpringDecoder(converters)),
+                properties,
+                objectMapper
+        );
+        // 不挂载 AtengFeignInvocationHandlerFactory，仅挂载 AtengFeignResponseInterceptor，验证原生 InvocationHandler/FallbackFactory 直接收到 BusinessException
+        DemoRemoteApi client = Feign.builder()
+                .client((request, options) -> Response.builder()
+                        .status(200)
+                        .reason("OK")
+                        .request(request)
+                        .headers(Collections.emptyMap())
+                        .body("{\"code\":4301,\"msg\":\"风控拦截\"}", StandardCharsets.UTF_8)
+                        .build())
+                .decoder(decoder)
+                .responseInterceptor(new AtengFeignResponseInterceptor())
+                .target(DemoRemoteApi.class, "http://demo-service");
+
+        BusinessException ex = assertThrows(BusinessException.class, client::ping);
+        assertThat(ex.getCode()).isEqualTo(4301);
+        assertThat(ex.getMsg()).isEqualTo("风控拦截");
+    }
+
+    @Test
+    @DisplayName("验证非 Sentinel 代理 Object#equals 自反性、hashCode 与 toString 契约完好")
+    void testInvocationHandlerEqualsReflexivityAndObjectMethods() {
+        AtengFeignProperties properties = new AtengFeignProperties();
+        DemoRemoteApi client = buildClient(properties, (request, options) -> Response.builder()
+                .status(200)
+                .reason("OK")
+                .request(request)
+                .headers(Collections.emptyMap())
+                .body("ok", StandardCharsets.UTF_8)
+                .build(), new ErrorDecoder.Default());
+
+        assertThat(client.equals(client)).isTrue();
+        assertThat(client.equals(null)).isFalse();
+        assertThat(client.equals("other")).isFalse();
+        assertThat(client.hashCode()).isEqualTo(client.hashCode());
+        assertThat(client.toString()).isNotBlank();
     }
 }

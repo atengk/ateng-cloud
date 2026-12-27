@@ -336,4 +336,245 @@ public class AtengFeignDecoderUnitTest {
                 () -> decoder.decode(dirtyBothResp, SamplePayload.class));
         assertNull(exNullBoth.getTraceId());
     }
+
+    @Test
+    @DisplayName("测试 Optional<T> 自适应解包：非空值、null data、204 空响应均安全返回 Optional，非 200 仍抛 BusinessException")
+    void testOptionalAdaptiveUnwrap() throws Exception {
+        ObjectMapper fullMapper = new ObjectMapper().findAndRegisterModules();
+        Decoder delegate = (resp, type) -> null;
+        AtengFeignDecoder decoder = new AtengFeignDecoder(delegate, new AtengFeignProperties(), fullMapper);
+        Request request = Request.create(Request.HttpMethod.GET, "/api/opt", Collections.emptyMap(), null, StandardCharsets.UTF_8, null);
+
+        java.lang.reflect.Type optionalPayloadType = new org.springframework.core.ParameterizedTypeReference<java.util.Optional<SamplePayload>>() {
+        }.getType();
+
+        // 1. 正常 Result.success(data) -> Optional.of(SamplePayload)
+        Response okResp = Response.builder()
+                .status(200).reason("OK").request(request).headers(Collections.emptyMap())
+                .body("{\"code\":200,\"msg\":\"ok\",\"data\":{\"id\":7,\"name\":\"opt-val\"}}", StandardCharsets.UTF_8)
+                .build();
+        Object decodedOk = decoder.decode(okResp, optionalPayloadType);
+        assertInstanceOf(java.util.Optional.class, decodedOk);
+        java.util.Optional<?> optOk = (java.util.Optional<?>) decodedOk;
+        assertTrue(optOk.isPresent());
+        assertEquals(new SamplePayload(7L, "opt-val"), optOk.get());
+
+        // 2. data == null -> Optional.empty()（严禁返回 Java null 引发 NPE）
+        Response nullDataResp = Response.builder()
+                .status(200).reason("OK").request(request).headers(Collections.emptyMap())
+                .body("{\"code\":200,\"msg\":\"ok\",\"data\":null}", StandardCharsets.UTF_8)
+                .build();
+        assertEquals(java.util.Optional.empty(), decoder.decode(nullDataResp, optionalPayloadType));
+
+        // 3. HTTP 204 No Content -> Optional.empty()
+        Response resp204 = Response.builder()
+                .status(204).reason("No Content").request(request).headers(Collections.emptyMap())
+                .build();
+        assertEquals(java.util.Optional.empty(), decoder.decode(resp204, optionalPayloadType));
+
+        // 4. 非 200 业务码 -> 抛出 BusinessException
+        Response errResp = Response.builder()
+                .status(200).reason("OK").request(request).headers(Collections.emptyMap())
+                .body("{\"code\":4500,\"msg\":\"无权访问\"}", StandardCharsets.UTF_8)
+                .build();
+        BusinessException ex = assertThrows(BusinessException.class, () -> decoder.decode(errResp, optionalPayloadType));
+        assertEquals(4500, ex.getCode());
+    }
+
+    @Test
+    @DisplayName("测试 ResponseEntity<T> 与 HttpEntity<T> 自适应解包保留 HTTP 状态码与响应头，且显式 ResponseEntity<Result<T>> 原样透传")
+    void testResponseEntityAndHttpEntityUnwrap() throws Exception {
+        ObjectMapper fullMapper = new ObjectMapper().findAndRegisterModules();
+        Decoder jsonDelegate = (resp, type) -> {
+            byte[] bytes = resp.body().asInputStream().readAllBytes();
+            return fullMapper.readValue(bytes, fullMapper.getTypeFactory().constructType(type));
+        };
+        Decoder delegate = new org.springframework.cloud.openfeign.support.ResponseEntityDecoder(jsonDelegate);
+        AtengFeignDecoder decoder = new AtengFeignDecoder(delegate, new AtengFeignProperties(), fullMapper);
+        Request request = Request.create(Request.HttpMethod.GET, "/api/entity", Collections.emptyMap(), null, StandardCharsets.UTF_8, null);
+
+        java.util.Map<String, java.util.Collection<String>> respHeaders = java.util.Map.of(
+                "X-Custom-Resp", java.util.List.of("v1"),
+                "Content-Type", java.util.List.of("application/json")
+        );
+
+        // 1. ResponseEntity<SamplePayload> -> 解包 Result 并保留状态码 201 与响应头
+        java.lang.reflect.Type responseEntityType =
+                new org.springframework.core.ParameterizedTypeReference<org.springframework.http.ResponseEntity<SamplePayload>>() {
+                }.getType();
+        Response resp201 = Response.builder()
+                .status(201).reason("Created").request(request).headers(respHeaders)
+                .body("{\"code\":200,\"msg\":\"ok\",\"data\":{\"id\":11,\"name\":\"entity-ok\"}}", StandardCharsets.UTF_8)
+                .build();
+        Object decodedEntity = decoder.decode(resp201, responseEntityType);
+        assertInstanceOf(org.springframework.http.ResponseEntity.class, decodedEntity);
+        org.springframework.http.ResponseEntity<?> re = (org.springframework.http.ResponseEntity<?>) decodedEntity;
+        assertEquals(201, re.getStatusCode().value());
+        assertEquals("v1", re.getHeaders().getFirst("X-Custom-Resp"));
+        assertEquals(new SamplePayload(11L, "entity-ok"), re.getBody());
+
+        // 2. HttpEntity<SamplePayload> -> 解包 Result 并保留响应头
+        java.lang.reflect.Type httpEntityType =
+                new org.springframework.core.ParameterizedTypeReference<org.springframework.http.HttpEntity<SamplePayload>>() {
+                }.getType();
+        Response respHttpEntity = Response.builder()
+                .status(200).reason("OK").request(request).headers(respHeaders)
+                .body("{\"code\":200,\"msg\":\"ok\",\"data\":{\"id\":12,\"name\":\"http-entity\"}}", StandardCharsets.UTF_8)
+                .build();
+        Object decodedHttpEntity = decoder.decode(respHttpEntity, httpEntityType);
+        assertInstanceOf(org.springframework.http.HttpEntity.class, decodedHttpEntity);
+        org.springframework.http.HttpEntity<?> he = (org.springframework.http.HttpEntity<?>) decodedHttpEntity;
+        assertEquals("v1", he.getHeaders().getFirst("X-Custom-Resp"));
+        assertEquals(new SamplePayload(12L, "http-entity"), he.getBody());
+
+        // 3. ResponseEntity<Result<SamplePayload>> -> 不解包，完整保留 Result 信封与响应头
+        java.lang.reflect.Type responseEntityResultType =
+                new org.springframework.core.ParameterizedTypeReference<org.springframework.http.ResponseEntity<io.github.atengk.boot.core.model.Result<SamplePayload>>>() {
+                }.getType();
+        Response respResultEntity = Response.builder()
+                .status(200).reason("OK").request(request).headers(respHeaders)
+                .body("{\"code\":200,\"msg\":\"ok\",\"data\":{\"id\":13,\"name\":\"wrapped\"}}", StandardCharsets.UTF_8)
+                .build();
+        Object decodedWrapped = decoder.decode(respResultEntity, responseEntityResultType);
+        assertInstanceOf(org.springframework.http.ResponseEntity.class, decodedWrapped);
+        org.springframework.http.ResponseEntity<?> wrappedRe = (org.springframework.http.ResponseEntity<?>) decodedWrapped;
+        assertEquals("v1", wrappedRe.getHeaders().getFirst("X-Custom-Resp"));
+        assertInstanceOf(io.github.atengk.boot.core.model.Result.class, wrappedRe.getBody());
+    }
+
+    @Test
+    @DisplayName("测试 @FeignClient(dismiss404=true) 收到 HTTP 404 时安全返回空值/Optional.empty/404 ResponseEntity 并关闭流")
+    void testDismiss404HandlingAndStreamClose() throws Exception {
+        AtengFeignDecoder decoder = new AtengFeignDecoder((r, t) -> null, new AtengFeignProperties(), objectMapper);
+        Request request = Request.create(Request.HttpMethod.GET, "/api/missing", Collections.emptyMap(), null, StandardCharsets.UTF_8, null);
+
+        java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.io.InputStream tracked = new java.io.FilterInputStream(
+                new java.io.ByteArrayInputStream("{\"code\":404,\"msg\":\"not found\"}".getBytes(StandardCharsets.UTF_8))) {
+            @Override
+            public void close() throws java.io.IOException {
+                closed.set(true);
+                super.close();
+            }
+        };
+        Response resp404 = Response.builder()
+                .status(404).reason("Not Found").request(request)
+                .headers(java.util.Map.of("X-Trace-Id", java.util.List.of("trace-404")))
+                .body(tracked, 31)
+                .build();
+
+        java.lang.reflect.Type optType = new org.springframework.core.ParameterizedTypeReference<java.util.Optional<SamplePayload>>() {
+        }.getType();
+        assertEquals(java.util.Optional.empty(), decoder.decode(resp404, optType));
+        assertTrue(closed.get(), "dismiss404 放行后必须确定性关闭响应流");
+
+        Response resp404Obj = Response.builder()
+                .status(404).reason("Not Found").request(request).headers(Collections.emptyMap())
+                .body("{\"code\":404,\"msg\":\"missing\"}", StandardCharsets.UTF_8).build();
+        assertNull(decoder.decode(resp404Obj, SamplePayload.class));
+
+        java.lang.reflect.Type reType = new org.springframework.core.ParameterizedTypeReference<org.springframework.http.ResponseEntity<SamplePayload>>() {
+        }.getType();
+        Response resp404Re = Response.builder()
+                .status(404).reason("Not Found").request(request).headers(Collections.emptyMap())
+                .body("{\"code\":404,\"msg\":\"missing\"}", StandardCharsets.UTF_8).build();
+        org.springframework.http.ResponseEntity<?> re404 = (org.springframework.http.ResponseEntity<?>) decoder.decode(resp404Re, reType);
+        assertEquals(404, re404.getStatusCode().value());
+        assertNull(re404.getBody());
+
+        Response resp404Prim = Response.builder()
+                .status(404).reason("Not Found").request(request).headers(Collections.emptyMap())
+                .body("{}", StandardCharsets.UTF_8).build();
+        assertThrows(BusinessException.class, () -> decoder.decode(resp404Prim, int.class));
+    }
+
+    record RegionDto(Integer code, String name) {
+    }
+
+    @Test
+    @DisplayName("测试 strictEnvelopeMatch 精准信封识别：第三方含数字 code 裸 DTO 绝不误判为 Result，且支持 extraEnvelopeFields 扩展")
+    void testStrictEnvelopeMatchProtectsThirdPartyBareDtoWithNumericCode() throws Exception {
+        AtengFeignProperties strictProps = new AtengFeignProperties();
+        AtengFeignDecoder strictDecoder = new AtengFeignDecoder((r, t) -> null, strictProps, objectMapper);
+        Request request = Request.create(Request.HttpMethod.GET, "/api/region", Collections.emptyMap(), null, StandardCharsets.UTF_8, null);
+
+        // 1. 第三方行政区划裸 DTO（含数字 code=110101 与业务字段 name）-> 必须原样反序列化，绝不误抛 BusinessException(110101)
+        Response regionResp = Response.builder()
+                .status(200).reason("OK").request(request).headers(Collections.emptyMap())
+                .body("{\"code\":110101,\"name\":\"东城区\"}", StandardCharsets.UTF_8)
+                .build();
+        RegionDto region = (RegionDto) strictDecoder.decode(regionResp, RegionDto.class);
+        assertEquals(110101, region.code());
+        assertEquals("东城区", region.name());
+
+        // 2. 携带自定义扩展字段 requestId 的 Result：默认 strict 模式下不识别为 Result，加入 extraEnvelopeFields 后正常识别解包
+        String customEnvelope = "{\"code\":200,\"msg\":\"ok\",\"data\":{\"id\":99,\"name\":\"ext\"},\"requestId\":\"req-1\"}";
+        assertFalse(FeignResultSupport.isResultObject(objectMapper.readTree(customEnvelope), strictProps));
+
+        AtengFeignProperties extProps = new AtengFeignProperties();
+        extProps.getAdaptiveUnwrap().getExtraEnvelopeFields().add("requestId");
+        assertTrue(FeignResultSupport.isResultObject(objectMapper.readTree(customEnvelope), extProps));
+        AtengFeignDecoder extDecoder = new AtengFeignDecoder((r, t) -> null, extProps, objectMapper);
+        Response extResp = Response.builder()
+                .status(200).reason("OK").request(request).headers(Collections.emptyMap())
+                .body(customEnvelope, StandardCharsets.UTF_8)
+                .build();
+        SamplePayload payload = (SamplePayload) extDecoder.decode(extResp, SamplePayload.class);
+        assertEquals(99L, payload.id());
+        assertEquals("ext", payload.name());
+    }
+
+    @Test
+    @DisplayName("测试 ErrorDecoder 有界截断防 OOM、GZIP 错误体解压、3xx 重定向提示与指标计数")
+    void testErrorDecoderBoundedTruncationGzipAndRedirectHint() throws Exception {
+        AtengFeignProperties props = new AtengFeignProperties();
+        props.getPayload().setMaxErrorBodySize(org.springframework.util.unit.DataSize.ofBytes(256));
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        io.github.atengk.cloud.feign.metrics.FeignMetricsManager metricsManager =
+                new io.github.atengk.cloud.feign.metrics.FeignMetricsManager(registry, null);
+        AtengFeignErrorDecoder boundedDecoder = new AtengFeignErrorDecoder(objectMapper, props, metricsManager);
+        Request request = Request.create(Request.HttpMethod.POST, "/api/fail", Collections.emptyMap(), null, StandardCharsets.UTF_8, null);
+
+        // 1. 4KB 超大 HTTP 500 堆栈响应 -> 必须按 256B 安全截断，绝不抛 413 掩盖真实 HTTP 500，并关闭底层流
+        java.util.concurrent.atomic.AtomicBoolean streamClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        byte[] hugeErrorBody = ("<html>500 Error: " + "X".repeat(4096) + "</html>").getBytes(StandardCharsets.UTF_8);
+        java.io.InputStream trackedErr = new java.io.FilterInputStream(new java.io.ByteArrayInputStream(hugeErrorBody)) {
+            @Override
+            public void close() throws java.io.IOException {
+                streamClosed.set(true);
+                super.close();
+            }
+        };
+        Response huge500 = Response.builder()
+                .status(500).reason("Internal Server Error").request(request).headers(Collections.emptyMap())
+                .body(trackedErr, hugeErrorBody.length).build();
+        Exception err500 = boundedDecoder.decode("OrderClient#fail()", huge500);
+        assertInstanceOf(BusinessException.class, err500);
+        assertEquals(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(), ((BusinessException) err500).getCode());
+        assertTrue(streamClosed.get(), "有界截断读取后必须确定性关闭错误响应流");
+        assertEquals(1L, metricsManager.getGovernanceCountersSnapshot().get("payloadGuardRejected"));
+
+        // 2. GZIP 压缩的 HTTP 400 JSON 错误体 -> 透明解压提取业务码与 traceId
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gzip = new java.util.zip.GZIPOutputStream(baos)) {
+            gzip.write("{\"code\":6002,\"msg\":\"压缩业务错误\",\"traceId\":\"trace-gzip-err\"}".getBytes(StandardCharsets.UTF_8));
+        }
+        Response gzip400 = Response.builder()
+                .status(400).reason("Bad Request").request(request)
+                .headers(java.util.Map.of("Content-Encoding", java.util.List.of("gzip")))
+                .body(baos.toByteArray()).build();
+        BusinessException gzipBe = (BusinessException) boundedDecoder.decode("OrderClient#fail()", gzip400);
+        assertEquals(6002, gzipBe.getCode());
+        assertEquals("压缩业务错误", gzipBe.getMsg());
+        assertEquals("trace-gzip-err", gzipBe.getTraceId());
+
+        // 3. HTTP 302 禁止重定向响应 -> 提示检查 follow-redirects
+        Response redirect302 = Response.builder()
+                .status(302).reason("Found").request(request)
+                .headers(java.util.Map.of("Location", java.util.List.of("https://other.example/login")))
+                .body("", StandardCharsets.UTF_8).build();
+        BusinessException redirectBe = (BusinessException) boundedDecoder.decode("OrderClient#fail()", redirect302);
+        assertTrue(redirectBe.getMsg().contains("重定向") || redirectBe.getMsg().contains("follow-redirects"));
+    }
 }

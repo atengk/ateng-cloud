@@ -23,6 +23,18 @@
             <artifactId>ateng-cloud-feign</artifactId>
         </dependency>
 
+        <!-- ateng-cloud-nacos 注册中心基础设施（默认离线关闭，激活 local 后启用真实 Nacos 服务发现联调） -->
+        <dependency>
+            <groupId>io.github.atengk</groupId>
+            <artifactId>ateng-cloud-nacos</artifactId>
+        </dependency>
+
+        <!-- Spring Cloud LoadBalancer 负载均衡底座（支撑无硬编码 URL 的服务发现态 FeignClient） -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-loadbalancer</artifactId>
+        </dependency>
+
         <!-- Web 运行时环境 (基于 ateng-boot-web 提供内嵌 MVC 控制器与服务) -->
         <dependency>
             <groupId>io.github.atengk</groupId>

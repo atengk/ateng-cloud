@@ -22,11 +22,20 @@ spring:
       # 弹性探测本地真实微服务环境配置，存在时增量合并，不存在时静默跳过守护 CI 离线自洽
       - "optional:classpath:application-local.yml"
   cloud:
+    loadbalancer:
+      retry:
+        enabled: false # 关闭 LoadBalancer 重复重试，统一由 AtengFeignRetryer 执行防雪崩纪律
     nacos:
       discovery:
         enabled: false # 默认离线关闭外部物理发现连接，保障 CI 100% 离线自洽
       config:
         enabled: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,feignClients
 
 ateng:
   boot:
@@ -34,13 +43,19 @@ ateng:
       shutdown:
         enabled: false
   cloud:
+    nacos:
+      drain-timeout: 100ms # 样例工程缩短下线排空等待窗以加速自动化测试关闭
     feign:
       enabled: true
       logger-level: HEADERS
       adaptive-unwrap:
         enabled: true
+        strict-envelope-match: true
         exclude-clients:
           - excluded-client
+      payload:
+        max-response-size: 10MB
+        max-error-body-size: 64KB
       httpclient:
         max-connections: 200
         max-connections-per-route: 50
@@ -48,6 +63,8 @@ ateng:
         max-idle-time: 60s
         evict-idle-connections-interval: 60s
         evict-expired-connections: true
+        disable-automatic-retries: true
+        follow-redirects: false
         connection-timeout: 2000ms
         socket-timeout: 5000ms
       retry:
@@ -71,3 +88,20 @@ ateng:
             period: 20ms
             max-period: 80ms
             max-attempts: 3
+        external-partner-client:
+          propagate-same-token: false
+
+---
+# 非 local 离线运行时提供本机回环发现映射，确保 spring-boot:run 体验 /discovery/* cURL 开箱即用；
+# 激活 -Dspring.profiles.active=local 时本段静默失效，100% 让位给真实 Nacos 注册中心
+spring:
+  config:
+    activate:
+      on-profile: "!local"
+  cloud:
+    discovery:
+      client:
+        simple:
+          instances:
+            sample-cloud-feign:
+              - uri: http://127.0.0.1:${server.port:8080}

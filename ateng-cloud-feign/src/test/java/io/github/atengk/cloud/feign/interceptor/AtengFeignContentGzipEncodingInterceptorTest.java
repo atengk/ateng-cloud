@@ -153,6 +153,76 @@ class AtengFeignContentGzipEncodingInterceptorTest {
                 () -> new AtengFeignContentGzipEncodingInterceptor(negativeProps).apply(validTemplate));
     }
 
+    @Test
+    @DisplayName("4. 验证实现 Ordered.LOWEST_PRECEDENCE、动态热更、单客户端覆盖、精确 MIME 匹配与 Accept-Encoding 收敛")
+    void testLowestPrecedenceHotReloadPerClientOverrideExactMimeAndAcceptGzipOnly() {
+        io.github.atengk.cloud.feign.properties.AtengFeignProperties rootProps =
+                new io.github.atengk.cloud.feign.properties.AtengFeignProperties();
+        rootProps.getCompression().setRequestEnabled(false);
+        rootProps.getCompression().setMinRequestSize(DataSize.ofBytes(64));
+
+        AtengFeignContentGzipEncodingInterceptor interceptor = new AtengFeignContentGzipEncodingInterceptor(rootProps);
+        assertEquals(org.springframework.core.Ordered.LOWEST_PRECEDENCE, interceptor.getOrder());
+
+        byte[] largeJson = ("{\"data\":\"" + "a".repeat(200) + "\"}").getBytes(StandardCharsets.UTF_8);
+
+        // 4.1 单客户端 request-compression=true 可在全局关闭时独立启用压缩
+        io.github.atengk.cloud.feign.properties.AtengFeignClientProperties enabledClient =
+                new io.github.atengk.cloud.feign.properties.AtengFeignClientProperties();
+        enabledClient.setRequestCompression(true);
+        rootProps.getClients().put("gzip-only-svc", enabledClient);
+
+        RequestTemplate clientEnabledTpl = new RequestTemplate();
+        clientEnabledTpl.method(Request.HttpMethod.POST);
+        clientEnabledTpl.feignTarget(new feign.Target.HardCodedTarget<>(Object.class, "gzip-only-svc", "http://gzip-only-svc"));
+        clientEnabledTpl.header("Content-Type", "application/json; charset=UTF-8");
+        clientEnabledTpl.body(largeJson, StandardCharsets.UTF_8);
+        interceptor.apply(clientEnabledTpl);
+        assertTrue(clientEnabledTpl.headers().containsKey("Content-Encoding"));
+
+        // 4.2 动态热更替换嵌套 AtengFeignCompressionProperties 对象后立即生效，且精确 MIME 不误匹配 application/json+custom
+        AtengFeignCompressionProperties hotCompression = new AtengFeignCompressionProperties();
+        hotCompression.setRequestEnabled(true);
+        hotCompression.setMinRequestSize(DataSize.ofBytes(64));
+        hotCompression.setMimeTypes(List.of("application/json", "text/*"));
+        rootProps.setCompression(hotCompression);
+
+        RequestTemplate nonExactMimeTpl = createTemplate(largeJson, "application/json+custom");
+        interceptor.apply(nonExactMimeTpl);
+        assertFalse(nonExactMimeTpl.headers().containsKey("Content-Encoding"),
+                "精确 MIME 匹配不应将 application/json+custom 误判为 application/json");
+
+        RequestTemplate wildcardMimeTpl = createTemplate(largeJson, "text/csv; charset=UTF-8");
+        interceptor.apply(wildcardMimeTpl);
+        assertTrue(wildcardMimeTpl.headers().containsKey("Content-Encoding"),
+                "通配符 text/* 应精确匹配 text/csv");
+
+        // 4.3 单客户端 request-compression=false 可在全局开启时独立禁用压缩
+        io.github.atengk.cloud.feign.properties.AtengFeignClientProperties disabledClient =
+                new io.github.atengk.cloud.feign.properties.AtengFeignClientProperties();
+        disabledClient.setRequestCompression(false);
+        rootProps.getClients().put("no-gzip-svc", disabledClient);
+
+        RequestTemplate clientDisabledTpl = new RequestTemplate();
+        clientDisabledTpl.method(Request.HttpMethod.POST);
+        clientDisabledTpl.feignTarget(new feign.Target.HardCodedTarget<>(Object.class, "no-gzip-svc", "http://no-gzip-svc"));
+        clientDisabledTpl.header("Content-Type", "application/json");
+        clientDisabledTpl.body(largeJson, StandardCharsets.UTF_8);
+        interceptor.apply(clientDisabledTpl);
+        assertFalse(clientDisabledTpl.headers().containsKey("Content-Encoding"));
+
+        // 4.4 AtengFeignAcceptGzipEncodingInterceptor 仅声明 gzip，不覆盖显式头
+        AtengFeignAcceptGzipEncodingInterceptor acceptInterceptor = new AtengFeignAcceptGzipEncodingInterceptor();
+        RequestTemplate acceptTpl = new RequestTemplate();
+        acceptInterceptor.apply(acceptTpl);
+        assertEquals(List.of("gzip"), List.copyOf(acceptTpl.headers().get("Accept-Encoding")));
+
+        RequestTemplate customAcceptTpl = new RequestTemplate();
+        customAcceptTpl.header("accept-encoding", "identity");
+        acceptInterceptor.apply(customAcceptTpl);
+        assertEquals(List.of("identity"), List.copyOf(customAcceptTpl.headers().get("accept-encoding")));
+    }
+
     private RequestTemplate createTemplate(byte[] body, String contentType) {
         RequestTemplate template = new RequestTemplate();
         template.method(Request.HttpMethod.POST);

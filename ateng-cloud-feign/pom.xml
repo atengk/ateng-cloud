@@ -54,6 +54,20 @@
             <optional>true</optional>
         </dependency>
 
+        <!-- Jakarta Servlet API 编译期显式契约依赖 (仅 Servlet Web 运行时由容器提供) -->
+        <dependency>
+            <groupId>jakarta.servlet</groupId>
+            <artifactId>jakarta.servlet-api</artifactId>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- Spring Boot Actuator 诊断端点可选适配 (未引入 Actuator 时自动装配静默跳过) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- 编译期配置元数据处理器 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

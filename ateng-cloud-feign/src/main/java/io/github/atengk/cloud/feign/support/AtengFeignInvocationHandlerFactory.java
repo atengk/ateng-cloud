@@ -10,6 +10,7 @@ import io.github.atengk.cloud.feign.properties.AtengFeignProperties;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.Map;
 
 /**
@@ -19,7 +20,8 @@ import java.util.Map;
  * 2. 当开启 {@code ateng.cloud.feign.translate-network-exceptions=true} 时，
  * 将穿透重试器的 {@link feign.RetryableException} 与未转译 {@link FeignException}
  * 因果转译为携带原始异常作为 {@code cause} 的受管 {@link BusinessException}；
- * 默认保持原生 {@code RetryableException} 抛出以兼容下游熔断器统计。
+ * 默认保持原生 {@code RetryableException} 抛出以兼容下游熔断器统计；
+ * 3. 完整维护 JDK 动态代理的 {@link Object#equals}、{@link Object#hashCode} 与 {@link Object#toString} 契约自反性。
  * </p>
  *
  * @author Ateng
@@ -37,13 +39,7 @@ public class AtengFeignInvocationHandlerFactory implements InvocationHandlerFact
     @Override
     public InvocationHandler create(Target target, Map<Method, MethodHandler> dispatch) {
         InvocationHandler defaultHandler = delegate.create(target, dispatch);
-        return (proxy, method, args) -> {
-            try {
-                return defaultHandler.invoke(proxy, method, args);
-            } catch (FeignException e) {
-                throw translateInvocationException(target != null ? target.type() : null, method, e, properties);
-            }
-        };
+        return new AtengFeignInvocationHandler(target, defaultHandler, properties);
     }
 
     /**
@@ -77,5 +73,57 @@ public class AtengFeignInvocationHandlerFactory implements InvocationHandlerFact
             return method.getDeclaringClass().getSimpleName() + "#" + method.getName() + "()";
         }
         return "unknown";
+    }
+
+    private static final class AtengFeignInvocationHandler implements InvocationHandler {
+
+        private final Target<?> target;
+        private final InvocationHandler defaultHandler;
+        private final AtengFeignProperties properties;
+
+        private AtengFeignInvocationHandler(Target<?> target,
+                                            InvocationHandler defaultHandler,
+                                            AtengFeignProperties properties) {
+            this.target = target;
+            this.defaultHandler = defaultHandler;
+            this.properties = properties;
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            if (method.getDeclaringClass() == Object.class) {
+                return invokeObjectMethod(proxy, method, args);
+            }
+            try {
+                return defaultHandler.invoke(proxy, method, args);
+            } catch (FeignException e) {
+                throw translateInvocationException(target != null ? target.type() : null, method, e, properties);
+            }
+        }
+
+        private Object invokeObjectMethod(Object proxy, Method method, Object[] args) throws Throwable {
+            String name = method.getName();
+            if ("equals".equals(name) && args != null && args.length == 1) {
+                Object other = args[0];
+                if (other == proxy) {
+                    return true;
+                }
+                if (other == null) {
+                    return false;
+                }
+                if (Proxy.isProxyClass(other.getClass())
+                        && Proxy.getInvocationHandler(other) instanceof AtengFeignInvocationHandler otherHandler) {
+                    return defaultHandler.equals(otherHandler.defaultHandler);
+                }
+                return defaultHandler.equals(other);
+            }
+            if ("hashCode".equals(name)) {
+                return defaultHandler.hashCode();
+            }
+            if ("toString".equals(name)) {
+                return defaultHandler.toString();
+            }
+            return defaultHandler.invoke(proxy, method, args);
+        }
     }
 }

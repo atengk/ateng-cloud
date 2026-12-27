@@ -109,6 +109,50 @@ public class RemoteToleranceProviderController {
         return Result.success(headers);
     }
 
+    /**
+     * 9. 模拟纯文本 HTTP 504 Gateway Timeout
+     */
+    @GetMapping("/http-504")
+    public ResponseEntity<String> http504() {
+        return ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT)
+                .body("upstream gateway timed out");
+    }
+
+    /**
+     * 10. 模拟 HTTP 302 重定向，验证调用端默认 follow-redirects=false 阻断跳转
+     */
+    @GetMapping("/redirect-302")
+    public ResponseEntity<Void> redirect302() {
+        return ResponseEntity.status(HttpStatus.FOUND)
+                .header("Location", "https://external.example.invalid/login")
+                .build();
+    }
+
+    /**
+     * 11. 模拟 256KB 超大 HTTP 500 错误堆栈，验证客户端有界截断且保留 500 状态码
+     */
+    @GetMapping("/huge-500")
+    public ResponseEntity<String> huge500() {
+        String hugeStack = "Server Fatal StackTrace: " + "E".repeat(256 * 1024);
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(hugeStack);
+    }
+
+    /**
+     * 12. 回显下游入站还原后的全维度治理上下文（四维上下文、Locale、调用源与灰度）
+     */
+    @GetMapping("/echo-governance-context")
+    public Result<Map<String, String>> echoGovernanceContext(HttpServletRequest request) {
+        Map<String, String> ctx = new java.util.LinkedHashMap<>();
+        ctx.put("traceId", org.slf4j.MDC.get(io.github.atengk.cloud.feign.constant.FeignHeaderConstants.MDC_TRACE_ID));
+        ctx.put("userId", io.github.atengk.boot.core.context.UserContextHolder.getUserId());
+        ctx.put("tenantId", io.github.atengk.boot.core.context.TenantContextHolder.getTenantId());
+        ctx.put("locale", org.springframework.context.i18n.LocaleContextHolder.getLocale().toLanguageTag());
+        ctx.put("originService", request.getHeader(io.github.atengk.cloud.feign.constant.FeignHeaderConstants.ORIGIN_SERVICE));
+        ctx.put("trafficTag", org.slf4j.MDC.get(io.github.atengk.cloud.feign.constant.FeignHeaderConstants.TRAFFIC_TAG));
+        ctx.put("sameToken", request.getHeader(io.github.atengk.cloud.feign.constant.FeignHeaderConstants.SAME_TOKEN));
+        return Result.success(ctx);
+    }
+
     public int getPostCallCount() {
         return postCallCount.get();
     }

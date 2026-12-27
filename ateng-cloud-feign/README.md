@@ -1,47 +1,50 @@
 # ateng-cloud-feign Spring Cloud OpenFeign 声明式微服务 HTTP 通信治理 Starter
 
-> 面向企业级高可用分布式生产环境的 Spring Cloud OpenFeign 声明式 HTTP 通信治理 Starter，基于 Spring Boot 3 与 Apache HttpClient 5 高并发连接池底座，提供垂直正交、开箱即用、无侵入的微服务跨进程调用治理能力。
-> 内置双模自适应契约剥壳解包、写/读超时禁重试防雪崩纪律、全链路四维上下文与灰度/事务标头双向对称还原、零信任 Same-Token 入站防穿透校验、全双工 GZIP 压缩与流式透传、分级载荷硬防爆、慢调用主动告警以及安全脱敏日志审计能力。
+> 面向企业级高可用分布式生产环境的 Spring Cloud OpenFeign 声明式 HTTP 通信治理 Starter，基于 Spring Boot 3 与 Apache HttpClient 5.3 现代无锁高并发连接池底座，提供垂直正交、开箱即用、无侵入的微服务跨进程调用治理能力。
+> 内置 HC5 禁用隐式自动重试与 3xx 重定向防泄密、严格信封双模自适应解包（完整支持 `Optional<T>` / `ResponseEntity<T>` / `HttpEntity<T>` / `dismiss404`）、有界错误体截断与 `ResponseInterceptor` 前置剥壳、全链路双向四维/语种/调用源/灰度/事务上下文与零信任防外泄隔离、安全防爆日志、独立于 `logger-level` 的慢调用度量、HC5 连接池水位 Micrometer 指标及 `/actuator/feignClients` 全景只读诊断端点。
 
 ---
 
 ## 0. 特性与公共 API 全景速查矩阵 (100% 覆盖)
 
-### 0.1 核心类、过滤器、桥梁与扩展点全景
+### 0.1 核心类、过滤器、桥梁、指标与扩展点全景
 
 | 类 / 接口 | 类型 | 核心职责 | 默认行为 / 装配条件 |
 | :--- | :--- | :--- | :--- |
-| `AtengFeignAutoConfiguration` | 自动装配入口 | 统一装配连接池、编解码器、重试纪律、代理异常治理、预热与 Servlet 入站过滤器 | 注册于 `AutoConfiguration.imports`，`ateng.cloud.feign.enabled=true` 且存在 `Feign` 类时激活 |
-| `AtengFeignProperties` | 核心配置属性 | 绑定 `ateng.cloud.feign.*` 全局开关、日志级别、`slow-call-threshold` 与 `translate-network-exceptions` | `@ConfigurationProperties(prefix = "ateng.cloud.feign")`，默认全局启用 |
-| `AtengFeignHttpClientProperties` | 连接池属性 | 映射 HC5 连接上限、单路由并发、TTL、空闲驱逐与三大阶段超时阈值 | 默认最大连接 `200`，单路由 `50`，TTL `900s`，握手 `2000ms`，读响应 `5000ms` |
-| `AtengFeignAdaptiveUnwrapProperties` | 自适应解包属性 | 控制双模自适应契约剥壳全局开关与客户端豁免白名单 (`exclude-clients`) | 默认开启全局解包，`exclude-clients=[]` |
-| `AtengFeignContextProperties` | 上下文传播属性 | 管控出站透传、服务端 Servlet 入站还原 (`inbound-enabled`)、`Same-Token` 校验与放行白名单 | 默认出站与入站还原开启 (`true`)，`check-same-token=false`，`filter-order=HIGHEST_PRECEDENCE + 100` |
-| `AtengFeignRetryProperties` | 弹性重试属性 | 管控全局防雪崩弹性重试开关、初始/最大退避窗口与最大尝试总次数 | 默认开启，`period=100ms`，`max-period=1s`，`max-attempts=2`（仅建连失败重试 1 次） |
-| `AtengFeignPreheatProperties` | 饥饿预热属性 | 控制容器启动完成时的 Feign 子容器与连接池预热清单 | 默认开启，`clients=[]` 时自动预热全部扫描到的 `@FeignClient` |
-| `AtengFeignPayloadProperties` | 载荷防爆属性 | 配置响应体有界读取防 OOM 上限 (`max-response-size`) | 强类型 `DataSize`，默认 `10MB` |
-| `AtengFeignCompressionProperties` | GZIP 压缩属性 | 控制请求体压缩开关、响应协商开关、最小压缩阈值与 MIME 白名单 | 默认请求与响应压缩均为 `false`，最小阈值 `2KB` |
-| `AtengFeignClientProperties` | 单 Client 隔离属性 | 按 `contextId` 优先配置单客户端超时、重试、解包、日志、防爆与慢调用阈值 | 映射 `ateng.cloud.feign.clients.<name>.*`，未配项平滑继承全局基线 |
+| `AtengFeignAutoConfiguration` | 自动装配入口 | 统一装配 HC5 5.3 现代连接池、编解码与格式化器、响应前置拦截、防雪崩重试、代理异常治理、独立慢调用能力、Micrometer 指标、预热、Actuator 诊断端点与 Servlet 入站过滤器 | 注册于 `AutoConfiguration.imports`，`ateng.cloud.feign.enabled=true` 且存在 `Feign` 类时激活；HC5 配置受 `httpclient.enabled` 独立守护 |
+| `AtengFeignProperties` | 核心配置属性 | 绑定 `ateng.cloud.feign.*` 全局开关、日志级别、`slow-call-threshold`、`translate-network-exceptions` 及全部嵌套治理配置 | `@ConfigurationProperties(prefix = "ateng.cloud.feign")`，默认全局启用 |
+| `AtengFeignHttpClientProperties` | 连接池属性 | 映射 HC5 连接上限、单路由并发、`LAX`/`LIFO` 策略、禁自动重试、禁重定向、兜底保活、TTL、空闲驱逐、SSL 校验与超时 | 默认 `LAX`/`LIFO`、`max-connections=200`、`max-connections-per-route=50`、`disable-automatic-retries=true`、`follow-redirects=false`、`default-keep-alive=60s` |
+| `AtengFeignAdaptiveUnwrapProperties` | 自适应解包属性 | 控制双模自适应契约剥壳全局开关、严格信封匹配（`strict-envelope-match`）、扩展信封键（`extra-envelope-fields`）与豁免白名单 | 默认 `enabled=true`、`strict-envelope-match=true`、`extra-envelope-fields=[]`、`exclude-clients=[]` |
+| `AtengFeignContextProperties` | 上下文传播属性 | 管控出站透传、入站还原、三态 `allow-inbound-ignore-tenant`、`Same-Token` 强校验、外部客户端排除、语种/调用源透传与白名单自定义头 | 默认 `enabled=true`、`inbound-enabled=true`、`check-same-token=false`、`allow-inbound-ignore-tenant=null`、`propagate-locale=true`、`propagate-origin-service=true` |
+| `AtengFeignRetryProperties` | 弹性重试属性 | 管控全局防雪崩弹性重试开关、初始/最大退避窗口与最大尝试总次数 | 默认 `enabled=true`、`period=100ms`、`max-period=1s`、`max-attempts=2`（仅建连失败重试 1 次） |
+| `AtengFeignPreheatProperties` | 饥饿预热属性 | 控制容器启动完成时的 Feign 子容器、代理 Bean 与连接池预热清单 | 默认 `enabled=true`、`clients=[]` 时自动预热全部扫描到的 `@FeignClient` |
+| `AtengFeignPayloadProperties` | 载荷防爆属性 | 配置正常响应有界读取上限（`max-response-size`）与错误响应有界截断上限（`max-error-body-size`） | 强类型 `DataSize`，默认 `max-response-size=10MB`、`max-error-body-size=1MB` |
+| `AtengFeignCompressionProperties` | 压缩传输属性 | 控制请求体 GZIP 压缩开关、响应 GZIP 协商开关、最小压缩阈值与精确 MIME 白名单 | 默认请求与响应压缩均为 `false`，最小阈值 `2KB` |
+| `AtengFeignLoggingProperties` | 日志脱敏与截断属性 | 管控 `DEBUG+FULL` 日志体截断上限、增量自定义敏感头、URL 查询参数脱敏与 JSON 敏感字段脱敏 | 默认 `max-body-length=4KB`、`mask-query-params=true`、`mask-body-fields=true` |
+| `AtengFeignCodecProperties` | 参数编解码属性 | 管控 `LocalDateTime`/`LocalDate`/`LocalTime` 格式模板与 `IBaseEnum` 枚举编码传递开关 | 默认 `format-temporal=true`（`yyyy-MM-dd HH:mm:ss` / `yyyy-MM-dd` / `HH:mm:ss`）、`format-base-enum=true` |
+| `AtengFeignClientProperties` | 单 Client 隔离属性 | 按 `contextId` 优先配置单客户端超时、重试、解包、日志、防爆、慢调用、重定向、上下文/Same-Token 隔离与请求压缩覆盖 | 映射 `ateng.cloud.feign.clients.<name>.*`，未配项平滑继承全局基线 |
 | `@AdaptiveUnwrap` | 声明式注解 | 显式开启 (`true`) 或关闭 (`false`) 指定 `@FeignClient` 接口或方法的 `Result<T>` 自动剥壳 | 可标注于类级与方法级；方法级优先级最高，可覆盖白名单与全局配置 |
-| `FeignHeaderConstants` | 标头常量规约 | 收敛四维上下文、灰度三元组 (`X-Traffic-*`)、`TX_XID`、`Same-Token` 与 MDC 键常量 | 消除硬编码魔法字符串，与核心底层 `MessageHeaderConstants` 对齐 |
-| `AtengFeignDecoder` | 双模自适应解码器 | 流式白名单透传、分级载荷防爆、GZIP 魔法字节自动解压、`Result<T>` 剥壳（含远端 `traceId` 回填）与原生类型 null 防卫 | 标配 `@ConditionalOnMissingBean`，支持 `Content-Length` 预检与有界流读防御 |
-| `AtengFeignErrorDecoder` | HTTP 错误解码器 | 拦截 HTTP 4xx/5xx 错误响应，优先提取远端 `Result` 业务码与 `traceId`（回退 `X-Trace-Id`）并携带原始 `FeignException` 因果链 | 标配 `@ConditionalOnMissingBean`，100% 保留原始 `cause` |
-| `AtengFeignRetryer` | 防雪崩重试器 | 严格执行非幂等写与读超时禁重试铁律；仅允许 GET/HEAD 建连异常按保底 Full Jitter 重试 | 标配 `@ConditionalOnMissingBean`，线程局部随机退避防重试风暴 |
-| `AtengFeignInvocationHandlerFactory` | 动态代理调用工厂 | 剥离 `DecodeException` 包装还原真实 `BusinessException`，按开关因果转译网络层/未捕获 `FeignException`；与 `SentinelFeign$Builder` 共存时通过代理后置处理器共享同源转译逻辑 | 默认开启异常剥壳；`translate-network-exceptions=true` 时激活网络异常转译 |
-| `FeignContextPropagationInterceptor` | 出站请求拦截器 | 以 `Ordered.HIGHEST_PRECEDENCE` 在出站时清洗脏字面量并注入四维上下文、灰度、XID 及 `Same-Token`/`SA-SAME-TOKEN` 双标头 | 满足 `context.enabled=true` 时自动装配，确保业务自定义拦截器之前完成注入 |
-| `FeignContextWebFilter` | 入站对称过滤器 | 服务端入站执行 `Same-Token` Fail-Closed 校验，对称还原四维/灰度/XID 上下文并在 `finally` 无损恢复 | Servlet Web 下 `inbound-enabled=true` 或 `check-same-token=true` 时注册 |
-| `AtengFeignAcceptGzipEncodingInterceptor` | 响应压缩协商拦截器 | 为出站请求注入 `Accept-Encoding: gzip, deflate` 请求头 | 当 `ateng.cloud.feign.compression.response-enabled=true` 时激活 |
-| `AtengFeignContentGzipEncodingInterceptor` | 请求压缩拦截器 | 对命中 MIME 白名单且体量达标的请求体执行 GZIP 压缩并附加 `Content-Encoding: gzip` | 当 `ateng.cloud.feign.compression.request-enabled=true` 时激活 |
-| `AtengFeignLogger` | 安全日志门面 | 脱敏掩码输出机密请求/响应头，并独立执行 `Slow Call Detection` WARN 慢调用主动告警 | 由 `AtengFeignLoggerFactory` 按 `@FeignClient` 接口创建并注入 |
-| `AtengFeignLoggerFactory` | 安全日志工厂 | 接管 Spring Cloud OpenFeign 默认日志工厂，装配绑定隔离配置的 `AtengFeignLogger` | 标配 `@ConditionalOnMissingBean(FeignLoggerFactory.class)` |
-| `AtengFeignPreheatListener` | 饥饿预热监听器 | 实现 `SmartInitializingSingleton`，启动期提前初始化 HC5 连接池与 FeignClient 子容器 | 当 `preheat.enabled=true` 时生效，消灭首调冷启动尖刺 |
-| `SameTokenProvider` | 零信任凭据 SPI | 提供内部微服务防穿透凭据提取及常量时间 `isValidSameToken` 校验默认实现 | `@FunctionalInterface`，支持集成 Sa-Token 或业务自定义凭据体系 |
-| `SaTokenSameTokenProvider` | Sa-Token 默认实现 | 对接 `SaSameUtil.getToken()` 与 `SaSameUtil.isValid()` 提供零信任凭据签发与验真 | 检测到类路径存在 `cn.dev33.satoken.same.SaSameUtil` 且无自定义 Bean 时自动装配 |
-| `FeignTargetSupport` | 目标标识解析支持 | 规范 `contextId > value/name > Target#name` 解析序，统一驱动超时、重试、防爆、慢调用与解包隔离 | 工具类，消除各组件间多 `contextId` 同服务客户端配置串扰 |
-| `FeignErrorSupport` | 异常分类转译支持 | 统一区分 TCP 建连异常、读超时、网络通信故障与 HTTP 状态码映射 `IResultCode` | 内置因果链环路防卫（最大 32 层），100% 保留原始异常作为直接 `cause` |
-| `FeignContextHeaderSupport` | 上下文规范化辅助 | 统一剔除 `null`、纯空白及 `"null"` 脏字面量，提供 MDC 优先级读取原语 | 被出站拦截器、入站过滤器及各上下文桥接器共同复用 |
-| `FeignTrafficPropagationSupport` | 灰度泳道反射桥梁 | 无编译强依赖反射桥接 `TrafficContextHolder`，缺失流量治理模块时平滑降级至 MDC | 支持 `tag`/`laneName`/`matchedRule` 入站无损快照捕获与还原 |
-| `FeignSeataPropagationSupport` | 事务 XID 反射桥梁 | 兼容 `org.apache.seata` 与 `io.seata` 反射绑定/解绑全局 `RootContext`，缺失时降级至 MDC | 记录入站绑定所有权，仅解除本次入站绑定的 XID 防止误清外层事务 |
-| 底座协同 Bean | 传输与可观测集成 | `HttpClientConnectionManager`、`HttpClientBuilderCustomizer`、`BeanQueryMapEncoder`、`MicrometerObservationCapability`、`FeignBuilderCustomizer` | 自动打开 `decodeVoid()`、`QueryMapEncoder` 与 W3C 链路度量采集 |
+| `FeignHeaderConstants` | 标头常量规约 | 收敛四维上下文、灰度三元组、`TX_XID`、`Same-Token`/`SA-SAME-TOKEN`/`SAME_TOKEN`、`Accept-Language`、`X-Origin-Service` 与 W3C `traceparent` 常量 | 消除硬编码魔法字符串，与核心底座及网关标头规约一致 |
+| `AtengFeignDecoder` | 双模自适应解码器 | 流式白名单透传、`dismiss404` 处理、分级载荷防爆、GZIP/Deflate 透明有界解压、`Optional`/`ResponseEntity`/`HttpEntity`/`Result` 双模剥壳与原生类型 null 防卫 | 标配 `@ConditionalOnMissingBean`，严格信封保护第三方含数字 `code` 裸 DTO |
+| `AtengFeignErrorDecoder` | 有界 HTTP 错误解码器 | 按 `min(max-error-body-size, max-response-size)` 有界截断读取错误体（兼容 GZIP/Deflate 解压），提取远端业务码与 `traceId`，映射标准 HTTP 状态码并保留 `FeignException` 因果链 | 标配 `@ConditionalOnMissingBean`，防大错误体 OOM 且绝不抛 413 掩盖真实 HTTP 状态 |
+| `AtengFeignResponseInterceptor` | 响应前置拦截器 | 在进入 `SentinelInvocationHandler` 或任意自定义 `FallbackFactory` 前即剥壳 `DecodeException(BusinessException)` | 标配 `@ConditionalOnMissingBean(ResponseInterceptor.class)` |
+| `AtengFeignRetryer` | 防雪崩重试器 | 非幂等写与读超时严格零重试；仅允许 `GET`/`HEAD` 建连异常（含 `NoRouteToHostException`）按带保底 Full Jitter 重试；非正退避参数防呆并上报指标 | 标配 `@ConditionalOnMissingBean(Retryer.class)`，可被单 Client `@FeignClient(configuration = ...)` 局部覆盖 |
+| `AtengFeignInvocationHandlerFactory` | 动态代理调用工厂 | 剥离 `DecodeException` 包装、按开关转译网络层异常、守护 `Object#equals` 自反性；与 `SentinelFeign` 共存时经支持 `Advised` AOP 解包的后置处理器复用同源逻辑 | 默认开启异常剥壳；`translate-network-exceptions=true` 时激活网络异常转译 |
+| `AtengFeignFormatterRegistrar` | 请求参数格式化器 | 为 `@RequestParam`/`@PathVariable` 注册时间类型（`LocalDateTime`/`LocalDate`/`LocalTime`）与 `IBaseEnum` 转换器 | 标配 `@ConditionalOnMissingBean`，按 `ateng.cloud.feign.codec.*` 生效 |
+| `AtengFeignQueryMapEncoder` | 增强查询参数编码器 | 存在 Spring Data `Pageable` 时自动兼容 `PageableSpringQueryMapEncoder`，叠加时间与 `IBaseEnum`（含集合/数组）格式化 | 标配 `@ConditionalOnMissingBean(QueryMapEncoder.class)` |
+| `FeignContextPropagationInterceptor` | 出站请求拦截器 | 以 `Ordered.HIGHEST_PRECEDENCE` 仅清洗受管上下文脏值，按单 Client 隔离策略注入四维上下文、对齐 `traffic` 配置的灰度、XID、语种、调用源、白名单头（禁 Hop-by-Hop）与 `Same-Token` | `context.enabled=true` 时自动装配，阻断外部三方客户端泄露内网凭据 |
+| `FeignContextWebFilter` | 入站零信任对称过滤器 | 持有根 `AtengFeignProperties` 感知热更；三标头 `Same-Token` 验真、`X-Trace-Id` 白名单+W3C 回退、`X-Tenant-Id` 400 强检、三态 `X-Ignore-Tenant`、`UserSnapshot` RunAs 保护与 `Accept-Language` 还原清理 | Servlet Web 下 `inbound-enabled=true` 或 `check-same-token=true` 时注册 |
+| `AtengFeignAcceptGzipEncodingInterceptor` | 响应压缩协商拦截器 | 为出站请求按需注入 `Accept-Encoding: gzip`（尊重调用方显式标头） | `compression.response-enabled=true` 时激活 |
+| `AtengFeignContentGzipEncodingInterceptor` | 请求体压缩拦截器 | 以 `Ordered.LOWEST_PRECEDENCE` 末位执行，支持热更与单 Client `request-compression` 覆盖、精确 MIME 匹配与真实 GZIP 字节流压缩 | 随 Starter 自动装配，受全局或单 Client 开关动态控制 |
+| `AtengFeignLogger` & `AtengFeignLoggerFactory` | 安全防爆日志门面 | `DEBUG+FULL` 跳过流式/压缩/超限响应防击穿 `Payload Guard`，支持体截断、扩展敏感头、URL 参数与 JSON 字段脱敏及 `IOException` 慢调用协同 | 标配 `@ConditionalOnMissingBean(FeignLoggerFactory.class)` |
+| `FeignMetricsManager` | 全维度指标管理器 | 导出 HC5 连接池四项实时水位 Gauge 与五项低基数治理计数器，无 `MeterRegistry` 时仍提供内存只读快照 | 标配 `@ConditionalOnMissingBean` |
+| `AtengFeignMetricsCapability` | 独立慢调用度量能力 | 在传输层独立计量 RPC 耗时，即便 `logger-level=NONE` 或读超时 `IOException` 仍稳定告警与计数，并与 `AtengFeignLogger` 协同防重 | 标配 `@ConditionalOnMissingBean`，单次注册零重复包装 |
+| `AtengFeignPreheatListener` | 饥饿预热监听器 | 启动期预热 HC5 连接池、FeignClient 子容器与匹配代理 Bean，记录每客户端预热状态与耗时明细 | `preheat.enabled=true` 时生效 |
+| `FeignClientsEndpoint` | 只读运维诊断端点 | 暴露 `/actuator/feignClients`，只读输出全局治理配置、HC5 连接池总/分路由水位、治理计数、预热明细与全量已注册客户端有效合并配置（URL 凭据全脱敏） | 存在 Spring Boot Actuator `Endpoint` 类时自动装配 |
+| `SameTokenProvider` & `SaTokenSameTokenProvider` | 零信任凭据 SPI | 提供内部同源凭据提取与常量时间比对；类路径存在 `SaSameUtil` 时自动对接 Sa-Token | `@FunctionalInterface`，标配 `@ConditionalOnMissingBean` |
+| `FeignTargetSupport` | 目标标识与占位符注册表 | 登记 Spring 已解析完成的 `${...}` 占位符 `contextId`/`name`/`url`，规范全组件 `contextId > name > Target#name` 查找序 | 彻底解决占位符 `contextId` 运行时配置失配 |
+| `FeignErrorSupport` & `FeignStreamCompressionSupport` | 异常分类与流压缩支持 | 统一 HTTP 状态码映射（含 `504 -> GATEWAY_TIMEOUT`）、建连异常识别（含 `NoRouteToHostException`）与 GZIP/Deflate 有界流解压 | 统一收敛防爆读取与异常因果链保护原语 |
+| `FeignContextHeaderSupport` / `FeignTrafficPropagationSupport` / `FeignSeataPropagationSupport` | 标头校验与反射桥梁 | 统一控制字符与 `TraceId`/`TenantId`/`Locale` 校验，零强依赖反射桥接 `TrafficContextHolder`（对齐动态配置）与 Seata `RootContext` | 缺失可选模块时静默降级至 MDC |
 
 ---
 
@@ -50,64 +53,108 @@
 | 配置项 | 类型 | 默认值 | 详细业务说明 |
 | :--- | :--- | :--- | :--- |
 | `ateng.cloud.feign.enabled` | `boolean` | `true` | 是否启用 `ateng-cloud-feign` 核心治理基础设施总开关 |
-| `ateng.cloud.feign.logger-level` | `feign.Logger.Level` | `BASIC` | 全局 Feign 请求响应日志级别 (`NONE` / `BASIC` / `HEADERS` / `FULL`；注意设为 `NONE` 时 OpenFeign 原生跳过 `Logger` 回调，慢调用探测亦不触发) |
-| `ateng.cloud.feign.slow-call-threshold` | `Duration` | `2s` | 全局慢调用 WARN 告警阈值（设为 `0` 或负数关闭全局慢调用告警） |
-| `ateng.cloud.feign.translate-network-exceptions` | `boolean` | `false` | 是否将穿透重试器的网络层与未转译 `FeignException` 转译为 `BusinessException`（默认 `false` 以保留原生异常供熔断器统计） |
-| `ateng.cloud.feign.httpclient.enabled` | `boolean` | `true` | 是否启用 Apache HttpClient 5 高并发连接池传输层优化 |
-| `ateng.cloud.feign.httpclient.max-connections` | `int` | `200` | HC5 连接池全局最大物理连接数上限 |
+| `ateng.cloud.feign.logger-level` | `feign.Logger.Level` | `BASIC` | 全局 Feign 日志级别（`NONE` / `BASIC` / `HEADERS` / `FULL`；即使设为 `NONE`，慢调用探测仍由 `AtengFeignMetricsCapability` 独立生效） |
+| `ateng.cloud.feign.slow-call-threshold` | `Duration` | `2s` | 全局慢调用 WARN 告警与指标阈值（设为 `0` 或负数关闭全局慢调用告警） |
+| `ateng.cloud.feign.translate-network-exceptions` | `boolean` | `false` | 是否将穿透重试器的网络层与未转译 `FeignException` 转译为 `BusinessException`（默认 `false` 保留原生异常供熔断器统计） |
+| `ateng.cloud.feign.httpclient.enabled` | `boolean` | `true` | 是否启用本 Starter 的 HC5 5.3 现代连接池装配（设为 `false` 时 HC5 Bean 100% 让位给原生装配） |
+| `ateng.cloud.feign.httpclient.max-connections` | `int` | `200` | HC5 连接池全局最大物理连接数上限（`STRICT` 模式强制生效；`LAX` 模式下由每路由上限无锁限流） |
 | `ateng.cloud.feign.httpclient.max-connections-per-route` | `int` | `50` | 单个目标微服务路由允许的最大并发连接数上限 |
-| `ateng.cloud.feign.httpclient.time-to-live` | `Duration` | `900s` | 物理长连接最大存活时限 (TTL) |
+| `ateng.cloud.feign.httpclient.pool-concurrency-policy` | `PoolConcurrencyPolicy` | `LAX` | 连接池并发策略：`LAX`（每路由无全局锁高并发，HC5 `getMaxTotal()` 返回 `0`）或 `STRICT`（全局硬限流） |
+| `ateng.cloud.feign.httpclient.pool-reuse-policy` | `PoolReusePolicy` | `LIFO` | 连接池复用策略：`LIFO`（热连接集中复用，冷连接自然驱逐）或 `FIFO` |
+| `ateng.cloud.feign.httpclient.disable-automatic-retries` | `boolean` | `true` | 是否禁用 HC5 内置 `DefaultHttpRequestRetryStrategy`，杜绝 429/503 静默重试非幂等写请求 |
+| `ateng.cloud.feign.httpclient.follow-redirects` | `boolean` | `false` | 是否自动跟随 HTTP 3xx 重定向（默认 `false` 防跨跳泄露 `Same-Token`/`Authorization`，同步至 `FeignClientProperties`） |
+| `ateng.cloud.feign.httpclient.default-keep-alive` | `Duration` | `60s` | 服务端未返回 `Keep-Alive` 响应头时的兜底保活上限，防范无限半开连接 |
+| `ateng.cloud.feign.httpclient.disable-ssl-validation` | `boolean` | `false` | 是否禁用 HTTPS 证书与主机名校验（仅限内网受控自签测试环境，开启时打印安全告警） |
+| `ateng.cloud.feign.httpclient.time-to-live` | `Duration` | `900s` | 物理长连接最大存活时限（TTL） |
 | `ateng.cloud.feign.httpclient.connection-timeout` | `Duration` | `2000ms` | TCP 三次握手建立连接超时时限 |
 | `ateng.cloud.feign.httpclient.connection-request-timeout` | `Duration` | `3000ms` | 从 HC5 连接池获取空闲连接的排队等待超时时限 |
 | `ateng.cloud.feign.httpclient.socket-timeout` | `Duration` | `5000ms` | 等待远端服务响应的套接字读取超时时限 |
 | `ateng.cloud.feign.httpclient.max-idle-time` | `Duration` | `60s` | 空闲物理连接最大空闲保留时间（同时驱动 `validateAfterInactivity=min(maxIdleTime, 5s)`） |
 | `ateng.cloud.feign.httpclient.evict-idle-connections-interval` | `Duration` | `60s` | 未显式配置 `max-idle-time` 时的空闲连接驱逐回退时限 |
-| `ateng.cloud.feign.httpclient.evict-expired-connections` | `boolean` | `true` | 是否在连接池后台清理任务中主动驱逐超过 TTL 的失效物理连接 |
-| `ateng.cloud.feign.adaptive-unwrap.enabled` | `boolean` | `true` | 是否全局开启 `Result<T>` 业务契约自适应剥壳解包 |
-| `ateng.cloud.feign.adaptive-unwrap.exclude-clients` | `List<String>` | `[]` | 豁免自适应解包的客户端标识列表（支持填写 `contextId` 或服务 `name`） |
-| `ateng.cloud.feign.context.enabled` | `boolean` | `true` | 是否开启上下文传播治理总开关（联动控制消费端出站透传拦截器及服务端 Servlet 入站过滤器） |
-| `ateng.cloud.feign.context.inbound-enabled` | `boolean` | `true` | 是否开启服务端 Servlet 入站上下文自动提取还原与出口 `finally` 清理 |
+| `ateng.cloud.feign.httpclient.evict-expired-connections` | `boolean` | `true` | 是否后台主动驱逐超过 TTL 的失效物理连接 |
+| `ateng.cloud.feign.adaptive-unwrap.enabled` | `boolean` | `true` | 是否全局开启 `Result<T>` 双模自适应契约剥壳解包 |
+| `ateng.cloud.feign.adaptive-unwrap.strict-envelope-match` | `boolean` | `true` | 是否启用严格信封识别（要求数字 `code` + 伴随信封键 + 顶层键受控，防误杀第三方含数字 `code` 裸 DTO） |
+| `ateng.cloud.feign.adaptive-unwrap.extra-envelope-fields` | `List<String>` | `[]` | 严格信封模式下额外放行的顶层信封扩展字段名列表（如 `requestId`） |
+| `ateng.cloud.feign.adaptive-unwrap.exclude-clients` | `List<String>` | `[]` | 豁免自适应解包的客户端标识列表（支持 `contextId` 或服务 `name`） |
+| `ateng.cloud.feign.context.enabled` | `boolean` | `true` | 上下文传播治理总开关（联动出站透传拦截器及服务端入站过滤器） |
+| `ateng.cloud.feign.context.inbound-enabled` | `boolean` | `true` | 是否开启服务端 Servlet 入站上下文自动提取还原与 `finally` 无损恢复 |
 | `ateng.cloud.feign.context.check-same-token` | `boolean` | `false` | 是否开启服务端入站 `Same-Token` 零信任强校验（Fail-Closed 模式） |
+| `ateng.cloud.feign.context.allow-inbound-ignore-tenant` | `Boolean` | `null` | 三态入站 `X-Ignore-Tenant=true` 策略：`null` 仅在 `check-same-token=true` 验真通过时放行；`true` 始终允许；`false` 始终拒绝 |
+| `ateng.cloud.feign.context.propagate-locale` | `boolean` | `true` | 是否开启 Spring `LocaleContextHolder` 与 `Accept-Language` 双向语种透传 |
+| `ateng.cloud.feign.context.propagate-origin-service` | `boolean` | `true` | 是否自动向出站请求注入 `X-Origin-Service`（直接上游 `spring.application.name`） |
+| `ateng.cloud.feign.context.passthrough-headers` | `List<String>` | `[]` | 允许从当前 Servlet 入站请求透传至下游 Feign 的业务标头白名单（内置 Hop-by-Hop 硬黑名单） |
+| `ateng.cloud.feign.context.exclude-clients` | `List<String>` | `[]` | 禁止注入任何内部上下文与 `Same-Token` 的外部第三方客户端名单（`contextId` 或 `name`） |
 | `ateng.cloud.feign.context.exclude-paths` | `List<String>` | `["/actuator/**", "/error", "/favicon.ico"]` | 开启入站 `Same-Token` 强校验时放行的 Ant 风格路径白名单 |
-| `ateng.cloud.feign.context.filter-order` | `int` | `HIGHEST_PRECEDENCE + 100` | 服务端 `FeignContextWebFilter` 过滤器顺序（默认位于 `TraceFilter` 与 `TrafficContextFilter` 之后） |
+| `ateng.cloud.feign.context.filter-order` | `int` | `HIGHEST_PRECEDENCE + 100` | 服务端 `FeignContextWebFilter` 顺序（位于 `TraceFilter` 与 `TrafficContextFilter` 之后） |
 | `ateng.cloud.feign.retry.enabled` | `boolean` | `true` | 是否启用全局防雪崩弹性重试策略 |
-| `ateng.cloud.feign.retry.period` | `Duration` | `100ms` | 建连重试初始退避基准间隔（与 `1.5` 倍指数退避与 Full Jitter 协同） |
+| `ateng.cloud.feign.retry.period` | `Duration` | `100ms` | 建连重试初始退避基准间隔 |
 | `ateng.cloud.feign.retry.max-period` | `Duration` | `1s` | 建连重试退避间隔最大上限 |
 | `ateng.cloud.feign.retry.max-attempts` | `int` | `2` | 最大请求尝试总次数（包含首次请求，`2` 表示最多执行 `1` 次建连重试） |
-| `ateng.cloud.feign.preheat.enabled` | `boolean` | `true` | 是否在应用启动完成时饥饿预热 HC5 连接池与 FeignClient 子容器 |
-| `ateng.cloud.feign.preheat.clients` | `List<String>` | `[]` | 指定需预热的客户端清单（为空时自动预热上下文扫描到的全部客户端） |
-| `ateng.cloud.feign.payload.max-response-size` | `DataSize` | `10MB` | 全局响应载荷有界读取防爆上限（超限抛出 `CommonResultCode.PAYLOAD_TOO_LARGE` 异常） |
-| `ateng.cloud.feign.compression.request-enabled` | `boolean` | `false` | 是否启用出站请求体 GZIP 压缩 |
-| `ateng.cloud.feign.compression.response-enabled` | `boolean` | `false` | 是否自动携带 `Accept-Encoding: gzip, deflate` 协商响应 GZIP 压缩 |
+| `ateng.cloud.feign.preheat.enabled` | `boolean` | `true` | 是否在应用启动完成时饥饿预热 HC5 连接池、FeignClient 子容器与代理 Bean |
+| `ateng.cloud.feign.preheat.clients` | `List<String>` | `[]` | 指定需预热的客户端清单（为空时自动预热全部已注册客户端） |
+| `ateng.cloud.feign.payload.max-response-size` | `DataSize` | `10MB` | 全局正常响应载荷有界读取硬防爆上限（超限抛出 `413 PAYLOAD_TOO_LARGE`） |
+| `ateng.cloud.feign.payload.max-error-body-size` | `DataSize` | `1MB` | HTTP 4xx/5xx 错误响应体有界截断读取上限（生效值 `min(max-error-body-size, max-response-size)`） |
+| `ateng.cloud.feign.compression.request-enabled` | `boolean` | `false` | 是否全局启用出站请求体 GZIP 压缩 |
+| `ateng.cloud.feign.compression.response-enabled` | `boolean` | `false` | 是否自动携带 `Accept-Encoding: gzip` 协商响应压缩 |
 | `ateng.cloud.feign.compression.min-request-size` | `DataSize` | `2KB` | 触发出站请求 GZIP 压缩的最小请求体字节阈值 |
-| `ateng.cloud.feign.compression.mime-types` | `List<String>` | `["text/xml", "application/xml", "application/json"]` | 允许执行请求体 GZIP 压缩的 `Content-Type` 媒体类型清单 |
-| `ateng.cloud.feign.clients.<name>.connect-timeout` | `Duration` | `null` | 单客户端独立建连超时（`<name>` 按 `contextId` 优先匹配，未配平滑回退全局基线） |
-| `ateng.cloud.feign.clients.<name>.read-timeout` | `Duration` | `null` | 单客户端独立读取超时（`socket-timeout` 为等价 YAML 别名属性） |
-| `ateng.cloud.feign.clients.<name>.socket-timeout` | `Duration` | `null` | 单客户端独立读取超时别名属性，等价映射至 `read-timeout` |
-| `ateng.cloud.feign.clients.<name>.adaptive-unwrap` | `Boolean` | `null` | 单客户端独立自适应解包覆盖开关（未配按白名单与全局配置判定） |
-| `ateng.cloud.feign.clients.<name>.logger-level` | `feign.Logger.Level` | `null` | 单客户端独立日志打印级别覆盖 |
-| `ateng.cloud.feign.clients.<name>.max-response-size` | `DataSize` | `null` | 单客户端独立响应载荷硬防爆上限（覆盖全局 `payload.max-response-size`） |
-| `ateng.cloud.feign.clients.<name>.slow-call-threshold` | `Duration` | `null` | 单客户端独立慢调用阈值（设为 `0` 或负数可单独关闭该客户端慢调用告警） |
-| `ateng.cloud.feign.clients.<name>.retry.enabled` | `boolean` | `true` | 单客户端独立弹性重试开关 |
-| `ateng.cloud.feign.clients.<name>.retry.period` | `Duration` | `100ms` | 单客户端独立初始重试退避基准间隔 |
-| `ateng.cloud.feign.clients.<name>.retry.max-period` | `Duration` | `1s` | 单客户端独立最大重试退避间隔 |
-| `ateng.cloud.feign.clients.<name>.retry.max-attempts` | `int` | `2` | 单客户端独立最大尝试总次数 |
+| `ateng.cloud.feign.compression.mime-types` | `List<String>` | `["text/xml", "application/xml", "application/json"]` | 允许执行请求体 GZIP 压缩的精确 `Content-Type` 媒体类型清单（支持 `type/*` 通配） |
+| `ateng.cloud.feign.logging.max-body-length` | `DataSize` | `4KB` | `DEBUG + FULL` 模式下单条文本请求/响应体日志输出截断上限 |
+| `ateng.cloud.feign.logging.sensitive-headers` | `List<String>` | `[]` | 增量追加的自定义敏感脱敏标头清单（与内置集合合并，忽略大小写） |
+| `ateng.cloud.feign.logging.mask-query-params` | `boolean` | `true` | 是否自动对日志 URL 中的敏感查询参数（如 `token`/`api_key`/`password`/`sign`）掩码脱敏 |
+| `ateng.cloud.feign.logging.mask-body-fields` | `boolean` | `true` | 是否对文本 JSON 请求/响应体日志中的敏感字段执行轻量正则脱敏 |
+| `ateng.cloud.feign.logging.sensitive-body-fields` | `List<String>` | `["password", "passwd", "pwd", "secret", "appSecret", "clientSecret", "token", "accessToken", "refreshToken", "sameToken", "idCard", "mobile", "phone"]` | JSON 日志体敏感字段名称清单 |
+| `ateng.cloud.feign.codec.format-temporal` | `boolean` | `true` | 是否为 `@RequestParam`/`@PathVariable`/`@SpringQueryMap` 自动格式化 `LocalDateTime`/`LocalDate`/`LocalTime` |
+| `ateng.cloud.feign.codec.date-time-pattern` | `String` | `"yyyy-MM-dd HH:mm:ss"` | `LocalDateTime` 传输格式模板 |
+| `ateng.cloud.feign.codec.date-pattern` | `String` | `"yyyy-MM-dd"` | `LocalDate` 传输格式模板 |
+| `ateng.cloud.feign.codec.time-pattern` | `String` | `"HH:mm:ss"` | `LocalTime` 传输格式模板 |
+| `ateng.cloud.feign.codec.format-base-enum` | `boolean` | `true` | 是否自动提取 `IBaseEnum#getCode()` 作为请求参数值传递 |
+| `ateng.cloud.feign.clients.<name>.connect-timeout` | `Duration` | `null` | 单客户端独立建连超时（`<name>` 优先匹配运行期解析的 `contextId`，回退服务 `name`） |
+| `ateng.cloud.feign.clients.<name>.read-timeout` | `Duration` | `null` | 单客户端独立读取超时（`socket-timeout` 为等价别名） |
+| `ateng.cloud.feign.clients.<name>.socket-timeout` | `Duration` | `null` | 单客户端独立读取超时等价别名 |
+| `ateng.cloud.feign.clients.<name>.adaptive-unwrap` | `Boolean` | `null` | 单客户端独立自适应解包覆盖开关 |
+| `ateng.cloud.feign.clients.<name>.logger-level` | `feign.Logger.Level` | `null` | 单客户端独立日志级别覆盖 |
+| `ateng.cloud.feign.clients.<name>.max-response-size` | `DataSize` | `null` | 单客户端独立响应载荷硬防爆上限 |
+| `ateng.cloud.feign.clients.<name>.slow-call-threshold` | `Duration` | `null` | 单客户端独立慢调用阈值（设为 `0s` 或负数关闭） |
+| `ateng.cloud.feign.clients.<name>.follow-redirects` | `Boolean` | `null` | 单客户端独立 3xx 重定向跟随开关覆盖 |
+| `ateng.cloud.feign.clients.<name>.propagate-context` | `Boolean` | `null` | 单客户端独立内部上下文透传开关（设为 `false` 时默认联动禁止 `Same-Token` 外泄） |
+| `ateng.cloud.feign.clients.<name>.propagate-same-token` | `Boolean` | `null` | 单客户端独立 `Same-Token` 凭据透传开关（调用第三方 API 建议显式设 `false`） |
+| `ateng.cloud.feign.clients.<name>.request-compression` | `Boolean` | `null` | 单客户端独立出站请求体 GZIP 压缩开关覆盖 |
+| `ateng.cloud.feign.clients.<name>.retry.*` | `AtengFeignRetryProperties` | 继承全局 | 单客户端独立弹性重试开关、`period`、`max-period` 与 `max-attempts` |
 
 ---
 
 ### 0.3 上下文透传与零信任防穿透标头矩阵
 
-| 标头名称 (Header) | 常量标识 (`FeignHeaderConstants`) | MDC 兼容键 / 宿主载体 | 双向流转与安全治理策略 |
+| 标头名称 (Header) | 常量标识 (`FeignHeaderConstants`) | 宿主载体 / MDC 键 | 双向流转与安全治理策略 |
 | :--- | :--- | :--- | :--- |
-| `x-trace-id` | `TRACE_ID` (`MessageHeaderConstants.TRACE_ID`) | `MDC` (`traceId`、`x-trace-id`) | 出站同步写入，入站还原至双键并随 `finally` 快照无损恢复 |
-| `x-user-id` | `USER_ID` (`MessageHeaderConstants.USER_ID`) | `UserContextHolder` | 出站提取并清洗 `"null"`，入站绑定登录态，出口精确恢复前态 |
-| `x-tenant-id` | `TENANT_ID` (`MessageHeaderConstants.TENANT_ID`) | `TenantContextHolder` | 多租户隔离标识透传，与核心 `TenantSnapshot` 协同恢复 |
-| `x-ignore-tenant` | `IGNORE_TENANT` (`MessageHeaderConstants.IGNORE_TENANT`) | `TenantContextHolder` | 仅当 `isIgnoreTenant()==true` 时显式写入 `"true"`，杜绝污染 |
-| `X-Traffic-Tag` | `TRAFFIC_TAG` | `TrafficContextHolder` / `MDC` (`trafficTag`、`traffic-tag`) | 无 `ateng-cloud-traffic` 时平滑降级 MDC；若有前置过滤器则尊从其安全裁决 |
-| `X-Traffic-Lane` | `TRAFFIC_LANE` | `TrafficContextHolder` / `MDC` (`trafficLane`) | 灰度全链路泳道标识随 `tag` 协同穿透与还原 |
-| `X-Traffic-Rule` | `TRAFFIC_RULE` | `TrafficContextHolder` / `MDC` (`trafficRule`) | 动态流量规则命中追踪元数据对称透传 |
+| `x-trace-id` / `traceparent` | `TRACE_ID` / `W3C_TRACEPARENT` | `MDC` (`traceId`、`x-trace-id`) | 入站严格对齐 `TraceFilter` 校验（<=64 字符、`[a-zA-Z0-9\-_.:]`），非法值丢弃绝不覆写前置安全链路号，缺失时回退提取 W3C `traceparent` |
+| `x-user-id` | `USER_ID` | `UserContextHolder` | 出站清洗脏值；入站基于 `capturePrevious()` / `restore(UserSnapshot)` 还原与清理，完整保护外层 `runWithUser(...)` RunAs 栈 |
+| `x-tenant-id` | `TENANT_ID` | `TenantContextHolder` | 入站严格校验格式（`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`、禁 `..`/尾点/控制符）与多值冲突，违规直接 Fail-Fast 返回 HTTP 400 |
+| `x-ignore-tenant` | `IGNORE_TENANT` | `TenantContextHolder` | 仅当 `isIgnoreTenant()==true` 时出站；入站遵循三态 `allow-inbound-ignore-tenant` Fail-Closed 策略防横向越权 |
+| `X-Traffic-Tag`（动态对齐） | `TRAFFIC_TAG` | `TrafficContextHolder` / `MDC` | 动态对齐 `ateng.cloud.traffic.header-name`、`enabled`、`lane-continuity`；尊从前置 `TrafficContextFilter` 剥离裁决 |
+| `X-Traffic-Lane` / `X-Traffic-Rule` | `TRAFFIC_LANE` / `TRAFFIC_RULE` | `TrafficContextHolder` / `MDC` | 随灰度标签协同透传与无损快照还原 |
 | `TX_XID` | `TX_XID` | Seata `RootContext` / `MDC` (`xid`) | 兼容 `org.apache.seata` 与 `io.seata`，仅解绑本次入站新绑定的事务 XID |
-| `Same-Token` / `SA-SAME-TOKEN` | `SAME_TOKEN` / `SA_SAME_TOKEN` | `SameTokenProvider` | 出站对称注入双标头并在日志（含 `same_token`）中强制星号掩码 (`******`)；入站兼容别名验真 |
+| `Accept-Language` | `ACCEPT_LANGUAGE` | Spring `LocaleContextHolder` | 出站按 BCP-47 编码，入站兼容 RFC 4647 权重列表还原并在 `finally` 恢复原语种 |
+| `X-Origin-Service` | `ORIGIN_SERVICE` | `spring.application.name` | 自动标识直接上游调用服务名，无缝联动 Sentinel `AtengRequestOriginParser` 授权与来源限流 |
+| `Same-Token` / `SA-SAME-TOKEN` / `SAME_TOKEN` | `SAME_TOKEN` / `SA_SAME_TOKEN` / `SAME_TOKEN_UPPER` | `SameTokenProvider` | 仅向受信任内网客户端注入（外部客户端可单控屏蔽）；入站三标头兼容验真、防路径穿越与 Fail-Closed 401 |
+| 白名单自定义业务头 | `context.passthrough-headers` | `HttpServletRequest` | 仅转发白名单显式声明的业务标头；硬黑名单屏蔽 `Host`/`Connection`/`Transfer-Encoding`/`Content-Length` 等 Hop-by-Hop 传输头 |
+
+---
+
+### 0.4 Micrometer 指标与运维诊断端点矩阵
+
+| 指标 / 端点名称 | 类型 | 低基数标签 (Tags) | 监控告警语义 |
+| :--- | :--- | :--- | :--- |
+| `ateng.feign.hc5.pool.leased` | Gauge | 无 | HC5 连接池当前租用中的活跃物理连接数 |
+| `ateng.feign.hc5.pool.available` | Gauge | 无 | HC5 连接池当前空闲可复用连接数 |
+| `ateng.feign.hc5.pool.pending` | Gauge | 无 | 排队等待获取连接的请求数（非零持续上升为连接池耗尽黄金预警） |
+| `ateng.feign.hc5.pool.max` | Gauge | 无 | 连接池最大连接上限（`STRICT` 为全局上限，`LAX` 为已激活路由容量之和） |
+| `ateng.feign.slow.calls.total` | Counter | `client`, `method`, `outcome` (`success`/`error`/`io_error`) | 超过 `slow-call-threshold` 的慢调用次数（脱离 `logger-level` 限制） |
+| `ateng.feign.retries.total` | Counter | `client`, `method`, `outcome` (`scheduled`/`exhausted`) | 建连弹性重试触发与耗尽次数 |
+| `ateng.feign.unwrap.errors.total` | Counter | `client`, `code` | 自适应解包捕获的非 200 业务异常与 HTTP 错误转译次数 |
+| `ateng.feign.payload.guard.rejected.total` | Counter | `client`, `stage` (`content_length`/`stream_body`/`error_truncated`/`logger_skipped`) | 载荷防爆熔断、错误体有界截断与 `DEBUG+FULL` 防爆跳过次数 |
+| `ateng.feign.same_token.rejected.total` | Counter | `reason` (`missing`/`no_provider`/`invalid`/`provider_error`) | 服务端入站零信任 `Same-Token` 校验拒绝次数 |
+| `GET /actuator/feignClients` | Actuator 只读端点 | 无 | 一键自省全局治理配置、HC5 连接池总/分路由水位、治理计数快照、预热明细与全部已注册客户端有效合并配置（URL 账号密码与查询串全脱敏） |
 
 ---
 
@@ -123,132 +170,105 @@
 ```
 
 > [!TIP]
-> 本模块内置完整的 Servlet 与 WebFlux 条件守卫及无编译强依赖桥梁（`Sa-Token`、`Seata`、`ateng-cloud-traffic` 均按需动态激活），标准微服务工程直接引入即可开箱使用。
+> 本模块内置完整的 Servlet 条件守卫、零编译强依赖反射桥梁（`Sa-Token`、`Seata`、`ateng-cloud-traffic`）与可选 Actuator 端点守卫；与 `ateng-cloud-nacos` + `spring-cloud-starter-loadbalancer` 协同即可零样板代码完成服务发现态声明式 RPC 调用。
 
 ---
 
 ## 2. 核心架构与微服务调用拓扑
 
-面对跨进程网络瞬态抖动、慢下游重试放大雪崩、线程复用导致上下文污染、恶意超大报文击穿堆内存以及内网横向越权调用等典型分布式故障，`ateng-cloud-feign` 构建了五层垂直正交防线：
+面对跨进程瞬态建连抖动、HC5 隐式重试破坏写幂等、302 重定向与外部客户端泄露 `Same-Token`、线程复用污染上下文、大报文与 `DEBUG+FULL` 日志击穿 JVM 堆内存等生产深水区难题，`ateng-cloud-feign` 构建了六层垂直正交防线：
 
 ```mermaid
 flowchart TD
-    Caller["调用方业务 (Service / Controller)"] --> Preheat["启动期预热 (AtengFeignPreheatListener)"]
-    Caller --> OutInterceptor["出站上下文注入 (FeignContextPropagationInterceptor)"]
-    OutInterceptor --> GzipOut["请求体压缩 (AtengFeignContentGzipEncodingInterceptor)"]
-    GzipOut --> HC5Pool["HC5 连接池与 contextId 隔离 (HttpClientConnectionManager)"]
+    Caller["调用方业务 (Service / Controller)"] --> Preheat["启动期预热与占位符登记 (AtengFeignPreheatListener & FeignTargetSupport)"]
+    Caller --> OutInterceptor["出站上下文与外部客户端隔离 (FeignContextPropagationInterceptor)"]
+    OutInterceptor --> GzipOut["末位请求体压缩 (AtengFeignContentGzipEncodingInterceptor)"]
+    GzipOut --> SlowCap["传输层独立慢调用探测 (AtengFeignMetricsCapability)"]
+    SlowCap --> HC5Pool["HC5 5.3 无锁连接池 / 禁自动重试 / 禁重定向 (HttpClientConnectionManager)"]
 
-    subgraph ResilienceLayer ["重试纪律与代理异常治理"]
-        HC5Pool --> ConnectCheck{"TCP 建连握手失败 ?"}
-        ConnectCheck -- "是 (GET/HEAD 建连超时)" --> FullJitter["带保底 Full Jitter 弹性重试"]
-        ConnectCheck -- "否 (POST 写或 GET 读超时)" --> NoRetry["严格零重试阻断雪崩"]
-        FullJitter --> ProxyGuard["代理异常治理 (AtengFeignInvocationHandlerFactory)"]
-        NoRetry --> ProxyGuard
-        ProxyGuard --> ErrorDecoder["Http 状态因果解码 (AtengFeignErrorDecoder)"]
+    subgraph ResilienceLayer ["双层防雪崩重试与前置剥壳治理"]
+        HC5Pool --> ConnectCheck{"GET/HEAD TCP 建连握手失败 ?"}
+        ConnectCheck -- "是 (ConnectTimeout/Connect/NoRouteToHost)" --> FullJitter["带保底 Full Jitter 弹性重试"]
+        ConnectCheck -- "否 (写请求或任何读超时)" --> NoRetry["严格零重试阻断雪崩"]
+        FullJitter --> RespInter["前置响应剥壳 (AtengFeignResponseInterceptor)"]
+        NoRetry --> RespInter
+        RespInter --> ErrorDecoder["有界截断错误解码 (AtengFeignErrorDecoder)"]
     end
 
-    HC5Pool --> PeerHttp["HTTP 通信到达对端微服务"]
+    HC5Pool --> PeerHttp["HTTP / LoadBalancer 路由至对端微服务"]
 
-    subgraph InboundLayer ["服务端入站对称防御 (FeignContextWebFilter)"]
+    subgraph InboundLayer ["服务端入站零信任防卫 (FeignContextWebFilter)"]
         PeerHttp --> SameTokenCheck{"check-same-token=true ?"}
-        SameTokenCheck -- "未放行且凭据无效" --> Reject401["Fail-Closed 拒绝返回 401"]
-        SameTokenCheck -- "校验通过或放行" --> RestoreCtx["还原四维上下文 / 灰度 / Seata XID"]
-        RestoreCtx --> BizExec["执行对端控制器 (finally 恢复前态快照)"]
+        SameTokenCheck -- "未放行且三标头无效" --> Reject401["Fail-Closed 401 + 拒绝指标"]
+        SameTokenCheck -- "通过或白名单放行" --> Hygiene["TraceId/TenantId 强检与三态 IgnoreTenant"]
+        Hygiene -- "TenantId 非法或冲突" --> Reject400["Fail-Fast HTTP 400"]
+        Hygiene -- "校验通过" --> RestoreCtx["还原四维 / RunAs / 语种 / 灰度 / XID"]
+        RestoreCtx --> BizExec["执行对端控制器 (finally 无损恢复快照)"]
     end
 
-    BizExec --> RespDecode["客户端响应治理与可观测 (AtengFeignDecoder & AtengFeignLogger)"]
-
-    subgraph DecodeAndObserve ["有界解码、双模剥壳与慢调用审计"]
-        RespDecode --> SlowWarn{"耗时 >= slow-call-threshold ?"}
-        SlowWarn -- "是" --> LogWarn["无视 DEBUG 直接输出 WARN 慢调用告警"]
-        RespDecode --> StreamBypass{"返回流 / 二进制类型 ?"}
-        StreamBypass -- "是" --> RawStream["零解析无损透传字节流"]
-        StreamBypass -- "否" --> BoundedGzip["Content-Length 与有界 GZIP 读取防爆"]
-        BoundedGzip --> UnwrapCheck{"满足 @AdaptiveUnwrap 且非 Result ?"}
-        UnwrapCheck -- "是" --> CodeCheck{"code == 200 且非基本类型 null ?"}
-        CodeCheck -- "是" --> ReturnPojo["剥壳返回强类型实体 T"]
-        CodeCheck -- "否" --> ThrowBiz["抛出受管 BusinessException"]
-    end
+    BizExec --> LoggerGuard["安全脱敏与 DEBUG+FULL 防爆日志 (AtengFeignLogger)"]
+    LoggerGuard --> DecodeAndObserve["流式透传 / GZIP+Deflate 有界防爆 / 严格信封双模剥壳 (AtengFeignDecoder)"]
+    DecodeAndObserve --> Metrics["Micrometer 池水位与 /actuator/feignClients 诊断 (FeignMetricsManager)"]
 ```
 
 ---
 
-## 3. 声明式远程调用与自适应契约解包
+## 3. 声明式远程调用、服务发现与严格信封自适应解包
 
-### 3.1 极简起步与双模声明式剥壳
+### 3.1 服务发现态客户端与双模声明式剥壳
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
 ```yaml
+spring:
+  cloud:
+    loadbalancer:
+      retry:
+        enabled: false # 关闭 LoadBalancer 叠加重试，由 AtengFeignRetryer 统一执行防雪崩纪律
+
 ateng:
   cloud:
     feign:
       enabled: true
       adaptive-unwrap:
-        enabled: true # 全局开启 Result<T> 双模自适应契约剥壳（默认 true）
+        enabled: true              # 全局开启 Result<T> 双模自适应契约剥壳（默认 true）
+        strict-envelope-match: true # 启用严格信封识别，防误杀第三方含数字 code 裸 DTO（默认 true）
 ```
 
-**② 真实 Sample 场景 Java 代码（摘自 `sample-cloud-feign`）**：
+**② 真实 Sample 场景 Java 代码（摘自 `sample-cloud-feign` `DiscoveryProductFeignClient` & `ProductFeignClient`）**：
 
 ```java
-package io.github.atengk.cloud.sample.feign.client;
+// 1. 服务发现态 FeignClient（无硬编码 URL，直连 Nacos Discovery + LoadBalancer）
+@FeignClient(name = "sample-cloud-feign", contextId = "discoveryProductFeignClient")
+public interface DiscoveryProductFeignClient {
 
-import io.github.atengk.boot.core.model.Result;
-import io.github.atengk.cloud.sample.feign.model.ProductDetailVO;
-import org.springframework.cloud.openfeign.FeignClient;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PathVariable;
-
-@FeignClient(name = "product-client", url = "http://localhost:${test.server.port:8080}")
-public interface ProductFeignClient {
-
-    /**
-     * 1. 自动剥壳：对端返回 Result<ProductDetailVO>，调用方直接声明业务对象
-     */
     @GetMapping("/sample/cloud/feign/remote/product/{id}")
     ProductDetailVO getProductById(@PathVariable("id") Long id);
 
-    /**
-     * 2. 原生透传：接口显式声明返回 Result<ProductDetailVO> 时原样透传外壳
-     */
+    @GetMapping("/sample/cloud/feign/remote/tolerance/echo-governance-context")
+    Map<String, String> echoGovernanceContext();
+}
+
+// 2. 直连/同源双模对照：业务实体自动剥壳 vs Result<T> 原样透传
+@FeignClient(name = "product-client", url = "http://localhost:${test.server.port:8080}")
+public interface ProductFeignClient {
+
+    @GetMapping("/sample/cloud/feign/remote/product/{id}")
+    ProductDetailVO getProductById(@PathVariable("id") Long id);
+
     @GetMapping("/sample/cloud/feign/remote/product/raw/{id}")
     Result<ProductDetailVO> getRawProductById(@PathVariable("id") Long id);
 }
 ```
 
-消费者接入层调用示例（摘自 `FeignOrderConsumerController`）：
+**③ 机制原理解析与严格信封防误杀**：
 
-```java
-@RestController
-@RequestMapping("/sample/cloud/feign/order")
-public class FeignOrderConsumerController {
-
-    private final ProductFeignClient productFeignClient;
-
-    @GetMapping({"/product/{id}", "/product/unwrap/{id}"})
-    public Result<ProductDetailVO> getProductById(@PathVariable("id") Long id) {
-        // Feign 接口已自动剥壳返回强类型业务实体，控制器显式包装 Result<T> 对外输出
-        ProductDetailVO product = productFeignClient.getProductById(id);
-        return Result.success(product);
-    }
-
-    @GetMapping("/product/raw/{id}")
-    public Result<ProductDetailVO> getRawProductById(@PathVariable("id") Long id) {
-        return productFeignClient.getRawProductById(id);
-    }
-}
-```
-
-**③ 机制原理解析与容灾防御边界**：
-
-- **双模判定与零样本代码**：当目标方法返回类型不为 `Result`、流式类型及二进制类型，且解包开关启用时，`AtengFeignDecoder` 解析响应 JSON 判断是否包含数值型 `code` 字段；符合规范时校验 `code == 200` 并直接反序列化 `data` 返回业务对象，不符（非标第三方裸 JSON）时平滑降级直接反序列化为声明类型。
-- **失败即时转译**：若远端 HTTP 200 响应体中 `code != 200`（如库存不足 `5001`），解码器立即抛出 `BusinessException(code, msg)`，并由 `AtengFeignInvocationHandlerFactory` 剥离 Feign 原生 `DecodeException` 包装直接向上透传真实业务异常。
+- **严格信封识别（`strict-envelope-match=true`）**：`FeignResultSupport.isResultObject` 要求 JSON 对象同时满足：① 含有数值型 `code`；② 至少包含一个伴随信封键（`msg`/`message`/`data`/`success`/`timestamp`/`traceId`）；③ 所有顶层字段均落入标准信封允许集合（可通过 `extra-envelope-fields` 扩展）。因此第三方接口返回的 `{"code": 110101, "name": "北京市东城区"}` 绝不会被误判为失败 `Result` 抛出异常，直接平滑反序列化为 `RegionCodeVO`。
+- **业务失败前置剥壳**：若远端 `Result` 返回 `code != 200`，解码器立即计入 `ateng.feign.unwrap.errors.total` 并抛出携带远端 `traceId` 的 `BusinessException`；`AtengFeignResponseInterceptor` 在进入 `SentinelInvocationHandler` 或自定义 `FallbackFactory` 前即剥除 Feign 原生 `DecodeException` 外壳。
 
 ---
 
-### 3.2 白名单、`clients.<name>` 与 `@AdaptiveUnwrap` 精确控制
-
-对接非标第三方 API 或需在特定客户端/方法粒度禁用解包时，支持多维度优先级覆写：
+### 3.2 `Optional<T>`、`ResponseEntity<T>`、`dismiss404` 与精准豁免优先级
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
@@ -258,127 +278,109 @@ ateng:
     feign:
       adaptive-unwrap:
         enabled: true
+        strict-envelope-match: true
         exclude-clients:
-          - excluded-client # 该客户端默认豁免自适应剥壳
+          - excluded-client
       clients:
-        legacy-client:
-          adaptive-unwrap: false # 单 Client 细粒度开关覆盖全局规则
+        external-partner-client:
+          propagate-same-token: false # 外部合作伙伴接口严禁携带内网 Same-Token
 ```
 
-**② 真实 Sample 场景 Java 代码（摘自 `sample-cloud-feign`）**：
+**② 真实 Sample 场景 Java 代码（摘自 `ExternalPartnerFeignClient` & `FeignGovernanceController`）**：
 
 ```java
-// 1. 客户端名称命中 exclude-clients 白名单，自动豁免剥壳直接反序列化裸 JSON
-@FeignClient(name = "excluded-client", url = "http://localhost:${test.server.port:8080}")
-public interface ExcludedProductFeignClient {
+@FeignClient(
+        name = "external-partner-client",
+        url = "http://localhost:${test.server.port:8080}",
+        dismiss404 = true
+)
+public interface ExternalPartnerFeignClient {
 
-    @GetMapping("/sample/cloud/feign/remote/product/third-party/{id}")
-    ProductDetailVO getThirdPartyProduct(@PathVariable("id") Long id);
-}
+    // 1. 第三方含数字 code 裸 DTO：严格信封自动识别为非 Result 原样反序列化
+    @GetMapping("/sample/cloud/feign/remote/product/external/region/{code}")
+    RegionCodeVO getRegionCode(@PathVariable("code") Integer code);
 
-// 2. 类级标注 @AdaptiveUnwrap(false)：整接口禁用剥壳
-@FeignClient(name = "class-level-excluded-product-client", url = "http://localhost:${test.server.port:8080}")
-@AdaptiveUnwrap(false)
-public interface ClassLevelExcludedProductFeignClient {
+    // 2. Optional<T> + dismiss404=true：404 或 data=null 安全返回 Optional.empty()，非 200 仍抛 BusinessException
+    @GetMapping("/sample/cloud/feign/remote/product/external/optional/{id}")
+    Optional<ProductDetailVO> findOptionalProduct(@PathVariable("id") Long id);
 
-    @GetMapping("/sample/cloud/feign/remote/product/third-party/{id}")
-    ProductDetailVO getThirdPartyProduct(@PathVariable("id") Long id);
-}
-
-// 3. 虽命中 exclude-clients 白名单，但类级标注 @AdaptiveUnwrap(true) 强制恢复剥壳
-@FeignClient(name = "excluded-client", contextId = "forcedAdaptiveProductFeignClient",
-        url = "http://localhost:${test.server.port:8080}")
-@AdaptiveUnwrap(true)
-public interface ForcedAdaptiveProductFeignClient {
-
-    @GetMapping("/sample/cloud/feign/remote/product/{id}")
-    ProductDetailVO getProductById(@PathVariable("id") Long id);
+    // 3. ResponseEntity<T>：剥离 Result 外壳同时完整保留 HTTP 201 状态码与 X-Provider-Version 响应头
+    @GetMapping("/sample/cloud/feign/remote/product/external/entity/{id}")
+    ResponseEntity<ProductDetailVO> getProductEntity(@PathVariable("id") Long id);
 }
 ```
-
-同时支持直接在接口单个方法上标注 `@AdaptiveUnwrap(false)`（见 `ProductFeignClient#getThirdPartyProduct`）。
 
 **③ 机制原理解析与优先级顺序**：
 
-解包控制遵循严格降序覆盖逻辑，支持多 `FeignClient` 通过 `contextId` 互不干扰：
-
-1. 方法级 `@AdaptiveUnwrap(true/false)`（最高优先级）
-2. 接口类级 `@AdaptiveUnwrap(true/false)`
-3. 客户端级配置 `ateng.cloud.feign.clients.<candidate>.adaptive-unwrap`（按 `contextId` 优先、注解 `name` 回退顺序查找）
-4. 全局豁免列表 `ateng.cloud.feign.adaptive-unwrap.exclude-clients`
-5. 全局默认开关 `ateng.cloud.feign.adaptive-unwrap.enabled`
+- **`Optional<T>` / `ResponseEntity<T>` / `HttpEntity<T>` 一等公民支持**：`AtengFeignDecoder` 自动识别包装外层类型：`Optional<T>` 在 HTTP 204、404（`dismiss404=true`）或 `data==null` 时返回 `Optional.empty()` 杜绝 NPE；`ResponseEntity<T>` / `HttpEntity<T>` 剥壳重建并 100% 保留原始状态码与响应头，声明 `ResponseEntity<Result<T>>` 则原样透传。
+- **解包五级降序覆盖优先级**：方法级 `@AdaptiveUnwrap` > 类级 `@AdaptiveUnwrap` > `clients.<contextId/name>.adaptive-unwrap` > `adaptive-unwrap.exclude-clients` > `adaptive-unwrap.enabled`。
+- **原生基本类型 Null Fail-Fast 与 `void` 校验**：声明 `long`/`int`/`boolean` 等原生基本类型遇到 `data==null`、HTTP 204/404 或空体时立即 Fail-Fast 抛出 `BusinessException`；`decodeVoid()` 确保 `void` 方法遇非 200 同样抛错阻断。
 
 ---
 
-### 3.3 原生基本类型 Null Fail-Fast 防卫与 `void` 安全返回
+## 4. 统一参数格式化、流式透传与全双工压缩防爆
 
-**① 本节专属 YAML 配置 (`application.yml`)**：
-
-无需额外开关，跟随 `ateng.cloud.feign.enabled: true` 自动激活。
-
-**② 真实 Sample 场景 Java 代码（摘自 `ProductFeignClient` & `FeignOrderConsumerController`）**：
-
-```java
-// FeignClient 声明
-@GetMapping("/sample/cloud/feign/remote/product/null-data")
-long getPrimitiveNullData(); // 危险写法：远端 data==null 时触发前置 Fail-Fast 防护
-
-@GetMapping("/sample/cloud/feign/remote/product/null-data")
-Long getWrapperNullData();   // 推荐写法：包装类安全接收 null
-
-@PostMapping("/sample/cloud/feign/remote/product/void/success")
-void voidSuccess();          // 自动开启 decodeVoid()，校对 code==200
-```
-
-**③ 机制原理解析与容灾防御边界**：
-
-> [!WARNING]
-> 当对端接口返回 HTTP 204 无响应体或 `Result<T>` 中 `data == null` 时，若 Feign 接口方法声明返回 Java 原生基本类型（如 `long`、`int`、`boolean`、`double`），Java 代理返回值自动拆箱将触发难以定位的裸 `NullPointerException`。`AtengFeignDecoder` 在返回前置判定基本类型与 `null` 载荷并立即 Fail-Fast 抛出 `BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR, ...)`；生产契约建议一律声明为对象包装类（如 `Long`、`Integer`、`Boolean`）。
-
-同时 `AtengFeignAutoConfiguration` 默认启用 Feign `builder.decodeVoid()`，确保声明为 `void` 的 RPC 方法在远端返回 `code != 200` 时同样被拦截校验并抛出 `BusinessException`。
-
----
-
-## 4. 多格式传输、流式透传与全双工 GZIP 压缩
-
-### 4.1 GET 多入参 POJO 自动平铺 (`@SpringQueryMap`)
-
-**① 本节专属 YAML 配置 (`application.yml`)**：
-
-无需手动装配，Starter 内置注册 `@ConditionalOnMissingBean(QueryMapEncoder.class)` 生效 `BeanQueryMapEncoder`。
-
-**② 真实 Sample 场景 Java 代码（摘自 `ProductFeignClient`）**：
-
-```java
-@GetMapping("/sample/cloud/feign/remote/product/query")
-ProductQueryDTO queryProducts(@SpringQueryMap ProductQueryDTO query);
-```
-
-对应传输模型 `ProductQueryDTO` 包含 `keyword`、`category`、`minPrice`、`pageNum`、`pageSize` 字段。
-
-**③ 机制原理解析**：
-
-通过 OpenFeign `BeanQueryMapEncoder` 将 POJO 非空属性平铺为标准 URL Query String（如 `?keyword=手机&category=数码&pageNum=1&pageSize=10`），避免 GET 请求因误传请求体而被底层传输层改写为 POST 或发生缓存穿透问题。
-
----
-
-### 4.2 POST JSON 提交与 Multipart 表单混合上传
+### 4.1 `@SpringQueryMap`、`Pageable` 兼容与时间/`IBaseEnum` 统一格式化
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
 ```yaml
-spring:
-  servlet:
-    multipart:
-      max-file-size: 10MB
-      max-request-size: 10MB
+ateng:
+  cloud:
+    feign:
+      codec:
+        format-temporal: true
+        date-time-pattern: "yyyy-MM-dd HH:mm:ss"
+        date-pattern: "yyyy-MM-dd"
+        time-pattern: "HH:mm:ss"
+        format-base-enum: true # 自动提取 IBaseEnum#getCode() 序列化传输
+```
+
+**② 真实 Sample 场景 Java 代码（摘自 `ProductFeignClient` & `FeignGovernanceController`）**：
+
+```java
+// ProductSearchQueryDTO 内含 LocalDateTime startTime、LocalDate bizDate、ProductStatusEnum status (实现 IBaseEnum<Integer>)
+@GetMapping("/sample/cloud/feign/remote/product/codec-search")
+Map<String, String> searchWithTemporalAndEnum(
+        @SpringQueryMap ProductSearchQueryDTO query,
+        @RequestParam("statusParam") ProductStatusEnum statusParam,
+        @RequestParam("queryTime") LocalDateTime queryTime);
+```
+
+**③ 机制原理解析**：
+
+- **`Pageable` 零破坏兼容**：`AtengFeignQueryMapEncoder` 自动探测类路径是否存在 `org.springframework.data.domain.Pageable`——存在时内部委托 `PageableSpringQueryMapEncoder` 保留分页参数平铺，缺失时回退 `BeanQueryMapEncoder`，并在外层统一格式化 POJO 字段及集合/数组中的时间与 `IBaseEnum` 枚举。
+- **全参数路径一致**：配套 `AtengFeignFormatterRegistrar` 覆盖 `@RequestParam` 与 `@PathVariable`，消除 Feign 默认 `toString()` 导致 `LocalDateTime` 含 `T` 分隔符或枚举传输名称字符串引起的对端绑定失败。
+
+---
+
+### 4.2 Multipart 上传、二进制流透传与全双工 GZIP/Deflate 防爆压缩
+
+**① 本节专属 YAML 配置 (`application.yml`)**：
+
+```yaml
+ateng:
+  cloud:
+    feign:
+      compression:
+        request-enabled: false
+        response-enabled: false
+        min-request-size: 2KB
+        mime-types:
+          - text/xml
+          - application/xml
+          - application/json
+      clients:
+        batch-sync-client:
+          request-compression: true # 仅针对大报文批同步客户端启用请求体 GZIP 压缩
 ```
 
 **② 真实 Sample 场景 Java 代码（摘自 `ProductFeignClient`）**：
 
 ```java
-@PostMapping("/sample/cloud/feign/remote/product/create")
-Result<OrderDetailVO> createOrder(@RequestBody OrderCreateDTO dto);
+@GetMapping(value = "/sample/cloud/feign/remote/product/invoice/download",
+        produces = MediaType.APPLICATION_OCTET_STREAM_VALUE)
+byte[] downloadInvoice();
 
 @PostMapping(value = "/sample/cloud/feign/remote/product/attachment/upload",
         consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -388,118 +390,14 @@ Result<String> uploadAttachment(@RequestPart("file") MultipartFile file,
 
 **③ 机制原理解析**：
 
-Starter 基于 `SpringFormEncoder` 与统一 `HttpMessageConverters` 原生支持标准 JSON 报文及 `MultipartFile` 与普通表单字段混合传输，下游无需额外编写编解码配置类。
+- **双层流式豁免（`StreamPassthrough`）**：对 `byte[]`/`InputStream`/`File`/`Resource`/`feign.Response`（含 `ResponseEntity`/`HttpEntity` 嵌套），`AtengFeignLogger` 与 `AtengFeignDecoder` 双层前置豁免，零缓冲、零 JSON 解析无损透传；大文件传输仍遵循架构红线走 S3 预签名 URL 直传。
+- **末位精确请求压缩与全双工解压**：`AtengFeignContentGzipEncodingInterceptor` 实现 `Ordered.LOWEST_PRECEDENCE` 确保晚于签名等自定义拦截器执行，持有根 `AtengFeignProperties` 感知热更并执行精确 MIME 匹配（不会将 `application/json+custom` 误判为 `application/json`）；响应协商仅声明 `Accept-Encoding: gzip`，解码层通过 `FeignStreamCompressionSupport` 同时兼容 `gzip` 与 `deflate`（标准 zlib 与 raw RFC 1951），并在解压流外部严格计字节防压缩炸弹。
 
 ---
 
-### 4.3 响应式二进制流无损透传 (`StreamPassthrough`)
+## 5. 全链路双向上下文、零信任边界隔离与入站安全防卫
 
-**① 本节专属 YAML 配置 (`application.yml`)**：
-
-二进制流白名单默认放行，不受 `payload.max-response-size` 响应缓冲限制（防止对流式对象做整包缓存）。
-
-**② 真实 Sample 场景 Java 代码（摘自 `ProductFeignClient` & `FeignOrderConsumerController`）**：
-
-```java
-@GetMapping(value = "/sample/cloud/feign/remote/product/invoice/download",
-        produces = MediaType.APPLICATION_OCTET_STREAM_VALUE)
-byte[] downloadInvoice();
-```
-
-**③ 机制原理解析与架构红线**：
-
-- **流式豁免清单**：`AtengFeignDecoder` 前置识别声明返回 `byte[]`、`InputStream`、`File`、`Resource`、`feign.Response` 或嵌套上述类型的 `HttpEntity<T>` / `ResponseEntity<T>`，**零 JSON 解析直接委托底层透传原始字节流**。
-- **大文件架构红线**：严禁经微服务 RPC 内存中转超大文件；大文件下载与上传场景请统一接入对象存储 S3 预签名 URL 旁路直传方案。
-
----
-
-### 4.4 全双工 GZIP 请求压缩与响应透明解压
-
-**① 本节专属 YAML 配置 (`application.yml`)**：
-
-```yaml
-ateng:
-  cloud:
-    feign:
-      compression:
-        request-enabled: true
-        response-enabled: true
-        min-request-size: 2KB # 触发请求体压缩最小阈值（强类型 DataSize）
-        mime-types:
-          - text/xml
-          - application/xml
-          - application/json
-```
-
-**② 真实 Sample 场景 Java 代码（透明赋能 `ProductFeignClient`）**：
-
-```java
-// 业务接口保持纯 POJO 契约，启用 compression 后由拦截器与解码器自动完成压缩协商与解压
-@PostMapping("/sample/cloud/feign/remote/product/create")
-Result<OrderDetailVO> createOrder(@RequestBody OrderCreateDTO dto);
-```
-
-**③ 机制原理解析与解压炸弹防卫**：
-
-- **Magic Bytes 自适应识别**：即使对端响应存在漏标 `Content-Encoding` 或透明代理改写头情况，`AtengFeignDecoder` 通过 `PushbackInputStream` 前置嗅探 GZIP 魔数 `0x1F 0x8B` 并自动套用 `GZIPInputStream` 完成无损解压；同时若声明为 `Content-Encoding: br` 等非 GZIP 编码则保持原始流以免误解码。
-- **有界流防压炸弹**：解压流外部严格套用 `max-response-size` 字节计数器，一旦解压后真实字节超出防爆阈值立即中止读取并抛出异常，彻底防御 GZIP 压缩炸弹耗尽堆内存。
-
----
-
-## 5. 全链路双向上下文透传与零信任内网防穿透
-
-### 5.1 出站与入站双向对称还原（四维上下文、灰度泳道与 Seata XID）
-
-**① 本节专属 YAML 配置 (`application.yml`)**：
-
-```yaml
-ateng:
-  cloud:
-    feign:
-      context:
-        enabled: true          # 启用出站透传与入站治理总开关（默认 true）
-        inbound-enabled: true  # 开启服务端 Servlet 入站自动提取还原与清理（默认 true）
-        filter-order: -2147483548 # 默认 HIGHEST_PRECEDENCE + 100
-```
-
-**② 真实 Sample 场景 Java 代码（摘自 `OrderConsumerFeignTest` & `RemoteProductProviderController`）**：
-
-消费端设置线程上下文后直调 Feign 接口：
-
-```java
-MDC.put("traceId", "trace-e2e-order-10086");
-MDC.put("X-Traffic-Tag", "canary-v2");
-UserContextHolder.setUserId("user-buyer-007");
-TenantContextHolder.setTenantId("tenant-ecommerce-999");
-
-OrderCreateDTO createDTO = new OrderCreateDTO(100L, 3, "北京市海淀区中关村南大街1号", "请工作日派送");
-Result<OrderDetailVO> orderResult = productFeignClient.createOrder(createDTO);
-```
-
-提供端控制器无需手动解析 HTTP 请求头，直接透明读取由 `FeignContextWebFilter` 自动对称还原的上下文载体：
-
-```java
-@PostMapping("/create")
-public Result<OrderDetailVO> createOrder(HttpServletRequest request,
-                                         @RequestBody OrderCreateDTO dto) {
-    String traceId = MDC.get(FeignHeaderConstants.MDC_TRACE_ID);
-    String userId = UserContextHolder.getUserId();
-    String tenantId = TenantContextHolder.getTenantId();
-    FeignTrafficPropagationSupport.TrafficSnapshot trafficSnapshot = FeignTrafficPropagationSupport.getSnapshot();
-    String trafficTag = trafficSnapshot != null ? trafficSnapshot.tag() : MDC.get(FeignHeaderConstants.TRAFFIC_TAG);
-    // ... 构建订单响应并返回
-}
-```
-
-**③ 机制原理解析与并发防污染防线**：
-
-- **出站第一顺位注入**：`FeignContextPropagationInterceptor` 实现 `Ordered.HIGHEST_PRECEDENCE`，最先提取四维上下文、灰度三元组（`tag` / `laneName` / `matchedRule`）、Seata `XID` 及 `Same-Token` 并剔除 `"null"`、空白脏字面量，防止业务自定义拦截器读取上下文缺失。
-- **入站精准快照恢复 (`finally` 对称闭环)**：服务端 `FeignContextWebFilter` 在进入业务链路前捕获 `InboundSnapshot`（涵盖 `MDC`、`UserContextHolder`、`TenantContextHolder`、`TrafficContext` 实例与原始 `Seata` 绑定所有权），无论请求成功或抛出异常，均在 `finally` 块中按入站前快照精确恢复或清理，彻底根除容器线程池复用污染与误清外层既有全局事务 XID。
-- **零编译强依赖反射桥梁**：`FeignTrafficPropagationSupport` 与 `FeignSeataPropagationSupport` 基于 `ClassUtils` 探测按需桥接；类路径未引入 `ateng-cloud-traffic` 或 `Seata`（兼容 `org.apache.seata` 与 `io.seata`）时静默降级 MDC，绝不抛出 `NoClassDefFoundError`。且当前置 `TrafficContextFilter` 已执行安全裁决（例如剥离非法外网灰度标签）时，`FeignContextWebFilter` 严禁重新激活原始请求头。
-
----
-
-### 5.2 零信任 Same-Token 内网防穿透与 SPI 扩展
+### 5.1 双向对称上下文（四维、语种、调用源、灰度、事务与白名单头）
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
@@ -509,53 +407,105 @@ ateng:
     feign:
       context:
         enabled: true
-        check-same-token: true # 开启服务端入站 Same-Token 强校验（内网微服务生产建议开启）
+        inbound-enabled: true
+        propagate-locale: true
+        propagate-origin-service: true
+        passthrough-headers:
+          - X-Biz-Channel # 仅显式白名单业务头允许跨跳透传（Hop-by-Hop 传输头硬黑名单自动拦截）
+        exclude-clients:
+          - public-partner-api # 彻底禁止向第三方公网 API 注入任何内部上下文与 Same-Token
+      clients:
+        external-partner-client:
+          propagate-same-token: false # 细粒度屏蔽内网 Same-Token 外泄
+```
+
+**② 真实 Sample 场景 Java 代码（摘自 `DiscoveryAndHardeningFeignTest` & `RemoteToleranceProviderController`）**：
+
+```java
+// 消费端设置线程上下文后经由服务发现直调下游
+MDC.put("traceId", "trace-discovery-2026");
+MDC.put("X-Traffic-Tag", "canary-nacos");
+UserContextHolder.setUserId("user-discovery-01");
+TenantContextHolder.setTenantId("tenant-discovery-01");
+LocaleContextHolder.setLocale(Locale.SIMPLIFIED_CHINESE);
+
+Map<String, String> observed = discoveryProductFeignClient.echoGovernanceContext();
+// 下游由 FeignContextWebFilter 自动还原 MDC、UserContextHolder、TenantContextHolder、LocaleContextHolder、TrafficContextHolder
+```
+
+**③ 机制原理解析与安全边界**：
+
+- **受管标头作用域清洗**：`FeignContextPropagationInterceptor` 仅清洗受管上下文标头中的 `"null"` / 空白 / 控制字符脏值，绝不误删业务自定义头；严格按 `exclude-clients` 及单 Client `propagate-context` / `propagate-same-token` 隔离外部客户端（设置 `propagate-context: false` 时默认联动阻断 `Same-Token` 外泄）。
+- **跨模块动态对齐与无损恢复**：通过零强依赖反射桥梁动态读取 `ateng.cloud.traffic.{header-name,enabled,lane-continuity}`，与 `ateng-cloud-traffic` 保持 100% 语义一致；入站使用 `UserContextHolder.capturePrevious()` / `restore(UserSnapshot)` 保护外层 `runWithUser(...)` RunAs 栈，并对称解析 RFC 4647 权重 `Accept-Language` 至 `LocaleContextHolder`，出口 `finally` 块 100% 恢复前态快照。
+
+---
+
+### 5.2 零信任 `Same-Token` 与入站纵深校验（`TraceId` / `TenantId` / 三态 `IgnoreTenant`）
+
+**① 本节专属 YAML 配置 (`application.yml`)**：
+
+```yaml
+ateng:
+  cloud:
+    feign:
+      context:
+        enabled: true
+        check-same-token: true            # 内网微服务生产建议开启零信任强校验
+        allow-inbound-ignore-tenant: null # 默认 null（三态 Fail-Closed）：仅 Same-Token 验真通过才允许跳过租户隔离
         exclude-paths:
           - /actuator/**
           - /error
           - /favicon.ico
 ```
 
-**② 真实 Sample 场景 Java 代码（摘自 `ToleranceFeignTest`）**：
+**② 零信任凭据 SPI 扩展 Java 代码**：
 
-当引入 `sa-token` 时框架自动装配 `SaTokenSameTokenProvider`；未引入或需自定义鉴权体系时可注入自定义 `SameTokenProvider` Bean：
+引入 `sa-token` 时框架自动装配 `SaTokenSameTokenProvider`（对接 `SaSameUtil`）；若需接入自有网关签名/密钥托管体系，可声明自定义 `@Configuration` 覆盖 `SameTokenProvider` Bean：
 
 ```java
-@TestConfiguration
-static class TestContextConfig {
+@Configuration
+public class CustomSameTokenConfiguration {
+
     @Bean
-    public SameTokenProvider testSameTokenProvider() {
-        return () -> "satoken-secret-token-abcdef123456";
+    public SameTokenProvider customSameTokenProvider(
+            @Value("${security.internal.same-token:YOUR_INTERNAL_SAME_TOKEN}") String internalToken) {
+        return () -> internalToken;
     }
 }
 ```
 
-**③ 机制原理解析与安全边界**：
+**③ 机制原理解析**：
 
-- **Fail-Closed 零信任原则**：一旦开启 `check-same-token: true`，若入站请求未命中放行白名单，无论因为未携带 `Same-Token` / `SA-SAME-TOKEN`、未装配 `SameTokenProvider` 还是校验失败，一律立即返回 HTTP `401` 与规范 `Result` JSON，绝不静默放行穿透到业务层。
-- **防路径穿越白名单守卫**：`FeignContextWebFilter` 在匹配 `exclude-paths` 前执行双重解码与路径规范化拦截，若检测到 `%00`、`;` 分号矩阵参数、`..` 或反斜杠等畸形遍历特征，直接拒绝白名单豁免并要求强制验真。
-- **常量时间比对防侧信道**：`SameTokenProvider#isValidSameToken` 默认实现基于 `MessageDigest.isEqual` 常量时间比对，避免时序侧信道探测。
+- **三标头零信任 Fail-Closed**：入站兼容 `Same-Token` / `SA-SAME-TOKEN` / `SAME_TOKEN` 三标头及常量时间比对，内置路径穿越/分号矩阵绕过防卫，拒绝时立即返回 HTTP 401 并累加 `ateng.feign.same_token.rejected.total`。
+- **入站三道防卫线**：① `X-Trace-Id` 强制检验长度 `<= 64` 与白名单 `[a-zA-Z0-9\-_.:]`，非法值直接丢弃绝不覆盖前置 `TraceFilter` 链路号，缺失时回退提取 W3C `traceparent`；② `X-Tenant-Id` 检出非法字符、`..` 遍历、尾点或多值冲突时直接 Fail-Fast 返回 HTTP 400；③ `X-Ignore-Tenant: true` 默认 Fail-Closed，未通过 `Same-Token` 验真时静默忽略并打印 WARN 告警。
 
 ---
 
-## 6. 防雪崩重试纪律与单 Client 隔离
+## 6. 双层防雪崩重试纪律与单 Client 物理隔离
 
-### 6.1 非幂等写请求与读超时零重试铁律
+### 6.1 HC5 禁自动重试 + `AtengFeignRetryer` 防雪崩纪律
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
 ```yaml
+spring:
+  cloud:
+    loadbalancer:
+      retry:
+        enabled: false # 强烈建议关闭 LoadBalancer 叠加重试，避免与 Feign 形成双层重试放大
+
 ateng:
   cloud:
     feign:
       httpclient:
+        disable-automatic-retries: true # 关闭 HC5 内置 DefaultHttpRequestRetryStrategy（默认 true）
         connection-timeout: 2000ms
         socket-timeout: 5000ms
       retry:
         enabled: true
-        period: 100ms      # Starter 全局默认基准退避间隔
-        max-period: 1s     # Starter 全局默认最大退避上限
-        max-attempts: 2    # 最大尝试总次数（仅建连失败允许重试 1 次）
+        period: 100ms
+        max-period: 1s
+        max-attempts: 2
 ```
 
 **② 真实 Sample 场景 Java 代码（摘自 `OrderRemoteFeignClient` & `FeignToleranceController`）**：
@@ -565,83 +515,23 @@ ateng:
 public interface OrderRemoteFeignClient {
 
     @PostMapping("/sample/cloud/feign/remote/tolerance/post-timeout")
-    String postTimeout();
+    String postTimeout(); // POST 读超时严禁重试，对端实际调用严格为 1 次
 
     @GetMapping("/sample/cloud/feign/remote/tolerance/get-timeout")
-    String getTimeout();
+    String getTimeout();  // GET 读超时同样零重试防打崩慢服务
 }
 ```
 
-控制器验真执行次数严格为 `1`（摘自 `FeignToleranceController`）：
+**③ 机制原理解析与 Full Jitter 退避公式**：
 
-```java
-@PostMapping("/write-timeout")
-public Result<ToleranceResultVO> testWriteTimeout() {
-    remoteToleranceProviderController.reset();
-    long start = System.currentTimeMillis();
-    int attempts = 0;
-    String rootCause = null;
-    try {
-        orderRemoteFeignClient.postTimeout();
-    } catch (Exception ex) {
-        attempts = remoteToleranceProviderController.getPostCallCount();
-        rootCause = ex.getClass().getSimpleName();
-    }
-    return Result.success(new ToleranceResultVO(
-            "POST-Write-Timeout-Defense", attempts,
-            System.currentTimeMillis() - start, 504,
-            "非幂等写请求超时已安全熔断，对端实际仅被调用 " + attempts + " 次", rootCause));
-}
-```
+- **堵死传输层隐式重试漏洞**：Apache HttpClient 5 默认激活 `DefaultHttpRequestRetryStrategy`，会在 HTTP 429/503 时无视请求方法对 `POST`/`PUT`/`DELETE` 静默重试。Starter 默认调用 `builder.disableAutomaticRetries()` 彻底关闭该隐式行为；同时启动期检测 `spring-retry` 与 LoadBalancer 共存叠加风险并输出 `WARN` 提醒。
+- **精准建连重试与防呆**：仅对 `GET`/`HEAD` 且根因为建连失败（`ConnectTimeoutException` / `ConnectException` / `NoRouteToHostException`）执行带 `20ms` 封顶保底时间窗的 Full Jitter 随机抖动重试（非正数退避参数自动安全防呆），并计入 `ateng.feign.retries.total`：
 
-**③ 机制原理解析**：
-
-- **非幂等写绝对禁重试**：对于 `POST`、`PUT`、`PATCH`、`DELETE` 等写接口，无论因何种网络或超时失败，`AtengFeignRetryer` 均直接拒绝重试并向上抛出，严防扣款或入库操作重复执行导致资损。
-- **读超时绝不放大雪崩**：即便是只读 `GET` / `HEAD` 请求，一旦 TCP 已建立而服务端因高负载触发 `SocketTimeoutException` / `ResponseTimeout` / `NoHttpResponseException`，同样严禁自动重试，防止向已经濒临崩溃的慢实例追加多倍流量形成全链路雪崩。
+$$\text{upper} = \min(\text{period} \times 1.5^{\text{attempt} - 1}, \text{maxPeriod}), \quad \text{floor} = \min(\min(\text{period} / 2, 20), \text{upper}), \quad \text{interval} = \text{floor} + \text{nextLong}(\text{upper} - \text{floor} + 1)$$
 
 ---
 
-### 6.2 TCP 建连异常带保底下限的 Full Jitter 弹性重试
-
-**① 本节专属 YAML 配置 (`application.yml`)**：
-
-```yaml
-ateng:
-  cloud:
-    feign:
-      retry:
-        enabled: true
-        period: 100ms
-        max-period: 1s
-        max-attempts: 2
-```
-
-**② 真实 Sample 场景 Java 代码（摘自 `UnreachableFeignClient` & `ToleranceFeignTest`）**：
-
-```java
-@FeignClient(name = "unreachable-client", url = "http://127.0.0.1:${test.unreachable.port:59999}")
-public interface UnreachableFeignClient {
-
-    @GetMapping("/sample/cloud/feign/remote/tolerance/unreachable")
-    String getUnreachable();
-}
-```
-
-**③ 机制原理解析与退避算法公式**：
-
-当 `GET` / `HEAD` 请求在建立连接阶段触发 `ConnectTimeoutException` 或 `ConnectException`（说明请求尚未发往对端业务线程），`FeignErrorSupport.isConnectTimeoutCause` 精确前置识别（规避 Apache HttpClient 5 中 `ConnectTimeoutException extends SocketTimeoutException` 的继承混淆陷阱），触发带 `20ms` 封顶保底时间窗的 Full Jitter 随机抖动退避：
-
-$$\text{upper} = \min(\text{period} \times 1.5^{\text{attempt} - 1}, \text{maxPeriod})$$
-
-$$\text{floor} = \min(\min(\text{period} / 2, 20), \text{upper})$$
-
-$$\text{interval} = \text{floor} + \text{nextLong}(\text{upper} - \text{floor} + 1)$$
-
-下限 `floor` 消除高并发节点 0ms 紧自旋空耗 CPU，随机离散分布打散集群建连重连惊群脉冲。注：`sample-cloud-feign/src/main/resources/application.yml` 为加速自动化单测执行，局部将演示工程退避窗口覆盖为 `50ms` / `200ms`。
-
----
-
-### 6.3 基于 `contextId` 优先的 Client 级隔离与动态覆盖
+### 6.2 运行期占位符 `contextId` 注册表与单 Client 物理隔离
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
@@ -652,13 +542,18 @@ ateng:
       clients:
         isolated-timeout-client:
           connect-timeout: 300ms
-          read-timeout: 300ms # 等价别名 socket-timeout 同样支持
+          read-timeout: 300ms
         custom-retry-client:
           retry:
             enabled: true
             period: 20ms
             max-period: 80ms
-            max-attempts: 3 # 覆盖全局上限，允许重试 2 次共 3 次尝试
+            max-attempts: 3
+        slow-call-client:
+          slow-call-threshold: 100ms
+        external-partner-client:
+          propagate-same-token: false
+          follow-redirects: false
 ```
 
 **② 真实 Sample 场景 Java 代码（摘自 `IsolatedTimeoutFeignClient` & `CustomRetryFeignClient`）**：
@@ -666,29 +561,21 @@ ateng:
 ```java
 @FeignClient(name = "isolated-timeout-client", url = "http://localhost:${test.server.port:8080}")
 public interface IsolatedTimeoutFeignClient {
-
     @GetMapping("/sample/cloud/feign/remote/tolerance/slow")
-    String slow(); // 对端耗时 800ms，300ms 短超时隔离快速熔断保护主线程池
-}
-
-@FeignClient(name = "custom-retry-client", url = "http://localhost:${test.unreachable.port:59999}")
-public interface CustomRetryFeignClient {
-
-    @GetMapping("/sample/cloud/feign/remote/tolerance/unreachable")
-    String getUnreachable();
+    String slow(); // 300ms 短读超时隔离，快速熔断 800ms 慢下游
 }
 ```
 
 **③ 机制原理解析**：
 
-- **唯一身份不串扰 (`FeignTargetSupport`)**：当微服务中针对同一 `service-name` 定义多个接口并通过 `@FeignClient(name = "user-service", contextId = "userReadClient")` 拆分隔离时，Starter 各核心组件统一按 **`contextId` > `@FeignClient#value`/`name` > 运行时 `Target#name`** 顺序查找独立配置，杜绝配置串扰，且自动跳过未解析的 `${...}` 占位符。
-- **全维度独立覆写**：支持在 `clients.<name>` 下独立定制超时、弹性重试、自适应解包、日志级别、`max-response-size` 与 `slow-call-threshold`，未配置项平滑继承全局基线。
+- **彻底修复 `${...}` 占位符 `contextId` 失配**：`AtengFeignAutoConfiguration` 在 `FeignClientFactoryBean` 初始化同步阶段将 Spring 已完成占位符求值的 `contextId`、`name`、`url` 登记至 `FeignTargetSupport` 运行期注册表，确保解码、重试、日志、防爆、慢调用与外部客户端隔离在动态占位符场景下 100% 精准命中。
+- **尊重单 Client 局部 `@FeignClient(configuration = ...)` 定制**：`atengFeignBuilderCustomizer` 不再重复覆写根容器 `Capability` / `Retryer` / `QueryMapEncoder`，既消除 `MicrometerObservationCapability` 双重包装，又完整保留单客户端局部配置类优先级。
 
 ---
 
-## 7. 高并发连接池、分级载荷防爆与饥饿预热
+## 7. HC5 5.3 现代无锁连接池、分级载荷防爆与饥饿预热
 
-### 7.1 Apache HttpClient 5 连接池治理与失效连接主动驱逐
+### 7.1 Apache HttpClient 5.3 现代连接池、禁重定向防泄密与干净退让
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
@@ -698,31 +585,42 @@ ateng:
     feign:
       httpclient:
         enabled: true
+        pool-concurrency-policy: LAX # 默认 LAX 无全局锁高并发；需全局硬限流时切 STRICT
+        pool-reuse-policy: LIFO      # 热连接集中复用，冷连接自然淘汰
         max-connections: 200
         max-connections-per-route: 50
+        disable-automatic-retries: true
+        follow-redirects: false      # 默认禁 3xx 重定向防 Same-Token 跨跳外泄
+        default-keep-alive: 60s
         time-to-live: 900s
         max-idle-time: 60s
-        evict-idle-connections-interval: 60s
         evict-expired-connections: true
         connection-timeout: 2000ms
         connection-request-timeout: 3000ms
         socket-timeout: 5000ms
 ```
 
-**② 真实 Sample 场景 Java 代码（摘自 `ToleranceFeignTest`）**：
+**② 真实 Sample 场景 Java 代码（摘自 `FeignGovernanceController`）**：
 
 ```java
-// 未覆盖超时的默认客户端 product-client 平滑共享 HC5 全局连接池（2000ms 建连 / 5000ms 读超时）
-ProductDetailVO product = productFeignClient.getProductById(1L);
+@GetMapping("/tolerance/redirect-guard")
+public Result<ToleranceResultVO> testRedirectGuard() {
+    // 默认 follow-redirects=false 同时同步至 HC5 RequestConfig 与 FeignClientProperties，
+    // 遇 HTTP 302 立即中止跨跳并抛出包含排查指引的 BusinessException
+    orderRemoteFeignClient.getRedirect302();
+    // ...
+}
 ```
 
 **③ 机制原理解析**：
 
-- **半关连接零容忍 (Stale Socket Defense)**：`AtengFeignAutoConfiguration` 自动根据 `min(maxIdleTime, 5000ms)` 设定空闲后探活窗口 (`validateAfterInactivity`)，并通过 HC5 `evictIdleConnections` 与 `evictExpiredConnections` 主动驱逐已被下游负载均衡或 Nginx 单方面断开的 Keep-Alive 连接，根治 `Connection reset` 与 `NoHttpResponseException`。
+- **HC5 5.3 现代 API 与 `LAX` 并发语义**：采用非弃用的 `ConnectionConfig` 与 `SocketConfig`；默认 `PoolConcurrencyPolicy.LAX`（`LaxConnPool`）按路由无锁限流（其 `getMaxTotal()` 按驱动规范返回 `0`），需要严格全局总连接封顶时设为 `STRICT`；所有非法池参数在启动期即 Fail-Fast。
+- **双重同步堵死重定向旁路**：OpenFeign `ApacheHttp5Client` 每次执行都会用 `feign.Request.Options#isFollowRedirects()` 覆写 HC5 `RequestConfig`，Starter 同步将 `follow-redirects` 写入 `FeignClientProperties`（同时支持单 Client 覆盖），确保默认禁重定向 100% 落地。
+- **开关关闭零残留**：当 `ateng.cloud.feign.httpclient.enabled=false` 时，`FeignHttpClient5Configuration` 整组条件退让，100% 交还 Spring Cloud OpenFeign 原生连接池装配，同时保留默认 `logger-level` 与 `follow-redirects` 同步。
 
 ---
 
-### 7.2 响应载荷分级有界读取硬防爆熔断
+### 7.2 正常响应硬防爆（10MB）与错误体有界截断（1MB）
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
@@ -731,43 +629,30 @@ ateng:
   cloud:
     feign:
       payload:
-        max-response-size: 10MB # 全局响应载荷读取上限
+        max-response-size: 10MB   # 正常响应超限直接熔断抛出 413 PAYLOAD_TOO_LARGE
+        max-error-body-size: 1MB  # HTTP 4xx/5xx 错误体有界截断上限（保真实 HTTP 状态码且防 OOM）
       clients:
         report-query-client:
-          max-response-size: 20MB # 特定报表查询 Client 放宽防爆阈值为 20MB
+          max-response-size: 20MB
 ```
 
-**② 真实 Sample 场景 Java 代码（摘自 `OrderRemoteFeignClient` & `FeignToleranceController`）**：
+**② 真实 Sample 场景 Java 代码（摘自 `FeignGovernanceController` & `FeignToleranceController`）**：
 
 ```java
-@GetMapping("/payload-overflow")
-public Result<ToleranceResultVO> testPayloadOverflow() {
-    long start = System.currentTimeMillis();
-    int errorCode = 200;
-    String message = null;
-    String rootCause = null;
-    try {
-        // 对端返回 11MB 响应体，触碰 10MB 熔断边界
-        orderRemoteFeignClient.largePayload();
-    } catch (BusinessException ex) {
-        errorCode = ex.getCode();
-        message = ex.getMsg();
-        rootCause = ex.getClass().getSimpleName();
-    }
-    return Result.success(new ToleranceResultVO(
-            "Payload-Guard-10MB-Overflow", 1,
-            System.currentTimeMillis() - start, errorCode,
-            "超大报文被客户端防波堤拦截熔断: " + message, rootCause));
-}
+// 1. 正常响应超 10MB -> 触发 413 PAYLOAD_TOO_LARGE 熔断
+orderRemoteFeignClient.largePayload();
+
+// 2. HTTP 500 返回 256KB 超大堆栈 -> 按 max-error-body-size 有界截断，保留真实 500 状态码且不触发 413 掩盖或 OOM
+orderRemoteFeignClient.getHuge500();
 ```
 
 **③ 机制原理解析**：
 
-- **双阶段防线守护堆内存**：`AtengFeignDecoder` 先检查响应头 `Content-Length` 是否直接超限；针对分块传输 (`Transfer-Encoding: chunked`) 或响应体先经 GZIP 解压的场景，再于读取循环中实时累加解压后真实字节数，一旦超出当前 Client 解析到的 `maxBytes`（配置 <= 0 时在运行时直接触发 `IllegalArgumentException` 防呆报错）立即关闭底层流并抛出 `BusinessException(CommonResultCode.PAYLOAD_TOO_LARGE, ...)`。
+- **正常响应与错误体分治**：正常 2xx 响应采用严格有界读取（`readBoundedStrict`），超限立即关闭底层流并抛出 `413`；错误响应采用有界截断读取（`readBoundedTruncated`），上限取 `min(max-error-body-size, max-response-size)` 并同样支持 GZIP/Deflate 解压，既防止海量堆栈 OOM 又避免 413 掩盖真实 4xx/5xx 故障码。
 
 ---
 
-### 7.3 启动期客户端与连接池饥饿预热
+### 7.3 启动期饥饿预热与每客户端耗时追踪
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
@@ -776,8 +661,8 @@ ateng:
   cloud:
     feign:
       preheat:
-        enabled: true # 启动期自动预热（默认 true）
-        clients: []   # 为空时预热容器扫描到的全部 @FeignClient；亦可手动缩小清单
+        enabled: true
+        clients: [] # 为空预热全部已注册 @FeignClient；显式指定时同步触达对应代理 Bean 并记录耗时
 ```
 
 **② 真实 Sample 场景 Java 代码（摘自 `SampleFeignApplication`）**：
@@ -786,9 +671,8 @@ ateng:
 @SpringBootApplication
 @EnableFeignClients
 public class SampleFeignApplication {
-
     public static void main(String[] args) {
-        // 容器启动完成单例装配后，AtengFeignPreheatListener 自动预热全部 9 个 @FeignClient 与 HC5 连接池
+        // 单例装配完成后 AtengFeignPreheatListener 自动预热全部 FeignClient 子容器、代理与 HC5 连接池
         SpringApplication.run(SampleFeignApplication.class, args);
     }
 }
@@ -796,13 +680,13 @@ public class SampleFeignApplication {
 
 **③ 机制原理解析**：
 
-Spring Cloud OpenFeign 原生采用懒加载模式构建每个客户端的独立子容器上下文，导致线上滚动发布后的首批请求面临数百毫秒至数秒级冷启动尖刺。通过实现 `SmartInitializingSingleton` 提前完成全部动态代理和编解码组件装配，保障发布上线首笔请求即具备稳态延迟表现。
+`AtengFeignPreheatListener` 在预热每个目标客户端时同步触达匹配的 `@FeignClient` 代理 Bean，并留存每客户端预热状态与耗时明细（`PreheatRecord`）供 `/actuator/feignClients` 诊断端点自省。
 
 ---
 
-## 8. 因果异常转译、慢调用探测与安全脱敏日志审计
+## 8. 因果异常解码、独立慢调用、防爆日志与全景诊断
 
-### 8.1 HTTP 异常解码与可选网络层异常因果转译
+### 8.1 全量 HTTP 状态码映射与 `AtengFeignResponseInterceptor` 协同
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
@@ -810,40 +694,28 @@ Spring Cloud OpenFeign 原生采用懒加载模式构建每个客户端的独立
 ateng:
   cloud:
     feign:
-      translate-network-exceptions: false # 默认 false，保留原生 RetryableException 兼容熔断统计；开启 true 则统一因果转译为 BusinessException
+      translate-network-exceptions: false # 默认保留原生 RetryableException 供熔断统计
 ```
 
-**② 真实 Sample 场景 Java 代码（摘自 `OrderRemoteFeignClient` & `FeignToleranceController`）**：
+**② 真实 Sample 场景 Java 代码（摘自 `FeignGovernanceController`）**：
 
 ```java
-@GetMapping("/http-500")
-public Result<ToleranceResultVO> testHttp500() {
-    long start = System.currentTimeMillis();
-    int errorCode = 200;
-    String message = null;
-    String rootCause = null;
-    try {
-        orderRemoteFeignClient.getRaw500();
-    } catch (BusinessException ex) {
-        errorCode = ex.getCode();
-        message = ex.getMsg();
-        rootCause = ex.getCause() != null ? ex.getCause().getClass().getSimpleName() : ex.getClass().getSimpleName();
-    }
-    return Result.success(new ToleranceResultVO(
-            "HTTP-500-Causal-Translation", 1,
-            System.currentTimeMillis() - start, errorCode,
-            "下游 HTTP 500 已被转译为受管 BusinessException 且保留原始 cause: " + message, rootCause));
+@GetMapping("/tolerance/http-504")
+public Result<ToleranceResultVO> testHttp504() {
+    // 对端纯文本 HTTP 504 -> 精准转译为 CommonResultCode.GATEWAY_TIMEOUT (504) 并保留原始 FeignException cause
+    orderRemoteFeignClient.getHttp504();
+    // ...
 }
 ```
 
 **③ 机制原理解析**：
 
-- **因果链与 TraceId 不丢弃铁律**：`AtengFeignErrorDecoder` 与 `AtengFeignDecoder` 在解析标准 `Result` 业务错误或 HTTP 4xx/5xx 响应时，优先提取 JSON `Result.traceId`（缺失时回退响应头 `X-Trace-Id`）并调用 `BusinessException.withTraceId(...)` 回填远端链路标识；非标准错误结构经 `FeignErrorSupport.mapHttpStatusToResultCode` 精准映射标准 `CommonResultCode`（含 `406->NOT_ACCEPTABLE`、`409->CONFLICT`、`415->UNSUPPORTED_MEDIA_TYPE`、`504->SERVICE_UNAVAILABLE` 等），100% 挂载原始 `FeignException` 作为 `cause`。
-- **动态代理与 Sentinel 熔断兼容边界**：`AtengFeignAutoConfiguration` 检测到 `SentinelFeign$Builder` 时主动跳过会抛出 `UnsupportedOperationException` 的 `builder.invocationHandlerFactory(...)` 覆写，改以外层 `BeanPostProcessor` 包装 `SentinelInvocationHandler` 代理并统一复用 `AtengFeignInvocationHandlerFactory.translateInvocationException(...)`；始终把编码阶段产生的 `DecodeException` 拆包还原为携带 `traceId` 的 `BusinessException`，而对穿透重试器的网络层超时 (`RetryableException`) 或未转译 `FeignException` 默认保留原生异常抛出以兼容 Sentinel / Resilience4j 默认错误统计规则，开启 `translate-network-exceptions: true` 时统一转译并携带 `CommonResultCode.SERVICE_UNAVAILABLE`、远端 `traceId` 与原始 `cause`。
+- **完整状态码表**：`FeignErrorSupport.mapHttpStatusToResultCode` 完整覆盖 `400`/`401`/`403`/`404`/`405`/`406`/`408`/`409`/`412`/`413`/`415`/`422`/`423`/`429`/`501`/`502`/`503`/`504 -> GATEWAY_TIMEOUT`，3xx 响应附带重定向禁用提示。
+- **任意 `FallbackFactory` 直接拿到真实 `BusinessException`**：`AtengFeignResponseInterceptor` 在进入 Sentinel 熔断器之前即完成 `DecodeException(BusinessException)` 剥壳；外层 `SentinelProxyBeanPostProcessor` 同步支持 Spring AOP `Advised` 代理，非 Sentinel `AtengFeignInvocationHandlerFactory` 保障 `equals()` 自反性。
 
 ---
 
-### 8.2 Slow Call Detection 慢调用主动 WARN 告警
+### 8.2 脱离日志级别的独立慢调用探测与 Micrometer 指标
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
@@ -851,24 +723,23 @@ public Result<ToleranceResultVO> testHttp500() {
 ateng:
   cloud:
     feign:
-      slow-call-threshold: 2s # 全局慢调用告警阈值（0 或负数关闭）
+      logger-level: NONE          # 即便关闭通信日志，慢调用 WARN 与指标依然 100% 生效
+      slow-call-threshold: 2s
       clients:
         slow-call-client:
-          slow-call-threshold: 100ms # 独立阈值覆盖（例：用于精准捕捉耗时较长的关键接口）
+          slow-call-threshold: 100ms
 ```
 
-**② 真实 Sample 场景 Java 代码（摘自 `SlowCallFeignClient` & `ToleranceFeignTest`）**：
+**② 真实 Sample 场景 Java 代码与慢调用日志输出（摘自 `SlowCallFeignClient`）**：
 
 ```java
 @FeignClient(name = "slow-call-client", url = "http://localhost:${test.server.port:8080}")
 public interface SlowCallFeignClient {
 
     @GetMapping("/sample/cloud/feign/remote/tolerance/slow-ok")
-    String slowOk();
+    String slowOk(); // 下游耗时 180ms 超过单客户端 100ms 阈值，触发独立慢调用告警与指标
 }
 ```
-
-当一次请求实际耗费 `188ms` 并超过 `100ms` 阈值时，`AtengFeignLogger` 主动输出结构化告警日志：
 
 ```text
 WARN ... SlowCallFeignClient : Feign 慢调用告警: client=slow-call-client, method=SlowCallFeignClient#slowOk(), status=200, elapsed=188ms, threshold=100ms
@@ -876,11 +747,11 @@ WARN ... SlowCallFeignClient : Feign 慢调用告警: client=slow-call-client, m
 
 **③ 机制原理解析**：
 
-生产环境通常会关闭 `DEBUG` 级别通信报文日志，若慢调用诊断绑定在 DEBUG 上将彻底失明。`AtengFeignLogger` 将慢调用阈值判断逻辑前置置于 `logger.isDebugEnabled()` 门卫之前，因此只要 Feign 日志级别保持非 `NONE`（Starter 默认自动装配为 `BASIC`），即使全局 SLF4J 日志级别处于 `INFO` 或 `WARN`，慢调用行为仍能毫秒级精确告警并定位到具体 `client`、`method` 与实测耗时；注意若显式将 `logger-level` 设为 `NONE`，OpenFeign 底层 `ResponseHandler` 会直接跳过 `logAndRebufferResponse` 回调，慢调用告警将同步关闭。
+`AtengFeignMetricsCapability` 在传输层 `Client#execute` 包裹计量耗时，不仅彻底消除 `logger-level=NONE` 或读超时 `IOException` 导致的慢调用监控失明，还通过 `enrich(Logger)` 无状态传递防重标记与 `AtengFeignLogger` 协同，确保每次慢调用严格只打印 1 条 WARN 且只累加 1 次 `ateng.feign.slow.calls.total`。
 
 ---
 
-### 8.3 生产安全日志级别与机密标头脱敏审计
+### 8.3 `DEBUG + FULL` 日志防爆守卫与深度脱敏
 
 **① 本节专属 YAML 配置 (`application.yml`)**：
 
@@ -888,36 +759,99 @@ WARN ... SlowCallFeignClient : Feign 慢调用告警: client=slow-call-client, m
 ateng:
   cloud:
     feign:
-      logger-level: HEADERS # 生产推荐 BASIC 或 HEADERS；排障可按单 Client 临时调整为 FULL
+      logger-level: HEADERS # 排障时按需对单 Client 切至 FULL
+      logging:
+        max-body-length: 4KB
+        sensitive-headers:
+          - X-Partner-Secret
+        mask-query-params: true
+        mask-body-fields: true
 ```
 
-**② 真实 Sample 场景日志形态**：
+**② 真实 Sample 场景 Java 调用与脱敏截断日志形态（摘自 `ProductFeignClient`）**：
+
+```java
+// 对任意标准 FeignClient 透明生效；流式/二进制返回（如 byte[]）在 DEBUG+FULL 下自动免缓冲跳过
+ProductDetailVO product = productFeignClient.getProductById(1L);
+byte[] invoice = productFeignClient.downloadInvoice();
+```
 
 ```text
-[product-client] ---> GET http://localhost:8080/sample/cloud/feign/remote/product/1 HTTP/1.1
-[product-client] x-trace-id: trace-e2e-8888
-[product-client] x-traffic-tag: canary-v1
+[product-client] ---> GET http://localhost:8080/api/orders?page=1&token=su******99 HTTP/1.1
 [product-client] same-token: sa******56
-[product-client] ---> END HTTP (0-byte body)
-[product-client] <--- HTTP/1.1 200 OK (28ms)
-[product-client] Content-Type: application/json
-[product-client] <--- END HTTP (128-byte body)
+[product-client] {"username":"ateng","password":"My******56","mobile":"13******00"}...(truncated, total 5120 bytes)
 ```
 
 **③ 机制原理解析**：
 
-`AtengFeignLogger` 对 `same-token`、`authorization`、`proxy-authorization`、`cookie`、`set-cookie`、`token`、`satoken`、`x-token`、`x-auth-token` 等敏感键执行大小写不敏感拦截与掩码清洗（长度大于 6 位保留首尾各 2 位加 `******`，其余统一输出 `******`），严防安全凭据漏入集中式日志平台。
+OpenFeign 原生在调用 `Decoder` 之前执行 `logger.logAndRebufferResponse`。`AtengFeignLogger` 在 `DEBUG + FULL` 下前置跳过二进制流、压缩响应及超限 `Content-Length` 响应（对 2xx 超限 chunked 文本流触发 413 熔断；对 404 及超限非 2xx 错误体直接跳过预读交由 `AtengFeignErrorDecoder` 按 `max-error-body-size` 有界截断并保留真实故障状态码），彻底堵死开启全量日志击穿 `Payload Guard` 与 `StreamPassthrough` 的隐患；文本响应经脱敏与 `max-body-length` 截断后，仍向解码器还原 100% 原始完整报文。
 
 ---
 
-## 9. 附录：生产级全量配置模板与排障指南
+### 8.4 `/actuator/feignClients` 只读全景诊断端点
 
-### 9.1 生产推荐全量速查配置模板
+**① 本节专属 YAML 配置 (`application.yml`)**：
+
+```yaml
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,feignClients
+```
+
+**② 真实 Sample 场景 Java 编程读取与 HTTP 体验命令（摘自 `FeignGovernanceController`）**：
+
+```java
+@GetMapping("/diagnostics")
+public Result<Map<String, Object>> diagnostics() {
+    FeignClientsEndpoint endpoint = feignClientsEndpointProvider.getIfAvailable();
+    return Result.success(endpoint != null ? endpoint.diagnostics() : Map.of("enabled", false));
+}
+```
+
+```bash
+curl -s "http://localhost:8080/actuator/feignClients"
+```
+
+**③ 机制原理解析**：
+
+当类路径存在 Spring Boot Actuator 时自动装配 `FeignClientsEndpoint`，只读汇总全局治理配置（含 `httpclient`、`adaptiveUnwrap`、`retry`、`context`、`payload`、`compression`、`logging`、`codec`）、HC5 连接池总/分路由水位、五大治理计数快照、预热明细以及全部已注册 `@FeignClient` 的有效合并配置；所有直连 URL 自动剥离明文 `userInfo` 与查询串，确保零凭据暴露。
+
+---
+
+## 9. 生产环境避坑与排障指南
+
+| 现象 / 报错 | 根本原因分析 | 推荐解决方案 |
+| :--- | :--- | :--- |
+| 调用外部第三方接口后收到 HTTP 302 报错提示禁止重定向 | 默认开启 `httpclient.follow-redirects=false` 防止跨跳重定向将 `Same-Token`/`Authorization` 外泄 | 确认外部客户端已配 `propagate-same-token: false`（或加入 `context.exclude-clients`），仅在确需跳转的单客户端设置 `clients.<name>.follow-redirects: true` |
+| 入站请求返回 HTTP `400` 提示租户标头非法或冲突 | 请求头 `X-Tenant-Id` 含有非法字符、`..` 遍历、尾点或存在多个冲突值 | 检查上游网关与调用方租户 ID 规范（须符合 `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$` 且单值唯一） |
+| 携带 `X-Ignore-Tenant: true` 但下游仍执行了租户过滤 | 默认三态 `allow-inbound-ignore-tenant: null` 遵循 Fail-Closed，未开启或未通过 `Same-Token` 验真时自动拒绝跳过租户隔离 | 生产开启 `context.check-same-token: true` 确保内网受信任链路验真；无网关测试环境可按需显式设 `allow-inbound-ignore-tenant: true` |
+| HC5 连接池快照中 `maxTotal` 显示 `0` | 默认启用 HC5 `PoolConcurrencyPolicy.LAX`（`LaxConnPool`），驱动设计无全局锁并按每路由 `max-connections-per-route` 限流 | 属 `LAX` 正常行为；若需严格全局连接总数上限封顶，将 `httpclient.pool-concurrency-policy` 切换为 `STRICT` |
+| 第三方接口返回含数字 `code` 的对象（如行政区划码）或自定义 `Result` 扩展字段 | 默认启用 `strict-envelope-match: true` 保护第三方裸 DTO 不被误杀；若自有封装添加了非标准顶层字段需显式登记 | 第三方裸 DTO 无需任何配置即自动保护；自有扩展信封将扩展键加入 `adaptive-unwrap.extra-envelope-fields` |
+| 启动日志出现 `[FEIGN-RESILIENCE]` LoadBalancer 与 `spring-retry` 共存告警 | 类路径引入了 `spring-retry` 且开启了 LoadBalancer 默认重试，会与 `AtengFeignRetryer` 形成双层重试放大 | 在配置中显式关闭 `spring.cloud.loadbalancer.retry.enabled: false` |
+| `SocketException: Connection reset` 或 `NoHttpResponseException` | 远端因 Keep-Alive 空闲超时关闭物理连接，客户端复用半关连接发送报文 | 保持 `httpclient.max-idle-time` 与 `default-keep-alive`（默认 `60s`）小于云负载均衡/Nginx 保活窗口并开启 `evict-expired-connections: true` |
+| `BusinessException: 413` (`PAYLOAD_TOO_LARGE`) | 对端明文响应或 GZIP/Deflate 解压后字节超出当前客户端 `max-response-size` | 检查是否误返回全量无分页数据；合理大报文在 `clients.<name>.max-response-size` 独立放宽，大文件统一改走 S3 预签名直传 |
+| 滚动发布首调超时或想核查全部客户端生效配置 | OpenFeign 原生懒加载子容器，或多级隔离配置叠加后需要核验最终生效值 | 确保 `preheat.enabled=true`，并请求 `GET /actuator/feignClients` 查看预热耗时、HC5 连接池水位与所有客户端合并配置 |
+
+---
+
+## 10. 完整 YAML 配置属性清单
 
 ```yaml
 spring:
   application:
     name: order-service
+  cloud:
+    loadbalancer:
+      retry:
+        enabled: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,feignClients
 
 ateng:
   cloud:
@@ -926,11 +860,17 @@ ateng:
       logger-level: HEADERS
       slow-call-threshold: 2s
       translate-network-exceptions: false
-      # 1. Apache HttpClient 5 连接池传输层配置
+      # 1. Apache HttpClient 5.3 现代高并发连接池底座
       httpclient:
         enabled: true
+        pool-concurrency-policy: LAX
+        pool-reuse-policy: LIFO
         max-connections: 400
         max-connections-per-route: 100
+        disable-automatic-retries: true
+        follow-redirects: false
+        default-keep-alive: 60s
+        disable-ssl-validation: false
         time-to-live: 900s
         max-idle-time: 60s
         evict-idle-connections-interval: 60s
@@ -938,16 +878,24 @@ ateng:
         connection-timeout: 2000ms
         connection-request-timeout: 3000ms
         socket-timeout: 5000ms
-      # 2. 双模自适应契约剥壳解包
+      # 2. 严格信封双模自适应契约解包
       adaptive-unwrap:
         enabled: true
+        strict-envelope-match: true
+        extra-envelope-fields: []
         exclude-clients:
           - third-party-client
-      # 3. 全链路四维上下文透传与零信任防穿透
+      # 3. 全链路双向上下文与零信任纵深防卫
       context:
         enabled: true
         inbound-enabled: true
         check-same-token: true
+        allow-inbound-ignore-tenant: null
+        propagate-locale: true
+        propagate-origin-service: true
+        passthrough-headers: []
+        exclude-clients:
+          - public-partner-api
         exclude-paths:
           - /actuator/**
           - /error
@@ -963,9 +911,10 @@ ateng:
       preheat:
         enabled: true
         clients: []
-      # 6. 响应载荷有界防爆
+      # 6. 响应载荷有界防爆与错误体截断
       payload:
         max-response-size: 10MB
+        max-error-body-size: 1MB
       # 7. 全双工 GZIP 传输压缩
       compression:
         request-enabled: false
@@ -975,18 +924,49 @@ ateng:
           - text/xml
           - application/xml
           - application/json
-      # 8. 单 Client 物理隔离（优先按 @FeignClient#contextId 匹配）
+      # 8. 日志防爆截断与深度脱敏
+      logging:
+        max-body-length: 4KB
+        sensitive-headers: []
+        mask-query-params: true
+        mask-body-fields: true
+        sensitive-body-fields:
+          - password
+          - passwd
+          - pwd
+          - secret
+          - appSecret
+          - clientSecret
+          - token
+          - accessToken
+          - refreshToken
+          - sameToken
+          - idCard
+          - mobile
+          - phone
+      # 9. 参数统一格式化（时间与 IBaseEnum）
+      codec:
+        format-temporal: true
+        date-time-pattern: "yyyy-MM-dd HH:mm:ss"
+        date-pattern: "yyyy-MM-dd"
+        time-pattern: "HH:mm:ss"
+        format-base-enum: true
+      # 10. 单 Client 物理隔离（优先按运行期解析的 contextId 匹配）
       clients:
         payment-service:
           connect-timeout: 2000ms
           read-timeout: 10000ms
           slow-call-threshold: 5s
           max-response-size: 5MB
+        external-partner-client:
+          propagate-same-token: false
+          follow-redirects: false
         inventory-service:
           connect-timeout: 500ms
           read-timeout: 1000ms
           adaptive-unwrap: true
           logger-level: BASIC
+          request-compression: false
           retry:
             enabled: true
             period: 50ms
@@ -996,19 +976,4 @@ ateng:
 
 ---
 
-### 9.2 常见生产问题与排障指南
-
-| 现象 / 报错 | 根本原因分析 | 推荐解决方案 |
-| :--- | :--- | :--- |
-| `SocketException: Connection reset` 或 `NoHttpResponseException` | 远端因 Keep-Alive 空闲超时关闭了物理连接，客户端复用半关连接发送报文 | 保持 `httpclient.max-idle-time`（默认 `60s`）及 `evict-expired-connections=true` 小于云负载均衡/Nginx Keep-Alive 窗口 |
-| `BusinessException: 413` (`PAYLOAD_TOO_LARGE`) | 对端明文响应或 GZIP 解压后字节大小超过当前客户端有效的 `max-response-size` | 检查是否误返回大报表或全量无分页数据；合理情况可通过 `clients.<name>.max-response-size` 独立扩容，文件场景转 S3 预签名直传 |
-| `BusinessException: 接口方法返回原生基本类型...无法接收 null` | 客户端方法声明了 `long`、`int`、`boolean` 等基本类型，而对端响应 `data == null` 或 HTTP 204 | 将 Feign 接口返回类型修改为对应包装类（`Long`、`Integer`、`Boolean`） |
-| 内网调用持续返回 `401 Unauthorized` | 开启 `context.check-same-token=true` 时激活 Fail-Closed 防护，对端未携带有效 `Same-Token` 或消费者未装配 `SameTokenProvider` | 确保网关与调用方微服务的 `Sa-Token` / 自定义 `SameTokenProvider` Bean 正常注入，并将健康检查等公开地址配置至 `exclude-paths` |
-| 日志级别为 INFO 却持续打印 `Feign 慢调用告警` | `AtengFeignLogger` 的 `Slow Call Detection` 机制故意独立于 DEBUG 开关输出结构化 WARN | 若对应下游确属批处理慢接口，在 `clients.<name>.slow-call-threshold` 下放宽阈值或设为 `0s` 单独关闭 |
-| Sentinel 熔断器未捕获到 Feign 读超时异常进行熔断统计 | 可能是显式开启了 `translate-network-exceptions: true`，将 `RetryableException` 提前转译为被业务异常降级逻辑吞掉或忽略统计的 `BusinessException` | 需要让网络超时计入慢调用与异常比例熔断规则时，保持全局默认 `translate-network-exceptions: false` |
-| `clients.<name>` 配置未在多接口共服务名场景下生效 | 同一目标服务定义了多个 `@FeignClient`，配置 Key 填写为共用服务 `name` 或误拼 `contextId` | 为不同 Feign 接口分配唯一 `contextId` 并使用 `contextId` 作为 `clients.<name>` 键名（优先度高于接口 `name`） |
-| 滚动发布上线首笔请求超时失败 | Spring Cloud OpenFeign 默认懒加载各 Client 子容器上下文与连接池 | 确保 `ateng.cloud.feign.preheat.enabled=true`，并在启动日志确认预热完成再接收网关导流 |
-
----
-
-> 配套场景体验工程与 1:1 可运行 cURL 全量体验清单请参阅：[sample-cloud-feign README](../ateng-cloud-samples/sample-cloud-feign/README.md)。
+> 配套双模场景体验工程与 1:1 可运行 cURL 全量体验清单请参阅：[sample-cloud-feign README](../ateng-cloud-samples/sample-cloud-feign/README.md)。

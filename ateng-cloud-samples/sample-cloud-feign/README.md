@@ -1,13 +1,13 @@
 # sample-cloud-feign 声明式 HTTP 客户端微服务场景体验工程
 
-> 专注于演示与自验 `ateng-cloud-feign` 核心微服务治理特性在真实分布式场景下的开箱使用（包含双模自适应解包、双向四维上下文与灰度传播、防雪崩重试、载荷边界防护与慢调用告警）。
+> 专注于演示与自验 `ateng-cloud-feign` 核心微服务治理特性在真实分布式场景下的开箱使用（包含真实 Nacos 服务发现与 LoadBalancer 路由、严格信封双模自适应解包、外部客户端零信任防 `Same-Token` 外泄、双向全链路上下文与语种/调用源传播、双层防雪崩重试、载荷有界防爆与 `/actuator/feignClients` 全景只读诊断）。
 
 ---
 
 ## 1. 快速启动与服务端口
 
 - **默认 HTTP 端口**：`8080`（可在 `src/main/resources/application.yml` 中修改）
-- **核心依赖**：`ateng-cloud-feign`、`ateng-boot-web`、`spring-boot-starter-actuator`、`spring-boot-starter-test`
+- **核心依赖**：`ateng-cloud-feign`、`ateng-cloud-nacos`、`spring-cloud-starter-loadbalancer`、`ateng-boot-web`、`spring-boot-starter-actuator`、`spring-boot-starter-test`
 - **启动方式**：
 
   ```bash
@@ -18,23 +18,23 @@
 
 ## 2. 运行环境与双模切换
 
-- **默认/CI 模式**：内置离线模拟对端（`RemoteProductProviderController`、`RemoteToleranceProviderController`）与自洽配置（默认关闭 Nacos 注册与配置强制连接），无需启动外部中间件即可直接运行并跑通全部端到端测试；
-- **Local 真实模式**：复制 `src/main/resources/application-local.example.yml` 为同目录下的 `application-local.yml`（已被 `.gitignore` 忽略，严禁提交真实凭据），将 `YOUR_NACOS_SERVER`、`YOUR_NACOS_USERNAME`、`YOUR_NACOS_PASSWORD`、`YOUR_NAMESPACE` 替换为实际环境参数后，通过 `-Dspring.profiles.active=local`（测试或可执行 JAR）或 `-Dspring-boot.run.profiles=local`（`spring-boot:run`）启动激活：
+- **默认/CI 模式**：内置离线模拟对端（`RemoteProductProviderController`、`RemoteToleranceProviderController`）与 `@Profile("!local")` 内存服务发现桩（默认关闭外部 Nacos 注册与配置强连接），无需启动外部中间件即可秒级跑通全部端到端测试；
+- **Local 真实模式**：复制 `src/main/resources/application-local.example.yml` 为同目录下的 `application-local.yml`（已被 `.gitignore` 忽略，严禁提交真实凭据），将 `YOUR_NACOS_SERVER`、`YOUR_NACOS_USERNAME`、`YOUR_NACOS_PASSWORD`、`YOUR_NAMESPACE` 替换为实际环境参数后，激活 `local` 环境即可令无硬编码 URL 的 `DiscoveryProductFeignClient` 直连真实 Nacos 注册中心完成服务注册、LoadBalancer 服务发现路由与优雅下线注销：
 
   ```bash
   mvn spring-boot:run -pl ateng-cloud-samples/sample-cloud-feign -Dspring-boot.run.profiles=local
   ```
 
 > [!NOTE]
-> 本体验工程的 `application.yml` 为缩短测试阻塞等待时间，将 `ateng.cloud.feign.retry.period` 与 `max-period` 覆盖为 `50ms` / `200ms`；`ateng-cloud-feign` Starter 生产默认基线为 `100ms` / `1s`。
+> 本体验工程的 `application.yml` 为缩短自动化测试等待耗时，局部将 `ateng.cloud.feign.retry.period`/`max-period` 设为 `50ms`/`200ms`、将 `ateng.cloud.feign.payload.max-error-body-size` 设为 `64KB`、将 `ateng.cloud.nacos.drain-timeout` 设为 `100ms`；`ateng-cloud-feign` Starter 生产默认基线为 `100ms`/`1s` 与 `1MB`。
 
 ---
 
 ## 3. 核心 Controller 接口与一键体验
 
-启动服务后，可通过以下两大领域 Controller 路由直接发起体验（二进制流下载除外，所有接口均返回规范 `Result<T>` 包装）：
+启动服务后，可通过以下三大领域 Controller 与 Actuator 端点直接发起体验（二进制流下载与 Actuator 端点除外，其余接口均返回规范 `Result<T>` 包装）：
 
-| 功能场景 | Controller / 路由端点 | 请求方式与路径 | 快速体验 cURL 命令 |
+| 功能场景 | Controller / 端点 | 请求方式与路径 | 快速体验 cURL 命令 |
 | :--- | :--- | :--- | :--- |
 | **自适应契约解包 (`AdaptiveUnwrap`)** | `FeignOrderConsumerController` | `GET /sample/cloud/feign/order/product/unwrap/{id}` | `curl -s "http://localhost:8080/sample/cloud/feign/order/product/unwrap/1"` |
 | **原生 `Result<T>` 契约透传** | `FeignOrderConsumerController` | `GET /sample/cloud/feign/order/product/raw/{id}` | `curl -s "http://localhost:8080/sample/cloud/feign/order/product/raw/2"` |
@@ -59,19 +59,32 @@
 | **下游 HTTP 500 崩溃因果链保留 (`FeignException`)** | `FeignToleranceController` | `GET /sample/cloud/feign/tolerance/http-500` | `curl -s "http://localhost:8080/sample/cloud/feign/tolerance/http-500"` |
 | **慢调用主动 WARN 告警探测 (`slow-call-client`)** | `FeignToleranceController` | `GET /sample/cloud/feign/tolerance/slow-call` | `curl -s "http://localhost:8080/sample/cloud/feign/tolerance/slow-call"` |
 | **全链路上下文出站传播回显探查** | `FeignToleranceController` | `GET /sample/cloud/feign/tolerance/headers` | `curl -s "http://localhost:8080/sample/cloud/feign/tolerance/headers" -H "x-trace-id: trace-demo-888" -H "X-Traffic-Tag: canary-v1"` |
+| **Nacos 服务发现 + LoadBalancer 声明式调用** | `FeignGovernanceController` | `GET /sample/cloud/feign/governance/discovery/product/{id}` | `curl -s "http://localhost:8080/sample/cloud/feign/governance/discovery/product/108"` |
+| **服务发现态全维度上下文（含语种与调用源）回显** | `FeignGovernanceController` | `GET /sample/cloud/feign/governance/discovery/context` | `curl -s "http://localhost:8080/sample/cloud/feign/governance/discovery/context" -H "Accept-Language: zh-CN" -H "x-trace-id: trace-disc-1"` |
+| **严格信封识别防误杀含数字 `code` 第三方裸 DTO** | `FeignGovernanceController` | `GET /sample/cloud/feign/governance/external/region/{code}` | `curl -s "http://localhost:8080/sample/cloud/feign/governance/external/region/110101"` |
+| **`Optional<T>` 与 `dismiss404=true` 安全空值** | `FeignGovernanceController` | `GET /sample/cloud/feign/governance/external/optional/{id}` | `curl -s "http://localhost:8080/sample/cloud/feign/governance/external/optional/404"` |
+| **`ResponseEntity<T>` 剥壳保留 HTTP 201 与响应头** | `FeignGovernanceController` | `GET /sample/cloud/feign/governance/external/entity/{id}` | `curl -s "http://localhost:8080/sample/cloud/feign/governance/external/entity/9"` |
+| **外部客户端 `propagate-same-token=false` 防泄密验证** | `FeignGovernanceController` | `GET /sample/cloud/feign/governance/external/headers` | `curl -s "http://localhost:8080/sample/cloud/feign/governance/external/headers"` |
+| **`LocalDateTime` / `LocalDate` / `IBaseEnum` 统一格式化** | `FeignGovernanceController` | `GET /sample/cloud/feign/governance/codec/search` | `curl -s "http://localhost:8080/sample/cloud/feign/governance/codec/search?keyword=phone"` |
+| **HTTP 504 精准映射 `GATEWAY_TIMEOUT (504)`** | `FeignGovernanceController` | `GET /sample/cloud/feign/governance/tolerance/http-504` | `curl -s "http://localhost:8080/sample/cloud/feign/governance/tolerance/http-504"` |
+| **默认禁 302 重定向防 `Same-Token` 跨跳泄露** | `FeignGovernanceController` | `GET /sample/cloud/feign/governance/tolerance/redirect-guard` | `curl -s "http://localhost:8080/sample/cloud/feign/governance/tolerance/redirect-guard"` |
+| **超大 HTTP 500 错误响应体有界截断防 OOM** | `FeignGovernanceController` | `GET /sample/cloud/feign/governance/tolerance/error-truncation` | `curl -s "http://localhost:8080/sample/cloud/feign/governance/tolerance/error-truncation"` |
+| **Feign 全景只读诊断快照（同源 `/actuator/feignClients`）** | `FeignGovernanceController` / Actuator | `GET /sample/cloud/feign/governance/diagnostics` / `GET /actuator/feignClients` | `curl -s "http://localhost:8080/actuator/feignClients"` |
 
 ---
 
 ## 4. 全真自动化回归命令
 
+默认离线全矩阵（含 Starter 单元对抗、Sample 场景与全家桶冒烟）：
+
 ```bash
 mvn test -pl ateng-cloud-feign,ateng-cloud-samples/sample-cloud-feign,ateng-cloud-samples/sample-cloud-smoke-test -am -T 1C -nsu -B
 ```
 
-如需单独快速运行体验工程测试：
+本地真实 Nacos 服务发现双模联调（需先准备本机忽略文件 `application-local.yml`）：
 
 ```bash
-mvn test -pl ateng-cloud-samples/sample-cloud-feign -am -T 1C -nsu -B
+mvn test -pl ateng-cloud-samples/sample-cloud-feign -am -Dspring.profiles.active=local -Dtest=DiscoveryAndHardeningFeignTest,OrderConsumerFeignTest,ToleranceFeignTest -DfailIfNoTests=false -nsu -B
 ```
 
 > 详细原理机制、配置清单与扩展定制，请参阅核心 Starter 文档：[ateng-cloud-feign README](../../ateng-cloud-feign/README.md)。

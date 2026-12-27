@@ -64,6 +64,26 @@ public final class FeignHeaderConstants {
     public static final String SA_SAME_TOKEN = "SA-SAME-TOKEN";
 
     /**
+     * 网关同步签发的兼容受信凭据大写下划线别名标头
+     */
+    public static final String SAME_TOKEN_UPPER = "SAME_TOKEN";
+
+    /**
+     * 国际化语种透传标准 HTTP 标头（对齐 ateng-boot-core MessageHeaderConstants.ACCEPT_LANGUAGE）
+     */
+    public static final String ACCEPT_LANGUAGE = MessageHeaderConstants.ACCEPT_LANGUAGE;
+
+    /**
+     * 直接上游调用源服务名标头（联动 Sentinel AtengRequestOriginParser 溯源流控）
+     */
+    public static final String ORIGIN_SERVICE = "X-Origin-Service";
+
+    /**
+     * W3C Trace Context 标准追踪标头
+     */
+    public static final String W3C_TRACEPARENT = "traceparent";
+
+    /**
      * SLF4J MDC 全链路追踪键名
      */
     public static final String MDC_TRACE_ID = "traceId";

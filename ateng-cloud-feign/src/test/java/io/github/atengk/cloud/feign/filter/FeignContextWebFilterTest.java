@@ -92,11 +92,11 @@ class FeignContextWebFilterTest {
 
         filter.doFilter(request, response, chain);
 
-        // 验证下游业务逻辑执行期间可见全部上下文
+        // 验证下游业务逻辑执行期间可见全部受信任上下文；默认未开启 check-same-token 时入站 X-Ignore-Tenant Fail-Closed 拒绝
         assertThat(seenTraceId.get()).isEqualTo("trace-inbound-1001");
         assertThat(seenUserId.get()).isEqualTo("user-inbound-88");
         assertThat(seenTenantId.get()).isEqualTo("tenant-inbound-99");
-        assertThat(seenIgnoreTenant.get()).isTrue();
+        assertThat(seenIgnoreTenant.get()).isFalse();
         assertThat(seenTraffic.get()).isNotNull();
         assertThat(seenTraffic.get().getTag()).isEqualTo("canary-v2");
         assertThat(seenTraffic.get().getLaneName()).isEqualTo("lane-order");
@@ -449,5 +449,167 @@ class FeignContextWebFilterTest {
         MockHttpServletResponse errResp = new MockHttpServletResponse();
         failClosedFilter.doFilter(errReq, errResp, (r, s) -> {});
         assertThat(errResp.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("10. 验证 X-Ignore-Tenant 三态 Fail-Closed 防卫、SAME_TOKEN 三标头兼容与拒绝指标统计")
+    void testIgnoreTenantTriStateAndThirdSameTokenAliasWithMetrics() throws Exception {
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        io.github.atengk.cloud.feign.metrics.FeignMetricsManager metrics =
+                new io.github.atengk.cloud.feign.metrics.FeignMetricsManager(registry, null);
+        SameTokenProvider provider = () -> "trusted-2026";
+
+        // 10.1 allowInboundIgnoreTenant=null + checkSameToken=true + SAME_TOKEN 验真通过 -> 放行 X-Ignore-Tenant=true
+        io.github.atengk.cloud.feign.properties.AtengFeignProperties verifiedProps =
+                new io.github.atengk.cloud.feign.properties.AtengFeignProperties();
+        verifiedProps.getContext().setCheckSameToken(true);
+        FeignContextWebFilter verifiedFilter = new FeignContextWebFilter(verifiedProps, provider, objectMapper, metrics, null);
+
+        MockHttpServletRequest verifiedReq = new MockHttpServletRequest("GET", "/api/orders");
+        verifiedReq.addHeader(FeignHeaderConstants.SAME_TOKEN_UPPER, "trusted-2026");
+        verifiedReq.addHeader(FeignHeaderConstants.IGNORE_TENANT, "true");
+        AtomicBoolean seenWhenVerified = new AtomicBoolean(false);
+        verifiedFilter.doFilter(verifiedReq, new MockHttpServletResponse(), (r, s) ->
+                seenWhenVerified.set(TenantContextHolder.isIgnoreTenant()));
+        assertThat(seenWhenVerified.get()).isTrue();
+
+        // 10.2 allowInboundIgnoreTenant=false 即便 Same-Token 验真通过也强制禁用
+        verifiedProps.getContext().setAllowInboundIgnoreTenant(Boolean.FALSE);
+        AtomicBoolean seenWhenExplicitFalse = new AtomicBoolean(true);
+        verifiedFilter.doFilter(verifiedReq, new MockHttpServletResponse(), (r, s) ->
+                seenWhenExplicitFalse.set(TenantContextHolder.isIgnoreTenant()));
+        assertThat(seenWhenExplicitFalse.get()).isFalse();
+
+        // 10.3 allowInboundIgnoreTenant=true 在未开 Same-Token 时也显式放行（并验证动态替换 context 对象热更生效）
+        AtengFeignContextProperties hotCtx = new AtengFeignContextProperties();
+        hotCtx.setCheckSameToken(false);
+        hotCtx.setAllowInboundIgnoreTenant(Boolean.TRUE);
+        verifiedProps.setContext(hotCtx);
+        MockHttpServletRequest unverifiedReq = new MockHttpServletRequest("GET", "/api/orders");
+        unverifiedReq.addHeader(FeignHeaderConstants.IGNORE_TENANT, "true");
+        AtomicBoolean seenWhenExplicitTrue = new AtomicBoolean(false);
+        verifiedFilter.doFilter(unverifiedReq, new MockHttpServletResponse(), (r, s) ->
+                seenWhenExplicitTrue.set(TenantContextHolder.isIgnoreTenant()));
+        assertThat(seenWhenExplicitTrue.get()).isTrue();
+
+        // 10.4 切回 checkSameToken=true 后伪造令牌触发拒绝计数
+        hotCtx.setCheckSameToken(true);
+        MockHttpServletRequest badTokenReq = new MockHttpServletRequest("GET", "/api/orders");
+        badTokenReq.addHeader(FeignHeaderConstants.SAME_TOKEN_UPPER, "wrong");
+        MockHttpServletResponse badResp = new MockHttpServletResponse();
+        verifiedFilter.doFilter(badTokenReq, badResp, (r, s) -> {});
+        assertThat(badResp.getStatus()).isEqualTo(401);
+        assertThat(metrics.getGovernanceCountersSnapshot().get("sameTokenRejected")).isEqualTo(1L);
+    }
+
+    @Test
+    @DisplayName("11. 验证 X-Trace-Id 64字符/白名单与 W3C traceparent 回退（绝不覆盖 TraceFilter），以及非法/多值冲突 X-Tenant-Id 返回 HTTP 400")
+    void testTraceIdHygieneW3cFallbackAndTenantIdFailFast400() throws Exception {
+        FeignContextWebFilter filter = new FeignContextWebFilter(new AtengFeignContextProperties(), null, objectMapper);
+
+        // 11.1 非法超长或含注入字符的 X-Trace-Id 绝不可覆写前置 TraceFilter 生成的合法 traceId
+        MDC.put(FeignHeaderConstants.MDC_TRACE_ID, "safe-tracefilter-id");
+        MockHttpServletRequest dirtyTraceReq = new MockHttpServletRequest("GET", "/api/orders");
+        dirtyTraceReq.addHeader(FeignHeaderConstants.TRACE_ID, "bad\r\ninjected<script>");
+        AtomicReference<String> observedTrace = new AtomicReference<>();
+        filter.doFilter(dirtyTraceReq, new MockHttpServletResponse(), (r, s) ->
+                observedTrace.set(MDC.get(FeignHeaderConstants.MDC_TRACE_ID)));
+        assertThat(observedTrace.get()).isEqualTo("safe-tracefilter-id");
+        MDC.clear();
+
+        // 11.2 缺失 X-Trace-Id 且前置无 MDC traceId 时，从合法 4 段 W3C traceparent 提取 32 位 hex traceId；
+        //      畸形 traceparent 被丢弃，且已有前置 TraceFilter 安全 traceId 时绝不被 traceparent 覆写
+        MockHttpServletRequest w3cReq = new MockHttpServletRequest("GET", "/api/orders");
+        w3cReq.addHeader(FeignHeaderConstants.W3C_TRACEPARENT,
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        AtomicReference<String> observedW3c = new AtomicReference<>();
+        filter.doFilter(w3cReq, new MockHttpServletResponse(), (r, s) ->
+                observedW3c.set(MDC.get(FeignHeaderConstants.MDC_TRACE_ID)));
+        assertThat(observedW3c.get()).isEqualTo("4bf92f3577b34da6a3ce929d0e0e4736");
+
+        MockHttpServletRequest malformedW3cReq = new MockHttpServletRequest("GET", "/api/orders");
+        malformedW3cReq.addHeader(FeignHeaderConstants.W3C_TRACEPARENT, "00-forged-short");
+        AtomicReference<String> observedMalformed = new AtomicReference<>();
+        filter.doFilter(malformedW3cReq, new MockHttpServletResponse(), (r, s) ->
+                observedMalformed.set(MDC.get(FeignHeaderConstants.MDC_TRACE_ID)));
+        assertThat(observedMalformed.get()).isNull();
+
+        MDC.put(FeignHeaderConstants.MDC_TRACE_ID, "existing-tracefilter-id");
+        AtomicReference<String> observedPreserved = new AtomicReference<>();
+        filter.doFilter(w3cReq, new MockHttpServletResponse(), (r, s) ->
+                observedPreserved.set(MDC.get(FeignHeaderConstants.MDC_TRACE_ID)));
+        assertThat(observedPreserved.get()).isEqualTo("existing-tracefilter-id");
+        MDC.clear();
+
+        // 11.3 非法格式 X-Tenant-Id（路径穿越 .. / 特殊字符 / 尾点）返回 HTTP 400 并阻断链条
+        for (String badTenant : List.of("tenant..evil", "bad tenant", "tenant.", "../etc")) {
+            MockHttpServletRequest badTenantReq = new MockHttpServletRequest("GET", "/api/orders");
+            badTenantReq.addHeader(FeignHeaderConstants.TENANT_ID, badTenant);
+            MockHttpServletResponse badTenantResp = new MockHttpServletResponse();
+            AtomicBoolean executed = new AtomicBoolean(false);
+            filter.doFilter(badTenantReq, badTenantResp, (r, s) -> executed.set(true));
+            assertThat(executed.get()).as("Bad tenant should block: %s", badTenant).isFalse();
+            assertThat(badTenantResp.getStatus()).isEqualTo(400);
+        }
+
+        // 11.4 多值冲突 X-Tenant-Id 标头返回 HTTP 400
+        MockHttpServletRequest conflictTenantReq = new MockHttpServletRequest("GET", "/api/orders");
+        conflictTenantReq.addHeader(FeignHeaderConstants.TENANT_ID, "tenant-a");
+        conflictTenantReq.addHeader(FeignHeaderConstants.TENANT_ID, "tenant-b");
+        MockHttpServletResponse conflictResp = new MockHttpServletResponse();
+        AtomicBoolean conflictExecuted = new AtomicBoolean(false);
+        filter.doFilter(conflictTenantReq, conflictResp, (r, s) -> conflictExecuted.set(true));
+        assertThat(conflictExecuted.get()).isFalse();
+        assertThat(conflictResp.getStatus()).isEqualTo(400);
+    }
+
+    @Test
+    @DisplayName("12. 验证 UserContextHolder RunAs 栈保护、Accept-Language 多权重还原清理与 Traffic 自定义头名对齐")
+    void testRunAsPreservationAcceptLanguageAndCustomTrafficHeader() throws Exception {
+        org.springframework.context.i18n.LocaleContext previousLocale =
+                org.springframework.context.i18n.LocaleContextHolder.getLocaleContext();
+        try {
+            org.springframework.context.i18n.LocaleContextHolder.setLocale(java.util.Locale.US);
+            org.springframework.mock.env.MockEnvironment env = new org.springframework.mock.env.MockEnvironment()
+                    .withProperty("ateng.cloud.traffic.header-name", "X-Env-Gray");
+
+            io.github.atengk.cloud.feign.properties.AtengFeignProperties rootProps =
+                    new io.github.atengk.cloud.feign.properties.AtengFeignProperties();
+            FeignContextWebFilter filter = new FeignContextWebFilter(rootProps, null, objectMapper, null, env);
+
+            UserContextHolder.setUserId("outer-normal-user");
+            UserContextHolder.runWithUser("outer-runas-admin", () -> {
+                try {
+                    MockHttpServletRequest req = new MockHttpServletRequest("GET", "/api/i18n");
+                    req.addHeader(FeignHeaderConstants.USER_ID, "inner-feign-user");
+                    req.addHeader(FeignHeaderConstants.ACCEPT_LANGUAGE, "en-US;q=0.6, zh-CN;q=0.9");
+                    req.addHeader("X-Env-Gray", "blue-v2");
+
+                    AtomicReference<java.util.Locale> innerLocale = new AtomicReference<>();
+                    AtomicReference<String> innerUser = new AtomicReference<>();
+                    AtomicReference<String> innerTraffic = new AtomicReference<>();
+
+                    filter.doFilter(req, new MockHttpServletResponse(), (r, s) -> {
+                        innerLocale.set(org.springframework.context.i18n.LocaleContextHolder.getLocale());
+                        innerUser.set(UserContextHolder.getUserId());
+                        innerTraffic.set(TrafficContextHolder.getTag());
+                    });
+
+                    assertThat(innerLocale.get()).isEqualTo(java.util.Locale.SIMPLIFIED_CHINESE);
+                    assertThat(innerUser.get()).isEqualTo("inner-feign-user");
+                    assertThat(innerTraffic.get()).isEqualTo("blue-v2");
+                    // 退出过滤器后外层 RunAs 身份与 Locale 必须 100% 完好恢复
+                    assertThat(UserContextHolder.getUserId()).isEqualTo("outer-runas-admin");
+                    assertThat(org.springframework.context.i18n.LocaleContextHolder.getLocale()).isEqualTo(java.util.Locale.US);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            // 退出 runWithUser 后依然精确退回外层普通用户
+            assertThat(UserContextHolder.getUserId()).isEqualTo("outer-normal-user");
+        } finally {
+            org.springframework.context.i18n.LocaleContextHolder.setLocaleContext(previousLocale);
+        }
     }
 }

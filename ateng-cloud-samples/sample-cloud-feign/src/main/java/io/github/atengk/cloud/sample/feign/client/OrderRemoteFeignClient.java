@@ -51,4 +51,22 @@ public interface OrderRemoteFeignClient {
      */
     @GetMapping("/sample/cloud/feign/remote/tolerance/echo-headers")
     Map<String, String> echoHeaders();
+
+    /**
+     * 7. HTTP 504 网关超时映射：验证精准转译为 504 GATEWAY_TIMEOUT
+     */
+    @GetMapping("/sample/cloud/feign/remote/tolerance/http-504")
+    String getHttp504();
+
+    /**
+     * 8. HTTP 302 重定向防护：验证默认 follow-redirects=false 阻断跨跳重定向并给出诊断提示
+     */
+    @GetMapping("/sample/cloud/feign/remote/tolerance/redirect-302")
+    String getRedirect302();
+
+    /**
+     * 9. 超大 HTTP 500 错误体有界截断：验证保留真实 500 状态码且不触发 413 掩盖或 OOM
+     */
+    @GetMapping("/sample/cloud/feign/remote/tolerance/huge-500")
+    String getHuge500();
 }

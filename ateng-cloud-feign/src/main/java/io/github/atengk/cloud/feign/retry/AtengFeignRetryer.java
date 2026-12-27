@@ -4,6 +4,7 @@ import feign.Request;
 import feign.RequestTemplate;
 import feign.RetryableException;
 import feign.Retryer;
+import io.github.atengk.cloud.feign.metrics.FeignMetricsManager;
 import io.github.atengk.cloud.feign.properties.AtengFeignClientProperties;
 import io.github.atengk.cloud.feign.properties.AtengFeignProperties;
 import io.github.atengk.cloud.feign.properties.AtengFeignRetryProperties;
@@ -11,6 +12,7 @@ import io.github.atengk.cloud.feign.support.FeignErrorSupport;
 import io.github.atengk.cloud.feign.support.FeignTargetSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.lang.Nullable;
 
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
@@ -19,11 +21,13 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
  * Feign 防雪崩弹性重试器
+ * <p>
  * 严格践行“写请求绝对禁止重试”与“读超时禁重试”架构铁律：
  * 1. 对于非幂等写请求（POST / PUT / PATCH / DELETE），发生超时等任何异常坚决严禁重试，直接抛出阻断；
  * 2. 对于读超时（SocketTimeoutException / Read timed out），坚决禁止重试以防对端满载演变为全链路重试雪崩；
- * 3. 仅对纯读幂等请求（GET / HEAD）在网络建连握手超时（ConnectTimeoutException）或服务端口不可达（ConnectException）时允许弹性重试 1 次；
- * 4. 支持单 Client 物理隔离与动态继承覆盖。
+ * 3. 仅对纯读幂等请求（GET / HEAD）在建连前异常（ConnectTimeoutException / ConnectException / NoRouteToHostException）时允许弹性重试；
+ * 4. 支持单 Client 物理隔离、非正配置防呆与 Micrometer 重试指标上报。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-28
@@ -41,18 +45,24 @@ public class AtengFeignRetryer implements Retryer {
     private final long maxPeriod;
     private final int maxAttempts;
     private final AtengFeignProperties properties;
+    @Nullable
+    private final FeignMetricsManager metricsManager;
 
     int attempt;
 
     public AtengFeignRetryer() {
-        this(100, SECONDS.toMillis(1), 2, null);
+        this(100, SECONDS.toMillis(1), 2, null, null);
     }
 
     public AtengFeignRetryer(long period, long maxPeriod, int maxAttempts) {
-        this(period, maxPeriod, maxAttempts, null);
+        this(period, maxPeriod, maxAttempts, null, null);
     }
 
     public AtengFeignRetryer(AtengFeignProperties properties) {
+        this(properties, null);
+    }
+
+    public AtengFeignRetryer(AtengFeignProperties properties, @Nullable FeignMetricsManager metricsManager) {
         this(
                 properties != null && properties.getRetry() != null && properties.getRetry().getPeriod() != null
                         ? properties.getRetry().getPeriod().toMillis() : 100,
@@ -60,15 +70,25 @@ public class AtengFeignRetryer implements Retryer {
                         ? properties.getRetry().getMaxPeriod().toMillis() : SECONDS.toMillis(1),
                 properties != null && properties.getRetry() != null
                         ? properties.getRetry().getMaxAttempts() : 2,
-                properties
+                properties,
+                metricsManager
         );
     }
 
     public AtengFeignRetryer(long period, long maxPeriod, int maxAttempts, AtengFeignProperties properties) {
-        this.period = period;
-        this.maxPeriod = maxPeriod;
+        this(period, maxPeriod, maxAttempts, properties, null);
+    }
+
+    public AtengFeignRetryer(long period,
+                             long maxPeriod,
+                             int maxAttempts,
+                             AtengFeignProperties properties,
+                             @Nullable FeignMetricsManager metricsManager) {
+        this.period = Math.max(0L, period);
+        this.maxPeriod = Math.max(0L, maxPeriod);
         this.maxAttempts = maxAttempts;
         this.properties = properties;
+        this.metricsManager = metricsManager;
         this.attempt = 1;
     }
 
@@ -87,7 +107,7 @@ public class AtengFeignRetryer implements Retryer {
             throw e;
         }
 
-        // 3. 仅限握手建连超时或网络端口不可达时允许弹性重试
+        // 3. 仅限建连前握手异常（建连超时 / 端口拒绝 / 主机路由不可达）才允许弹性重试
         if (!isConnectTimeout(e)) {
             log.debug("Feign 请求 [{}] 发生非建连异常，不触发弹性重试", method);
             throw e;
@@ -105,13 +125,17 @@ public class AtengFeignRetryer implements Retryer {
         }
 
         int effectiveMaxAttempts = retryProps != null ? retryProps.getMaxAttempts() : this.maxAttempts;
-        if (attempt++ >= effectiveMaxAttempts) {
+        if (effectiveMaxAttempts <= 1 || attempt++ >= effectiveMaxAttempts) {
+            if (metricsManager != null) {
+                metricsManager.recordRetry(clientName, method.name(), "exhausted");
+            }
+            int executedAttempts = effectiveMaxAttempts <= 1 ? attempt : (attempt - 1);
             log.warn("Feign 客户端 [{}] 请求 [{}] 已达最大重试上限 ({}/{})，阻断向外抛出异常",
-                    clientName, method, attempt - 1, effectiveMaxAttempts);
+                    clientName, method, executedAttempts, Math.max(1, effectiveMaxAttempts));
             throw e;
         }
 
-        // 5. 按照指数退避策略计算休眠间隔
+        // 5. 按照指数退避策略计算休眠间隔（对非法非正退避值防呆兜底，杜绝 Thread.sleep 抛出 IllegalArgumentException）
         long effectivePeriod = retryProps != null && retryProps.getPeriod() != null
                 ? retryProps.getPeriod().toMillis() : this.period;
         long effectiveMaxPeriod = retryProps != null && retryProps.getMaxPeriod() != null
@@ -119,50 +143,71 @@ public class AtengFeignRetryer implements Retryer {
 
         long interval;
         if (e.retryAfter() != null) {
+            long boundedMax = Math.max(0L, effectiveMaxPeriod);
             interval = e.retryAfter() - currentTimeMillis();
-            if (interval > effectiveMaxPeriod) {
-                interval = effectiveMaxPeriod;
+            if (interval > boundedMax) {
+                interval = boundedMax;
             }
-            if (interval < 0) {
+            if (interval <= 0) {
+                recordScheduled(clientName, method);
                 return;
             }
         } else {
             interval = calculateSleepInterval(effectivePeriod, effectiveMaxPeriod, attempt);
         }
 
+        recordScheduled(clientName, method);
         log.warn("Feign 客户端 [{}] 请求 [{}] 遭遇建连异常，正在进行第 {}/{} 次弹性重试，退避休眠 {} ms...",
                 clientName, method, attempt - 1, effectiveMaxAttempts - 1, interval);
 
-        try {
-            Thread.sleep(interval);
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-            throw e;
+        if (interval > 0) {
+            try {
+                Thread.sleep(interval);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw e;
+            }
+        }
+    }
+
+    private void recordScheduled(String clientName, Request.HttpMethod method) {
+        if (metricsManager != null) {
+            metricsManager.recordRetry(clientName, method != null ? method.name() : "UNKNOWN", "scheduled");
         }
     }
 
     /**
-     * 计算指数退避休眠间隔（基于带保底下限的 Full Jitter 随机抖动算法）
-     * 避免集群在大规模建连故障恢复时发生重试惊群与波峰叠加效应。
+     * 计算指数退避休眠间隔（基于带保底下限的 Full Jitter 随机抖动算法，严格保证返回值非负）
      *
      * @param effectivePeriod    基础间隔（毫秒）
      * @param effectiveMaxPeriod 最大上限间隔（毫秒）
      * @param attempt            当前重试次数序号（从 1 开始）
-     * @return 实际退避休眠毫秒数
+     * @return 实际退避休眠毫秒数（恒 {@code >= 0}）
      */
     long calculateSleepInterval(long effectivePeriod, long effectiveMaxPeriod, int attempt) {
-        long upper = (long) (effectivePeriod * Math.pow(1.5, attempt - 1));
-        upper = Math.min(upper, effectiveMaxPeriod);
+        if (effectivePeriod <= 0L || effectiveMaxPeriod <= 0L) {
+            return 0L;
+        }
+        int safeAttempt = Math.max(1, attempt);
+        double scaled = effectivePeriod * Math.pow(1.5, safeAttempt - 1);
+        long upper = scaled >= effectiveMaxPeriod ? effectiveMaxPeriod : Math.max(0L, (long) scaled);
+        if (upper <= 0L) {
+            return 0L;
+        }
         long floor = Math.min(effectivePeriod / 2, DEFAULT_MIN_FLOOR_JITTER_MS);
         floor = Math.min(floor, upper);
         if (upper <= floor) {
             return upper;
         }
-        return floor + ThreadLocalRandom.current().nextLong(upper - floor + 1);
+        long bound = upper - floor + 1;
+        if (bound <= 0L) {
+            return upper;
+        }
+        return floor + ThreadLocalRandom.current().nextLong(bound);
     }
 
     /**
-     * 判断异常因果链中是否包含网络建连超时或端口不可达
+     * 判断异常因果链中是否包含网络建连超时、端口不可达或主机路由不可达
      */
     protected boolean isConnectTimeout(Throwable t) {
         return FeignErrorSupport.isConnectTimeoutCause(t);
@@ -206,6 +251,6 @@ public class AtengFeignRetryer implements Retryer {
 
     @Override
     public Retryer clone() {
-        return new AtengFeignRetryer(period, maxPeriod, maxAttempts, properties);
+        return new AtengFeignRetryer(period, maxPeriod, maxAttempts, properties, metricsManager);
     }
 }

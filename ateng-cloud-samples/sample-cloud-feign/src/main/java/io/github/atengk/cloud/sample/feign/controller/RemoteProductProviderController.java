@@ -159,4 +159,51 @@ public class RemoteProductProviderController {
     public ResponseEntity<Void> getHttp204() {
         return ResponseEntity.noContent().build();
     }
+
+    @GetMapping("/external/region/{code}")
+    public io.github.atengk.cloud.sample.feign.model.RegionCodeVO getExternalRegion(@PathVariable("code") Integer code) {
+        return new io.github.atengk.cloud.sample.feign.model.RegionCodeVO(code, "北京市东城区");
+    }
+
+    @GetMapping("/external/optional/{id}")
+    public ResponseEntity<Result<ProductDetailVO>> getExternalOptional(@PathVariable("id") Long id) {
+        if (Long.valueOf(404L).equals(id)) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Result.failure(404, "目标商品不存在"));
+        }
+        if (Long.valueOf(0L).equals(id)) {
+            return ResponseEntity.ok(Result.success(null));
+        }
+        return ResponseEntity.ok(Result.success(new ProductDetailVO(
+                id, "OPT-SKU-" + id, "可选商品-" + id, new BigDecimal("599.00"), 30, 1
+        )));
+    }
+
+    @GetMapping("/external/entity/{id}")
+    public ResponseEntity<Result<ProductDetailVO>> getExternalEntity(@PathVariable("id") Long id) {
+        ProductDetailVO vo = new ProductDetailVO(
+                id, "ENT-SKU-" + id, "带响应头商品-" + id, new BigDecimal("799.00"), 60, 1
+        );
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .header("X-Provider-Version", "v2026")
+                .body(Result.success(vo));
+    }
+
+    @GetMapping("/codec-search")
+    public Result<java.util.Map<String, String>> codecSearch(
+            @RequestParam(value = "keyword", required = false) String keyword,
+            @RequestParam(value = "startTime", required = false) String startTime,
+            @RequestParam(value = "bizDate", required = false) String bizDate,
+            @RequestParam(value = "status", required = false) String status,
+            @RequestParam(value = "statusParam", required = false) String statusParam,
+            @RequestParam(value = "queryTime", required = false) String queryTime) {
+        java.util.Map<String, String> echoed = new java.util.LinkedHashMap<>();
+        echoed.put("keyword", keyword);
+        echoed.put("startTime", startTime);
+        echoed.put("bizDate", bizDate);
+        echoed.put("status", status);
+        echoed.put("statusParam", statusParam);
+        echoed.put("queryTime", queryTime);
+        return Result.success(echoed);
+    }
 }

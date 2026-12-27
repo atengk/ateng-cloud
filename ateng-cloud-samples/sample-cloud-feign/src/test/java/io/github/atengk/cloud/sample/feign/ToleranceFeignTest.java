@@ -57,8 +57,6 @@ import static org.junit.jupiter.api.Assertions.*;
         classes = SampleFeignApplication.class,
         webEnvironment = SpringBootTest.WebEnvironment.DEFINED_PORT,
         properties = {
-                "spring.cloud.nacos.discovery.enabled=false",
-                "spring.cloud.nacos.config.enabled=false",
                 "ateng.cloud.feign.logger-level=HEADERS"
         }
 )

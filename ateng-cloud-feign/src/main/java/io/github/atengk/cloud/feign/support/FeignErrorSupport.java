@@ -12,6 +12,7 @@ import org.springframework.util.StringUtils;
 
 import javax.net.ssl.SSLException;
 import java.net.ConnectException;
+import java.net.NoRouteToHostException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
@@ -22,7 +23,7 @@ import java.util.function.Predicate;
 /**
  * Feign 异常分类映射与因果链转译支持类
  * <p>
- * 统一封装网络建连失败、读超时判定与 HTTP 状态码到 {@link IResultCode} 的标准映射，
+ * 统一封装网络建连失败（含 {@link NoRouteToHostException}）、读超时判定与全量 HTTP 状态码到 {@link IResultCode} 的标准映射，
  * 为错误解码器、弹性重试器及动态代理异常转译拦截器提供无重复的公共判定原语。
  * </p>
  *
@@ -35,7 +36,7 @@ public final class FeignErrorSupport {
     }
 
     /**
-     * 将 Feign HTTP 状态码映射为标准业务错误码
+     * 将 Feign HTTP 状态码映射为标准业务错误码（完整对齐 {@code ateng-boot-core} {@link CommonResultCode}）
      *
      * @param status HTTP 状态码
      * @return 标准结果码
@@ -48,24 +49,43 @@ public final class FeignErrorSupport {
             case 404 -> CommonResultCode.NOT_FOUND;
             case 405 -> CommonResultCode.METHOD_NOT_ALLOWED;
             case 406 -> CommonResultCode.NOT_ACCEPTABLE;
+            case 408 -> CommonResultCode.REQUEST_TIMEOUT;
             case 409 -> CommonResultCode.CONFLICT;
+            case 412 -> CommonResultCode.PRECONDITION_FAILED;
             case 413 -> CommonResultCode.PAYLOAD_TOO_LARGE;
             case 415 -> CommonResultCode.UNSUPPORTED_MEDIA_TYPE;
+            case 422 -> CommonResultCode.UNPROCESSABLE_ENTITY;
+            case 423 -> CommonResultCode.LOCKED;
             case 429 -> CommonResultCode.TOO_MANY_REQUESTS;
-            case 503, 504 -> CommonResultCode.SERVICE_UNAVAILABLE;
+            case 501 -> CommonResultCode.NOT_IMPLEMENTED;
+            case 502 -> CommonResultCode.BAD_GATEWAY;
+            case 503 -> CommonResultCode.SERVICE_UNAVAILABLE;
+            case 504 -> CommonResultCode.GATEWAY_TIMEOUT;
             default -> CommonResultCode.INTERNAL_SERVER_ERROR;
         };
     }
 
     /**
-     * 判断异常因果链中是否包含网络建连超时或端口不可达
+     * 判断 HTTP 状态码是否属于 3xx 重定向响应
+     *
+     * @param status HTTP 状态码
+     * @return true 表示 3xx 重定向状态码
+     */
+    public static boolean isRedirectStatus(int status) {
+        return status >= 300 && status < 400;
+    }
+
+    /**
+     * 判断异常因果链中是否包含网络建连超时、端口不可达或主机路由不可达（均发生在请求发出前）
      *
      * @param throwable 待检测异常
      * @return true 表示属于建连阶段异常
      */
     public static boolean isConnectTimeoutCause(Throwable throwable) {
         return hasCause(throwable, current -> {
-            if (current instanceof ConnectTimeoutException || current instanceof ConnectException) {
+            if (current instanceof ConnectTimeoutException
+                    || current instanceof ConnectException
+                    || current instanceof NoRouteToHostException) {
                 return true;
             }
             String msg = current.getMessage();
@@ -73,6 +93,7 @@ public final class FeignErrorSupport {
                 String lower = msg.toLowerCase(Locale.ROOT);
                 if (lower.contains("connect timed out")
                         || lower.contains("connection refused")
+                        || lower.contains("no route to host")
                         || lower.contains("connect to")) {
                     return !lower.contains("read timed out") && !lower.contains("response timeout");
                 }
@@ -144,7 +165,7 @@ public final class FeignErrorSupport {
                     String.format("Feign 调用下游服务异常: [%s]", methodLabel));
         }
         IResultCode resultCode = resolveTranslatedResultCode(exception);
-        String message = resultCode == CommonResultCode.SERVICE_UNAVAILABLE
+        String message = (resultCode == CommonResultCode.SERVICE_UNAVAILABLE || resultCode == CommonResultCode.GATEWAY_TIMEOUT)
                 ? String.format("Feign 调用下游服务网络异常: [%s], 原始错误: %s", methodLabel, exception.getMessage())
                 : String.format("Feign 调用下游服务异常: [%s], HTTP 状态码: %d", methodLabel, exception.status());
         String traceId = extractTraceIdFromHeaders(exception.responseHeaders());
@@ -177,13 +198,16 @@ public final class FeignErrorSupport {
 
     private static IResultCode resolveTranslatedResultCode(FeignException exception) {
         int status = exception.status();
+        if (status == 504) {
+            return CommonResultCode.GATEWAY_TIMEOUT;
+        }
         if (exception instanceof RetryableException) {
-            if (status <= 0 || status == 503 || status == 504 || isTimeoutOrNetworkCause(exception)) {
+            if (status <= 0 || status == 503 || isTimeoutOrNetworkCause(exception)) {
                 return CommonResultCode.SERVICE_UNAVAILABLE;
             }
             return mapHttpStatusToResultCode(status);
         }
-        if (status == 504 || isTimeoutOrNetworkCause(exception)) {
+        if (isTimeoutOrNetworkCause(exception)) {
             return CommonResultCode.SERVICE_UNAVAILABLE;
         }
         return mapHttpStatusToResultCode(status);

@@ -307,4 +307,133 @@ class AtengFeignLoggerTest {
             classLogger.setLevel(originalLevel);
         }
     }
+
+    @Test
+    @DisplayName("测试 DEBUG+FULL 下跳过二进制/压缩/超限响应防击穿 Payload Guard，且支持大文本截断、扩展敏感头、URL与JSON脱敏")
+    void testDebugFullPayloadGuardTruncationAndDeepMasking() throws Exception {
+        Logger classLogger = (Logger) LoggerFactory.getLogger("test.logger.guard." + System.nanoTime());
+        Level originalLevel = classLogger.getLevel();
+        classLogger.setLevel(Level.DEBUG);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        classLogger.addAppender(appender);
+
+        try {
+            AtengFeignProperties props = new AtengFeignProperties();
+            props.getPayload().setMaxResponseSize(org.springframework.util.unit.DataSize.ofBytes(512));
+            props.getLogging().setMaxBodyLength(org.springframework.util.unit.DataSize.ofBytes(80));
+            props.getLogging().getSensitiveHeaders().add("X-Partner-Secret");
+
+            io.github.atengk.cloud.feign.metrics.FeignMetricsManager metrics =
+                    new io.github.atengk.cloud.feign.metrics.FeignMetricsManager(null, null);
+            AtengFeignLogger feignLogger = new AtengFeignLogger(classLogger, FastOrderClient.class, props, metrics, false);
+
+            // 1. 扩展敏感头识别
+            assertThat(feignLogger.isSensitiveHeader("X-Partner-Secret")).isTrue();
+            assertThat(feignLogger.isSensitiveHeader("x-partner-secret")).isTrue();
+
+            // 2. URL 敏感查询参数脱敏（保留普通参数 page=1）
+            String maskedUrl = feignLogger.maskUrlQueryParams(
+                    "https://api.example.com/v1/orders?page=1&token=superSecretToken999&api_key=abc123456");
+            assertThat(maskedUrl)
+                    .contains("page=1")
+                    .doesNotContain("superSecretToken999")
+                    .doesNotContain("abc123456")
+                    .contains("******");
+
+            // 3. DEBUG + FULL 二进制流响应绝不消耗流（原样透传给下游 Decoder）
+            java.util.concurrent.atomic.AtomicBoolean binaryStreamRead = new java.util.concurrent.atomic.AtomicBoolean(false);
+            java.io.InputStream unreadBinary = new java.io.ByteArrayInputStream(new byte[]{1, 2, 3, 4}) {
+                @Override
+                public synchronized int read(byte[] b, int off, int len) {
+                    binaryStreamRead.set(true);
+                    return super.read(b, off, len);
+                }
+            };
+            Request req = Request.create(Request.HttpMethod.GET, "http://svc/download?token=secret12345",
+                    Collections.emptyMap(), null, StandardCharsets.UTF_8);
+            Response binaryResp = Response.builder()
+                    .status(200).reason("OK").request(req)
+                    .headers(Map.of("Content-Type", List.of("application/octet-stream")))
+                    .body(unreadBinary, 4)
+                    .build();
+            Response returnedBinary = feignLogger.logAndRebufferResponse("FastOrderClient#download()", feign.Logger.Level.FULL, binaryResp, 10L);
+            assertThat(returnedBinary).isSameAs(binaryResp);
+            assertThat(binaryStreamRead.get()).isFalse();
+
+            // 4. DEBUG + FULL 超限 Content-Length 跳过日志缓冲且绝不触发流读取
+            Response oversizedHeaderResp = Response.builder()
+                    .status(200).reason("OK").request(req)
+                    .headers(Map.of("Content-Type", List.of("application/json"), "Content-Length", List.of("4096")))
+                    .body("{}", StandardCharsets.UTF_8)
+                    .build();
+            Response returnedOversized = feignLogger.logAndRebufferResponse("FastOrderClient#big()", feign.Logger.Level.FULL, oversizedHeaderResp, 10L);
+            assertThat(returnedOversized).isSameAs(oversizedHeaderResp);
+            assertThat(metrics.getGovernanceCountersSnapshot().get("payloadGuardRejected")).isGreaterThanOrEqualTo(1L);
+
+            // 5. DEBUG + FULL 无 Content-Length 的 chunked 流超过 maxResponseSize -> 阻断抛 413 PAYLOAD_TOO_LARGE
+            byte[] hugeChunked = ("{\"data\":\"" + "A".repeat(1024) + "\"}").getBytes(StandardCharsets.UTF_8);
+            Response chunkedResp = Response.builder()
+                    .status(200).reason("OK").request(req)
+                    .headers(Map.of("Content-Type", List.of("application/json")))
+                    .body(new java.io.ByteArrayInputStream(hugeChunked), null)
+                    .build();
+            io.github.atengk.boot.core.exception.BusinessException ex413 =
+                    org.junit.jupiter.api.Assertions.assertThrows(
+                            io.github.atengk.boot.core.exception.BusinessException.class,
+                            () -> feignLogger.logAndRebufferResponse("FastOrderClient#chunked()", feign.Logger.Level.FULL, chunkedResp, 10L));
+            assertThat(ex413.getCode()).isEqualTo(io.github.atengk.boot.core.code.CommonResultCode.PAYLOAD_TOO_LARGE.getCode());
+
+            // 6. DEBUG + FULL 合规 JSON 体执行敏感字段脱敏 + maxBodyLength(80B) 截断，且返回可重复读的完整原始响应体
+            appender.list.clear();
+            String jsonBody = "{\"username\":\"ateng\",\"password\":\"MyPass123456\",\"mobile\":\"13800138000\",\"desc\":\""
+                    + "x".repeat(120) + "\"}";
+            Response jsonResp = Response.builder()
+                    .status(200).reason("OK").request(req)
+                    .headers(Map.of("Content-Type", List.of("application/json")))
+                    .body(jsonBody, StandardCharsets.UTF_8)
+                    .build();
+            Response rebuffered = feignLogger.logAndRebufferResponse("FastOrderClient#json()", feign.Logger.Level.FULL, jsonResp, 10L);
+            String bodyLog = appender.list.stream()
+                    .map(ILoggingEvent::getFormattedMessage)
+                    .collect(java.util.stream.Collectors.joining("\n"));
+            assertThat(bodyLog)
+                    .contains("ateng")
+                    .doesNotContain("MyPass123456")
+                    .contains("truncated");
+            // 还原给下游 Decoder 的响应体必须保持 100% 原始完整未截断未脱敏
+            String restoredPayload = new String(rebuffered.body().asInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertThat(restoredPayload).isEqualTo(jsonBody);
+
+            // 7. DEBUG + FULL 下非 2xx（HTTP 500 超大 chunked 错误体与 HTTP 404）绝不抛出 413 掩盖真实故障码，原样透传给 ErrorDecoder/dismiss404
+            byte[] hugeErrorChunked = ("<html>500 Fatal: " + "E".repeat(2048) + "</html>").getBytes(StandardCharsets.UTF_8);
+            Response huge500Chunked = Response.builder()
+                    .status(500).reason("Internal Server Error").request(req)
+                    .headers(Map.of("Content-Type", List.of("text/html")))
+                    .body(new java.io.ByteArrayInputStream(hugeErrorChunked), null)
+                    .build();
+            Response passthrough500 = feignLogger.logAndRebufferResponse("FastOrderClient#fail500()", feign.Logger.Level.FULL, huge500Chunked, 10L);
+            assertThat(passthrough500).isSameAs(huge500Chunked);
+
+            Response resp404Chunked = Response.builder()
+                    .status(404).reason("Not Found").request(req)
+                    .headers(Map.of("Content-Type", List.of("application/json")))
+                    .body(new java.io.ByteArrayInputStream(hugeErrorChunked), null)
+                    .build();
+            Response passthrough404 = feignLogger.logAndRebufferResponse("FastOrderClient#dismiss404()", feign.Logger.Level.FULL, resp404Chunked, 10L);
+            assertThat(passthrough404).isSameAs(resp404Chunked);
+
+            // 8. logIOException 超过慢调用阈值时同样触发 WARN 与 io_error 指标
+            appender.list.clear();
+            props.setSlowCallThreshold(Duration.ofMillis(100));
+            feignLogger.logIOException("FastOrderClient#timeout()", feign.Logger.Level.BASIC,
+                    new java.net.SocketTimeoutException("Read timed out"), 250L);
+            assertThat(appender.list).anyMatch(e -> e.getLevel() == Level.WARN
+                    && e.getFormattedMessage().contains("SocketTimeoutException"));
+            assertThat(metrics.getGovernanceCountersSnapshot().get("slowCalls")).isEqualTo(1L);
+        } finally {
+            classLogger.detachAppender(appender);
+            classLogger.setLevel(originalLevel);
+        }
+    }
 }

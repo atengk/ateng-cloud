@@ -14,11 +14,17 @@ spring:
       discovery:
         enabled: true
         namespace: YOUR_NAMESPACE
+        # 本地单机回环联调建议绑定 127.0.0.1，避免多网卡或防火墙干扰本机 Feign 自调
+        ip: 127.0.0.1
       config:
         enabled: false
 
 ateng:
   cloud:
+    nacos:
+      drain-timeout: 100ms
+      loadbalancer:
+        cache-ttl: 2s
     feign:
-      # 本地调试激活全量报文日志
-      logger-level: FULL
+      # 本地调试可按需调整日志级别（支持 DEBUG + FULL 安全防爆截断）
+      logger-level: HEADERS

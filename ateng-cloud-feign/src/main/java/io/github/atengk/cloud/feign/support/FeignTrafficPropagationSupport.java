@@ -4,6 +4,8 @@ import io.github.atengk.cloud.feign.constant.FeignHeaderConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.core.env.Environment;
+import org.springframework.lang.Nullable;
 import org.springframework.util.ClassUtils;
 import org.springframework.util.StringUtils;
 
@@ -113,6 +115,41 @@ public final class FeignTrafficPropagationSupport {
      */
     public static boolean isTrafficAvailable() {
         return TRAFFIC_AVAILABLE;
+    }
+
+    /**
+     * 解析与 {@code ateng-cloud-traffic} 对齐的动态流量染色标头名称
+     * （读取 {@code ateng.cloud.traffic.header-name}，未配置时回退默认 {@code X-Traffic-Tag}）
+     *
+     * @param environment Spring 环境对象（可为空）
+     * @return 生效的流量标签 HTTP 标头名称
+     */
+    public static String resolveTrafficHeaderName(@Nullable Environment environment) {
+        if (environment != null) {
+            String configured = FeignContextHeaderSupport.normalizeBounded(
+                    environment.getProperty("ateng.cloud.traffic.header-name"),
+                    FeignContextHeaderSupport.MAX_HEADER_VALUE_LENGTH);
+            if (configured != null) {
+                return configured;
+            }
+        }
+        return FeignHeaderConstants.TRAFFIC_TAG;
+    }
+
+    /**
+     * 判断是否允许向出站 Feign 请求透传灰度流量染色标头
+     * （与 {@code ateng-cloud-traffic} 的 {@code enabled} 及 {@code lane-continuity} 配置保持严格一致）
+     *
+     * @param environment Spring 环境对象（可为空）
+     * @return true 表示允许透传灰度流量元数据，false 表示按流量模块配置静默跳过
+     */
+    public static boolean isTrafficPropagationEnabled(@Nullable Environment environment) {
+        if (environment == null) {
+            return true;
+        }
+        boolean trafficEnabled = environment.getProperty("ateng.cloud.traffic.enabled", Boolean.class, Boolean.TRUE);
+        boolean laneContinuity = environment.getProperty("ateng.cloud.traffic.lane-continuity", Boolean.class, Boolean.TRUE);
+        return trafficEnabled && laneContinuity;
     }
 
     /**

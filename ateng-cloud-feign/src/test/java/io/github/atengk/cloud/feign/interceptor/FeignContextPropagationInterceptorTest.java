@@ -77,13 +77,15 @@ class FeignContextPropagationInterceptorTest {
         template.method(Request.HttpMethod.GET);
         template.target("http://demo-service/test");
 
-        // 模拟外部意外写入了 "null" 脏字面量
-        template.header("X-Dirty-Null", "null");
+        // 模拟受管标头含 "null" 脏字面量，以及非受管第三方自定义业务头也恰好为 "null"
+        template.header(FeignHeaderConstants.USER_ID, "null");
+        template.header(FeignHeaderConstants.TENANT_ID, "NULL");
+        template.header("X-Custom-Biz-Null", "null");
         template.header("X-Valid-Header", "hello");
 
         interceptor.apply(template);
 
-        // 验证未注入项完全不存在
+        // 验证未注入项与受管脏 "null" 标头均被清理移除
         assertThat(template.headers()).doesNotContainKey(FeignHeaderConstants.TRACE_ID);
         assertThat(template.headers()).doesNotContainKey(FeignHeaderConstants.USER_ID);
         assertThat(template.headers()).doesNotContainKey(FeignHeaderConstants.TENANT_ID);
@@ -92,9 +94,8 @@ class FeignContextPropagationInterceptorTest {
         assertThat(template.headers()).doesNotContainKey(FeignHeaderConstants.SAME_TOKEN);
         assertThat(template.headers()).doesNotContainKey(FeignHeaderConstants.SA_SAME_TOKEN);
 
-        // 验证脏 "null" 标头被防御性清洗移除
-        assertThat(template.headers()).doesNotContainKey("X-Dirty-Null");
-        // 验证正常标头保留
+        // 验证非受管业务自定义标头严禁被误删
+        assertThat(getHeader(template, "X-Custom-Biz-Null")).isEqualTo("null");
         assertThat(getHeader(template, "X-Valid-Header")).isEqualTo("hello");
     }
 
@@ -191,6 +192,136 @@ class FeignContextPropagationInterceptorTest {
 
         assertThat(getHeader(template, FeignHeaderConstants.USER_ID)).isEqualTo("user-clean");
         assertThat(getHeader(template, FeignHeaderConstants.TENANT_ID)).isEqualTo("tenant-clean");
+    }
+
+    @Test
+    @DisplayName("测试外部客户端隔离（exclude-clients / propagate-same-token=false / propagate-context=false）防 Same-Token 外泄")
+    void testExternalClientIsolationBlocksSameTokenAndContextLeak() {
+        UserContextHolder.setUserId("internal-user");
+        TenantContextHolder.setTenantId("internal-tenant");
+        MDC.put("traceId", "trace-leak-guard");
+
+        io.github.atengk.cloud.feign.properties.AtengFeignProperties props =
+                new io.github.atengk.cloud.feign.properties.AtengFeignProperties();
+        props.getContext().getExcludeClients().add("external-partner-api");
+
+        io.github.atengk.cloud.feign.properties.AtengFeignClientProperties noTokenClient =
+                new io.github.atengk.cloud.feign.properties.AtengFeignClientProperties();
+        noTokenClient.setPropagateSameToken(false);
+        props.getClients().put("semi-trusted-api", noTokenClient);
+
+        io.github.atengk.cloud.feign.properties.AtengFeignClientProperties noCtxClient =
+                new io.github.atengk.cloud.feign.properties.AtengFeignClientProperties();
+        noCtxClient.setPropagateContext(false);
+        props.getClients().put("public-webhook", noCtxClient);
+
+        FeignContextPropagationInterceptor interceptor = new FeignContextPropagationInterceptor(
+                () -> "super-secret-same-token", props, new org.springframework.mock.env.MockEnvironment());
+
+        // 1. 命中 context.exclude-clients -> 所有内部上下文与 Same-Token 全部阻断
+        RequestTemplate externalTpl = new RequestTemplate();
+        externalTpl.feignTarget(new feign.Target.HardCodedTarget<>(Object.class, "external-partner-api", "https://partner.example"));
+        interceptor.apply(externalTpl);
+        assertThat(externalTpl.headers()).isEmpty();
+
+        // 2. propagate-same-token=false -> 不外泄 Same-Token，但可透传业务上下文
+        RequestTemplate semiTpl = new RequestTemplate();
+        semiTpl.feignTarget(new feign.Target.HardCodedTarget<>(Object.class, "semi-trusted-api", "https://semi.example"));
+        interceptor.apply(semiTpl);
+        assertThat(semiTpl.headers()).doesNotContainKey(FeignHeaderConstants.SAME_TOKEN);
+        assertThat(semiTpl.headers()).doesNotContainKey(FeignHeaderConstants.SA_SAME_TOKEN);
+        assertThat(semiTpl.headers()).doesNotContainKey(FeignHeaderConstants.SAME_TOKEN_UPPER);
+        assertThat(getHeader(semiTpl, FeignHeaderConstants.TRACE_ID)).isEqualTo("trace-leak-guard");
+
+        // 3. 仅设置 propagate-context=false 时默认联动阻断 Same-Token（Fail-Closed 防外泄）
+        RequestTemplate noCtxTpl = new RequestTemplate();
+        noCtxTpl.feignTarget(new feign.Target.HardCodedTarget<>(Object.class, "public-webhook", "http://internal-gw"));
+        interceptor.apply(noCtxTpl);
+        assertThat(noCtxTpl.headers()).doesNotContainKey(FeignHeaderConstants.USER_ID);
+        assertThat(noCtxTpl.headers()).doesNotContainKey(FeignHeaderConstants.TENANT_ID);
+        assertThat(noCtxTpl.headers()).doesNotContainKey(FeignHeaderConstants.SAME_TOKEN);
+
+        // 4. 显式设置 propagate-context=false 且 propagate-same-token=true 时仅注入 Same-Token
+        noCtxClient.setPropagateSameToken(true);
+        RequestTemplate tokenOnlyTpl = new RequestTemplate();
+        tokenOnlyTpl.feignTarget(new feign.Target.HardCodedTarget<>(Object.class, "public-webhook", "http://internal-gw"));
+        interceptor.apply(tokenOnlyTpl);
+        assertThat(tokenOnlyTpl.headers()).doesNotContainKey(FeignHeaderConstants.USER_ID);
+        assertThat(getHeader(tokenOnlyTpl, FeignHeaderConstants.SAME_TOKEN)).isEqualTo("super-secret-same-token");
+
+        // 5. 高优先级 contextId 命中 exclude-clients 时，绝不被低优先级服务名 propagate-same-token=true 反向覆写
+        io.github.atengk.cloud.feign.properties.AtengFeignClientProperties serviceAllowToken =
+                new io.github.atengk.cloud.feign.properties.AtengFeignClientProperties();
+        serviceAllowToken.setPropagateSameToken(true);
+        props.getClients().put("shared-partner-svc", serviceAllowToken);
+        props.getContext().getExcludeClients().add("blockedPartnerCtx");
+        assertThat(io.github.atengk.cloud.feign.support.FeignTargetSupport.resolveClientPropagateSameToken(
+                props, java.util.List.of("blockedPartnerCtx", "shared-partner-svc"))).isFalse();
+    }
+
+    @Test
+    @DisplayName("测试 Accept-Language、X-Origin-Service、白名单 passthrough-headers（含 Hop-by-Hop 硬黑名单）与 Traffic 配置对齐")
+    void testLocaleOriginPassthroughAndTrafficConfigAlignment() {
+        org.springframework.context.i18n.LocaleContext previousLocale =
+                org.springframework.context.i18n.LocaleContextHolder.getLocaleContext();
+        try {
+            org.springframework.context.i18n.LocaleContextHolder.setLocale(java.util.Locale.SIMPLIFIED_CHINESE);
+            TrafficContextHolder.setContext(TrafficContext.of("gray-v9", "lane-pay", "rule-9"));
+
+            org.springframework.mock.web.MockHttpServletRequest servletReq =
+                    new org.springframework.mock.web.MockHttpServletRequest("GET", "/orders");
+            servletReq.addHeader("X-Biz-Channel", "mini-app");
+            servletReq.addHeader("Host", "evil.host");
+            servletReq.addHeader("Transfer-Encoding", "chunked");
+            servletReq.addHeader("Connection", "keep-alive");
+            org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                    new org.springframework.web.context.request.ServletRequestAttributes(servletReq));
+
+            io.github.atengk.cloud.feign.properties.AtengFeignProperties props =
+                    new io.github.atengk.cloud.feign.properties.AtengFeignProperties();
+            props.getContext().setPassthroughHeaders(java.util.List.of(
+                    "X-Biz-Channel", "Host", "Transfer-Encoding", "Connection"));
+
+            org.springframework.mock.env.MockEnvironment env = new org.springframework.mock.env.MockEnvironment()
+                    .withProperty("spring.application.name", "order-service")
+                    .withProperty("ateng.cloud.traffic.header-name", "X-Custom-Gray");
+
+            FeignContextPropagationInterceptor interceptor =
+                    new FeignContextPropagationInterceptor(null, props, env);
+            RequestTemplate tpl = new RequestTemplate();
+            tpl.target("http://product-service/api");
+            interceptor.apply(tpl);
+
+            assertThat(getHeader(tpl, FeignHeaderConstants.ACCEPT_LANGUAGE)).isEqualTo("zh-CN");
+            assertThat(getHeader(tpl, FeignHeaderConstants.ORIGIN_SERVICE)).isEqualTo("order-service");
+            assertThat(getHeader(tpl, "X-Biz-Channel")).isEqualTo("mini-app");
+            // Hop-by-Hop 传输头硬黑名单绝不可透传
+            assertThat(tpl.headers()).doesNotContainKeys("Host", "Transfer-Encoding", "Connection");
+            // 对齐 ateng-cloud-traffic 动态自定义头名与泳道/规则
+            assertThat(getHeader(tpl, "X-Custom-Gray")).isEqualTo("gray-v9");
+            assertThat(getHeader(tpl, FeignHeaderConstants.TRAFFIC_LANE)).isEqualTo("lane-pay");
+            assertThat(getHeader(tpl, FeignHeaderConstants.TRAFFIC_RULE)).isEqualTo("rule-9");
+            assertThat(tpl.headers()).doesNotContainKey(FeignHeaderConstants.TRAFFIC_TAG);
+
+            // 对齐 ateng-cloud-traffic: lane-continuity=false 或 enabled=false 时均静默跳过灰度传播
+            org.springframework.mock.env.MockEnvironment noContinuityEnv = new org.springframework.mock.env.MockEnvironment()
+                    .withProperty("ateng.cloud.traffic.lane-continuity", "false");
+            RequestTemplate tplNoContinuity = new RequestTemplate();
+            new FeignContextPropagationInterceptor(null, props, noContinuityEnv).apply(tplNoContinuity);
+            assertThat(tplNoContinuity.headers()).doesNotContainKeys(
+                    FeignHeaderConstants.TRAFFIC_TAG,
+                    FeignHeaderConstants.TRAFFIC_LANE,
+                    FeignHeaderConstants.TRAFFIC_RULE);
+
+            org.springframework.mock.env.MockEnvironment disabledTrafficEnv = new org.springframework.mock.env.MockEnvironment()
+                    .withProperty("ateng.cloud.traffic.enabled", "false");
+            RequestTemplate tpl2 = new RequestTemplate();
+            new FeignContextPropagationInterceptor(null, props, disabledTrafficEnv).apply(tpl2);
+            assertThat(tpl2.headers()).doesNotContainKey(FeignHeaderConstants.TRAFFIC_TAG);
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+            org.springframework.context.i18n.LocaleContextHolder.setLocaleContext(previousLocale);
+        }
     }
 
     private String getHeader(RequestTemplate template, String headerName) {
