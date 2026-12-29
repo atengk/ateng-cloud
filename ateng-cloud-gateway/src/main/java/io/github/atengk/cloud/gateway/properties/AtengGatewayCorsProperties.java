@@ -38,6 +38,15 @@ public class AtengGatewayCorsProperties {
     private Duration defaultMaxAge = Duration.ofHours(1);
 
     /**
+     * 允许放行的非 {@code http}/{@code https} 自定义安全 Origin 协议名列表（Opt-in 顶层全局上限，默认空集合保持 100% Fail-Closed）
+     *
+     * <p>用于适配现代桌面壳与混合壳（如 Tauri {@code tauri}、Capacitor {@code capacitor}、Electron {@code app}），
+     * 填写纯 RFC 3986 协议名（不含 {@code ://}，大小写不敏感）；永久危险协议黑名单（如 {@code javascript}、{@code file}、{@code data} 等）
+     * 无论是否配置均不可绕过。</p>
+     */
+    private List<String> allowedCustomSchemes = new ArrayList<>();
+
+    /**
      * 低优先级兜底声明式动态路径 CORS 规则列表（自定义 {@code ReactiveCorsOriginProvider} Bean 优先级高于此配置）
      */
     @NestedConfigurationProperty
@@ -75,6 +84,14 @@ public class AtengGatewayCorsProperties {
         this.defaultMaxAge = defaultMaxAge;
     }
 
+    public List<String> getAllowedCustomSchemes() {
+        return allowedCustomSchemes;
+    }
+
+    public void setAllowedCustomSchemes(List<String> allowedCustomSchemes) {
+        this.allowedCustomSchemes = allowedCustomSchemes != null ? allowedCustomSchemes : new ArrayList<>();
+    }
+
     public List<CorsRuleProperties> getRules() {
         return rules;
     }
@@ -99,7 +116,8 @@ public class AtengGatewayCorsProperties {
         private boolean publicReadOnly = false;
 
         /**
-         * 允许的跨站来源列表（支持精确 {@code scheme://host[:port]}；非 {@code publicReadOnly} 模式下允许使用 {@code *} 且不可与 {@code allowCredentials=true} 并存）
+         * 允许的跨站来源列表（支持精确 {@code scheme://host[:port]}，非 {@code http}/{@code https} 来源须同时在顶层
+         * {@code allowed-custom-schemes} 中显式放行；非 {@code publicReadOnly} 模式下允许使用 {@code *} 且不可与 {@code allowCredentials=true} 并存）
          */
         private List<String> allowedOrigins = new ArrayList<>();
 

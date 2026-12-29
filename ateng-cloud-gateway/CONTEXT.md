@@ -197,8 +197,12 @@ _Avoid_: 放开 HTTP 2MB 限制, 无界 WS 帧缓存
 _Avoid_: 全局匿名放行, 覆盖exclude-paths, 跳过全部安全头清洗
 
 **Dynamic Path-Scoped CORS**:
-面向多第三方前端接入的网关边缘响应式动态跨域治理机制：按请求路径与运行时注册的允许来源白名单异步校验跨站 `Origin` 并锁定权威 CORS 响应头（严禁通配来源与凭证并存），兼容非凭证 `*, Authorization` 预检、无 `Origin` 补写 `Vary: Origin` 防 CDN 投毒、可信反代同源判定及 Nacos 规则热更，未命中策略或未注册扩展时平滑退让至网关静态全局 CORS 配置。
+面向多第三方前端与现代桌面/混合壳接入的网关边缘响应式动态跨域治理机制：按请求路径与运行时注册的允许来源白名单异步校验跨站 `Origin` 并锁定权威 CORS 响应头（严禁通配来源与凭证并存），兼容非凭证 `*, Authorization` 预检、无 `Origin` 补写 `Vary: Origin` 防 CDN 投毒、可信反代同源判定、Opt-in 自定义安全 Origin 协议放行及 Nacos 规则热更，未命中策略或未注册扩展时平滑退让至网关静态全局 CORS 配置。
 _Avoid_: 全局放开CORS, 同步CorsSource, 通配Origin凭证
+
+**Custom Origin Scheme Opt-in**:
+通过网关顶层白名单显式放行 `http`/`https` 之外的合法层级桌面或混合壳 Origin 协议（如 `tauri`、`capacitor`、`app`）、并受不可绕过的永久危险协议黑名单约束的边界机制。
+_Avoid_: 放开任意协议, 自定义协议通配, 禁用Origin校验
 
 **Two-Stage Filter Pipeline**:
 网关严格划分的“阶段 1：9 个边缘 `WebFilter`（安全响应头 → 链路追踪 → 全量访问审计 → 路径规范化 → 真实 IP → IP 拦截 → 敏感头清洗 → 动态 CORS → OpenAPI 守卫）+ 阶段 2：6 个路由后 `GlobalFilter`（API 签名 → Sa-Token 鉴权 → 边缘混合加解密 → 多租户隔离 → 流量染色 → 限流 429/403 转译）”两阶段单调无碰撞管道拓扑，确保访问审计零盲区与边缘安全先于任何控制面组件。

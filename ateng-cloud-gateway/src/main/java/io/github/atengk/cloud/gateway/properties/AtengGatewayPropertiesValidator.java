@@ -1,6 +1,7 @@
 package io.github.atengk.cloud.gateway.properties;
 
 import io.github.atengk.boot.core.util.CidrMatcher;
+import io.github.atengk.cloud.gateway.model.GatewayCorsPolicy;
 import io.github.atengk.cloud.gateway.util.GatewayPathNormalizer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -181,6 +182,32 @@ public final class AtengGatewayPropertiesValidator {
         }
         validatePositiveDuration(cors.getResolveTimeout(), "ateng.cloud.gateway.cors.resolve-timeout");
         validateNonNegativeDuration(cors.getDefaultMaxAge(), "ateng.cloud.gateway.cors.default-max-age");
+
+        List<String> allowedCustomSchemes = cors.getAllowedCustomSchemes();
+        if (allowedCustomSchemes != null) {
+            for (String rawScheme : allowedCustomSchemes) {
+                if (rawScheme == null) {
+                    continue;
+                }
+                if (GatewayPathNormalizer.containsControlChars(rawScheme)) {
+                    throw new IllegalArgumentException(
+                            "ateng.cloud.gateway.cors.allowed-custom-schemes 禁止包含 CR/LF 或 ASCII 控制字符");
+                }
+                if (!StringUtils.hasText(rawScheme)) {
+                    continue;
+                }
+                String normalizedScheme = rawScheme.trim().toLowerCase(Locale.ROOT);
+                if (!GatewayCorsPolicy.isValidSchemeSyntax(normalizedScheme)) {
+                    throw new IllegalArgumentException(
+                            "ateng.cloud.gateway.cors.allowed-custom-schemes 包含非法协议名（须符合 RFC 3986 语法且不含 ://）: " + rawScheme);
+                }
+                if (GatewayCorsPolicy.isForbiddenScheme(normalizedScheme)) {
+                    throw new IllegalArgumentException(
+                            "ateng.cloud.gateway.cors.allowed-custom-schemes 禁止配置永久危险协议: " + rawScheme);
+                }
+            }
+        }
+
         if (cors.getRules() == null) {
             return;
         }
@@ -196,10 +223,22 @@ public final class AtengGatewayPropertiesValidator {
             if (rule.isPublicReadOnly() && rule.isAllowCredentials()) {
                 throw new IllegalArgumentException(prefix + " 禁止同时开启 public-read-only=true 与 allow-credentials=true");
             }
-            if (rule.isAllowCredentials() && rule.getAllowedOrigins() != null) {
+            if (rule.getAllowedOrigins() != null) {
                 for (String origin : rule.getAllowedOrigins()) {
-                    if (origin != null && "*".equals(origin.trim())) {
-                        throw new IllegalArgumentException(prefix + " 严禁同时配置 allowed-origins=* 与 allow-credentials=true");
+                    if (!StringUtils.hasText(origin)) {
+                        continue;
+                    }
+                    String trimmed = origin.trim();
+                    if ("*".equals(trimmed)) {
+                        if (rule.isAllowCredentials()) {
+                            throw new IllegalArgumentException(prefix + " 严禁同时配置 allowed-origins=* 与 allow-credentials=true");
+                        }
+                        continue;
+                    }
+                    if (!rule.isPublicReadOnly()
+                            && GatewayCorsPolicy.normalizeConfiguredOrigin(origin, allowedCustomSchemes) == null) {
+                        throw new IllegalArgumentException(
+                                prefix + ".allowed-origins 包含非法或未在 allowed-custom-schemes 中放行的 Origin: " + origin);
                     }
                 }
             }

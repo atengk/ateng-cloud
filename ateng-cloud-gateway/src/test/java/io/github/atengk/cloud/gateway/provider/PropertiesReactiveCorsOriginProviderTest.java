@@ -111,4 +111,32 @@ class PropertiesReactiveCorsOriginProviderTest {
         props.setRules(List.of(invalid));
         assertThrows(IllegalArgumentException.class, provider::hasConfiguredRules);
     }
+
+    @Test
+    @DisplayName("顶层 allowedCustomSchemes 透传至 YAML 规则并纳入热更快照指纹感知变更")
+    void testAllowedCustomSchemesPropagationAndHotReloadSignature() {
+        AtengGatewayCorsProperties props = new AtengGatewayCorsProperties();
+        props.setAllowedCustomSchemes(new ArrayList<>(List.of("tauri")));
+
+        CorsRuleProperties desktopRule = new CorsRuleProperties();
+        desktopRule.setPathPatterns(List.of("/api/desktop/**"));
+        desktopRule.setAllowedOrigins(List.of("TAURI://LocalHost/", "https://web.example.com"));
+        desktopRule.setAllowCredentials(true);
+        props.setRules(new ArrayList<>(List.of(desktopRule)));
+
+        PropertiesReactiveCorsOriginProvider provider = new PropertiesReactiveCorsOriginProvider(props);
+        assertTrue(provider.hasRawConfiguredRules());
+        assertTrue(provider.hasConfiguredRules());
+
+        GatewayCorsPolicy policy = provider.resolve(
+                MockServerWebExchange.from(MockServerHttpRequest.get("/api/desktop/info").build())).block();
+        assertNotNull(policy);
+        assertTrue(policy.isOriginAllowed("tauri://localhost"));
+        assertTrue(policy.isOriginAllowed("https://web.example.com"));
+        assertEquals(java.util.Set.of("tauri"), policy.getAllowedCustomSchemes());
+
+        // 运行期热更移除顶层 allowedCustomSchemes 后，快照指纹必须变化并触发重编译拦截残留的 tauri://localhost
+        props.setAllowedCustomSchemes(new ArrayList<>());
+        assertThrows(IllegalArgumentException.class, provider::hasConfiguredRules);
+    }
 }

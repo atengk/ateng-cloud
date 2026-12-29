@@ -64,6 +64,8 @@ public class PropertiesReactiveCorsOriginProvider implements ReactiveCorsOriginP
             return 0;
         }
         int hash = 1;
+        // 顶层自定义协议白名单变化会影响规则编译结果，必须纳入热更快照指纹
+        hash = 31 * hash + Objects.hashCode(properties.getAllowedCustomSchemes());
         for (CorsRuleProperties rule : properties.getRules()) {
             if (rule == null) {
                 hash = 31 * hash;
@@ -99,12 +101,14 @@ public class PropertiesReactiveCorsOriginProvider implements ReactiveCorsOriginP
             if (patterns.isEmpty()) {
                 continue;
             }
-            compiled.add(new CompiledCorsRule(List.copyOf(patterns), buildPolicy(rule)));
+            compiled.add(new CompiledCorsRule(
+                    List.copyOf(patterns),
+                    buildPolicy(rule, properties.getAllowedCustomSchemes())));
         }
         return compiled.isEmpty() ? List.of() : List.copyOf(compiled);
     }
 
-    private static GatewayCorsPolicy buildPolicy(CorsRuleProperties rule) {
+    private static GatewayCorsPolicy buildPolicy(CorsRuleProperties rule, List<String> allowedCustomSchemes) {
         if (rule.isPublicReadOnly()) {
             if (rule.isAllowCredentials()) {
                 throw new IllegalArgumentException("publicReadOnly=true 的 CORS 规则严禁同时开启 allowCredentials=true");
@@ -118,6 +122,7 @@ public class PropertiesReactiveCorsOriginProvider implements ReactiveCorsOriginP
         }
 
         GatewayCorsPolicy.Builder builder = GatewayCorsPolicy.builder()
+                .allowedCustomSchemes(allowedCustomSchemes)
                 .allowedOrigins(rule.getAllowedOrigins())
                 .allowCredentials(rule.isAllowCredentials())
                 .maxAge(rule.getMaxAge());
@@ -147,10 +152,25 @@ public class PropertiesReactiveCorsOriginProvider implements ReactiveCorsOriginP
     }
 
     /**
-     * 判断当前配置解析器是否包含有效路径规则（实时感知动态热更）
+     * 判断当前配置解析器是否包含有效路径规则（实时感知动态热更并触发规则编译）
      */
     public boolean hasConfiguredRules() {
         return !currentCompiledRules().isEmpty();
+    }
+
+    /**
+     * 轻量判断原始配置是否声明了至少一条非空路径模式（不触发规则编译，供过滤器前置判定并由解析域统一容错防 500）
+     */
+    public boolean hasRawConfiguredRules() {
+        if (properties == null || properties.getRules() == null || properties.getRules().isEmpty()) {
+            return false;
+        }
+        for (CorsRuleProperties rule : properties.getRules()) {
+            if (rule != null && hasNonBlankItem(rule.getPathPatterns())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override

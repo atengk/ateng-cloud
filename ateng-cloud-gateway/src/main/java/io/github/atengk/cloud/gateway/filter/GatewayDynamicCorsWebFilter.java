@@ -117,7 +117,8 @@ public class GatewayDynamicCorsWebFilter implements WebFilter, Ordered {
     }
 
     private List<ReactiveCorsOriginProvider> activeProviders() {
-        boolean hasFallbackRules = propertiesFallbackProvider != null && propertiesFallbackProvider.hasConfiguredRules();
+        // 轻量判定是否存在声明式规则，把实际规则编译延迟至 resolveSingle 受控容错域，防止 Nacos 热更非法配置导致过滤链直抛 500
+        boolean hasFallbackRules = propertiesFallbackProvider != null && propertiesFallbackProvider.hasRawConfiguredRules();
         if (customProviders.isEmpty() && !hasFallbackRules) {
             return List.of();
         }
@@ -183,7 +184,8 @@ public class GatewayDynamicCorsWebFilter implements WebFilter, Ordered {
             return chain.filter(exchange);
         }
 
-        String normalizedOrigin = GatewayCorsPolicy.normalizeOrigin(rawOrigin);
+        List<String> allowedCustomSchemes = properties != null ? properties.getAllowedCustomSchemes() : null;
+        String normalizedOrigin = GatewayCorsPolicy.normalizeOrigin(rawOrigin, allowedCustomSchemes);
         if (!isCrossOriginSafely(request, normalizedOrigin)) {
             return chain.filter(exchange);
         }
@@ -570,6 +572,7 @@ public class GatewayDynamicCorsWebFilter implements WebFilter, Ordered {
         if (!StringUtils.hasText(scheme) || !StringUtils.hasText(host)) {
             return null;
         }
+        // 反代同源判定强制仅限 http/https，绝不采纳 allowedCustomSchemes 防伪造 X-Forwarded-Proto 绕过跨域校验
         return GatewayCorsPolicy.normalizeOrigin(scheme + "://" + host);
     }
 

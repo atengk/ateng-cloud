@@ -352,6 +352,139 @@ class GatewayDynamicCorsWebFilterTest {
         assertTrue(expose.contains(GatewayConstants.X_SIGNATURE));
     }
 
+    @Test
+    @DisplayName("Opt-in allowedCustomSchemes 默认拒止 tauri://localhost，开启后放行预检/实际请求与 publicReadOnly 并强守全局上限与黑名单")
+    void shouldEnforceCustomSchemesOptInGlobalCeilingAndPermanentBlacklist() {
+        // 1. 默认（未配置 allowedCustomSchemes）即使 publicReadOnly 也拒止 tauri://localhost
+        AtengGatewayCorsProperties defaultProps = new AtengGatewayCorsProperties();
+        CorsRuleProperties wellKnown = new CorsRuleProperties();
+        wellKnown.setPathPatterns(List.of("/.well-known/**"));
+        wellKnown.setPublicReadOnly(true);
+        defaultProps.setRules(List.of(wellKnown));
+
+        GatewayDynamicCorsWebFilter defaultFilter = new GatewayDynamicCorsWebFilter(defaultProps, List.of(), objectMapper);
+        MockServerWebExchange defaultTauriEx = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/.well-known/openid-configuration")
+                        .header(HttpHeaders.ORIGIN, "tauri://localhost")
+                        .build());
+        defaultFilter.filter(defaultTauriEx, ex -> Mono.empty()).block();
+        assertEquals(HttpStatus.FORBIDDEN, defaultTauriEx.getResponse().getStatusCode());
+        assertNull(defaultTauriEx.getResponse().getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
+
+        // 2. 开启顶层 allowedCustomSchemes=[tauri]（混配黑名单 file/javascript 仍应被静默剔除拒止）
+        AtengGatewayCorsProperties optInProps = new AtengGatewayCorsProperties();
+        optInProps.setAllowedCustomSchemes(List.of("tauri", "file", "javascript", "jndi"));
+        CorsRuleProperties desktopRule = new CorsRuleProperties();
+        desktopRule.setPathPatterns(List.of("/api/desktop/**"));
+        desktopRule.setAllowedOrigins(List.of("tauri://localhost"));
+        desktopRule.setAllowCredentials(true);
+        optInProps.setRules(List.of(wellKnown, desktopRule));
+
+        // 自定义 Provider 试图额外放行未在全局放开的 app://desktop -> 必须受全局天花板拦截
+        ReactiveCorsOriginProvider customProvider = exchange -> {
+            if (exchange.getRequest().getPath().value().startsWith("/oauth2/")) {
+                return Mono.just(GatewayCorsPolicy.builder()
+                        .allowedCustomSchemes(List.of("tauri", "app"))
+                        .allowedOrigin("tauri://localhost")
+                        .allowedOrigin("app://desktop")
+                        .allowCredentials(true)
+                        .build());
+            }
+            return Mono.empty();
+        };
+
+        GatewayDynamicCorsWebFilter optInFilter = new GatewayDynamicCorsWebFilter(
+                optInProps, List.of(customProvider), objectMapper);
+
+        // 2a. 预检放行 TAURI://LocalHost/ -> 回显规范 tauri://localhost
+        MockServerWebExchange tauriPreflight = MockServerWebExchange.from(
+                MockServerHttpRequest.options("/api/desktop/profile")
+                        .header(HttpHeaders.ORIGIN, "TAURI://LocalHost/")
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS, "Authorization, Content-Type")
+                        .build());
+        optInFilter.filter(tauriPreflight, ex -> Mono.empty()).block();
+        assertEquals(HttpStatus.OK, tauriPreflight.getResponse().getStatusCode());
+        assertEquals("tauri://localhost",
+                tauriPreflight.getResponse().getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
+        assertEquals("true",
+                tauriPreflight.getResponse().getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS));
+
+        // 2b. publicReadOnly 同步服务已放行的 tauri://localhost（返回 * 且无凭证头）
+        MockServerWebExchange tauriWellKnown = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/.well-known/openid-configuration")
+                        .header(HttpHeaders.ORIGIN, "tauri://localhost")
+                        .build());
+        AtomicBoolean wellKnownPassed = new AtomicBoolean(false);
+        optInFilter.filter(tauriWellKnown, ex -> {
+            wellKnownPassed.set(true);
+            return ex.getResponse().setComplete();
+        }).block();
+        assertTrue(wellKnownPassed.get());
+        assertEquals("*", tauriWellKnown.getResponse().getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
+        assertNull(tauriWellKnown.getResponse().getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS));
+
+        // 2c. 全局天花板防线：Provider 放行 app://desktop 但顶层未配置 app -> 403 拦截
+        MockServerWebExchange appBlocked = MockServerWebExchange.from(
+                MockServerHttpRequest.post("/oauth2/token")
+                        .header(HttpHeaders.ORIGIN, "app://desktop")
+                        .build());
+        optInFilter.filter(appBlocked, ex -> Mono.empty()).block();
+        assertEquals(HttpStatus.FORBIDDEN, appBlocked.getResponse().getStatusCode());
+        assertNull(appBlocked.getResponse().getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
+
+        // 2d. 永久黑名单防线：即使误配 file/javascript/jndi 进顶层配置，入站依然强制 403
+        for (String dangerousOrigin : List.of("file://localhost", "javascript:alert(1)", "jndi://evil")) {
+            MockServerWebExchange dangerEx = MockServerWebExchange.from(
+                    MockServerHttpRequest.get("/.well-known/openid-configuration")
+                            .header(HttpHeaders.ORIGIN, dangerousOrigin)
+                            .build());
+            optInFilter.filter(dangerEx, ex -> Mono.empty()).block();
+            assertEquals(HttpStatus.FORBIDDEN, dangerEx.getResponse().getStatusCode(),
+                    "危险协议必须强制 403: " + dangerousOrigin);
+            assertNull(dangerEx.getResponse().getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
+        }
+    }
+
+    @Test
+    @DisplayName("反代 X-Forwarded-Proto 伪造自定义协议绝不被误判同源，且热更移除协议残留非法规则时受控降级 503 防 500")
+    void shouldKeepForwardedSameOriginHttpOnlyAndReturn503OnHotReloadMismatch() {
+        AtengGatewayCorsProperties props = new AtengGatewayCorsProperties();
+        props.setAllowedCustomSchemes(List.of("tauri"));
+        props.setFailClosedOnError(true);
+
+        CorsRuleProperties desktopRule = new CorsRuleProperties();
+        desktopRule.setPathPatterns(List.of("/api/desktop/**"));
+        desktopRule.setAllowedOrigins(List.of("tauri://localhost"));
+        props.setRules(new ArrayList<>(List.of(desktopRule)));
+
+        // 1. 构造始终拒绝的自定义 Provider 验证伪造 X-Forwarded-Proto: tauri 绝不会被判作同源绕过
+        ReactiveCorsOriginProvider denyProvider = exchange -> Mono.just(GatewayCorsPolicy.deny());
+        GatewayDynamicCorsWebFilter spoofFilter = new GatewayDynamicCorsWebFilter(
+                props, List.of(denyProvider), objectMapper);
+        MockServerWebExchange spoofEx = MockServerWebExchange.from(
+                MockServerHttpRequest.post("http://127.0.0.1:8080/api/desktop/ping")
+                        .remoteAddress(new java.net.InetSocketAddress("127.0.0.1", 54321))
+                        .header("X-Forwarded-Proto", "tauri")
+                        .header("X-Forwarded-Host", "localhost")
+                        .header(HttpHeaders.ORIGIN, "tauri://localhost")
+                        .build());
+        spoofFilter.filter(spoofEx, ex -> Mono.empty()).block();
+        assertEquals(HttpStatus.FORBIDDEN, spoofEx.getResponse().getStatusCode());
+
+        // 2. 模拟 Nacos 运行期热更：移除顶层 allowedCustomSchemes 但 rules 仍残留 tauri://localhost -> 受控 Fail-Closed 503（绝非未捕获 500）
+        GatewayDynamicCorsWebFilter hotReloadFilter = new GatewayDynamicCorsWebFilter(props, List.of(), objectMapper);
+        props.setAllowedCustomSchemes(List.of());
+
+        MockServerWebExchange mismatchEx = MockServerWebExchange.from(
+                MockServerHttpRequest.get("/api/desktop/ping")
+                        .header(HttpHeaders.ORIGIN, "https://any.example.com")
+                        .build());
+        hotReloadFilter.filter(mismatchEx, ex -> Mono.empty()).block();
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, mismatchEx.getResponse().getStatusCode());
+        assertNull(mismatchEx.getResponse().getHeaders().getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
     private static Mono<Void> executeWebFilterChain(List<WebFilter> filters,
                                                     int index,
                                                     org.springframework.web.server.ServerWebExchange exchange,

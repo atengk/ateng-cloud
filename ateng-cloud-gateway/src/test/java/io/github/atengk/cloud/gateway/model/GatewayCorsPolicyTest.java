@@ -86,4 +86,94 @@ class GatewayCorsPolicyTest {
                         .allowCredentials(true)
                         .build());
     }
+
+    @Test
+    @DisplayName("默认拒绝非 HTTP/HTTPS 自定义协议，显式 Opt-in 后按严格层级规则放行且不折叠端口")
+    void shouldSupportOptInCustomSchemesWithStrictNormalization() {
+        // 1. 默认（无 Opt-in）严格拒收现代桌面/混合壳 Origin
+        assertNull(GatewayCorsPolicy.normalizeOrigin("tauri://localhost"));
+        assertNull(GatewayCorsPolicy.normalizeOrigin("capacitor://localhost"));
+        assertNull(GatewayCorsPolicy.normalizeOrigin("app://my-desktop"));
+        assertNull(GatewayCorsPolicy.normalizeOrigin("tauri://localhost", List.of()));
+        assertThrows(IllegalArgumentException.class, () -> GatewayCorsPolicy.allowOrigin("tauri://localhost"));
+
+        // 2. 显式 Opt-in 后按 RFC 6454 规范化放行（大小写不敏感、剥离单尾斜杠、自定义协议保留 :80/:443）
+        List<String> customSchemes = List.of(" TAURI ", "capacitor", "app", "chrome-extension");
+        assertEquals("tauri://localhost", GatewayCorsPolicy.normalizeOrigin("TAURI://LocalHost/", customSchemes));
+        assertEquals("tauri://localhost:80", GatewayCorsPolicy.normalizeOrigin("tauri://localhost:80", customSchemes));
+        assertEquals("tauri://localhost:443", GatewayCorsPolicy.normalizeOrigin("tauri://localhost:443/", customSchemes));
+        assertEquals("capacitor://localhost", GatewayCorsPolicy.normalizeOrigin("capacitor://localhost", customSchemes));
+        assertEquals("app://my-desktop:8080", GatewayCorsPolicy.normalizeOrigin("APP://My-Desktop:8080/", customSchemes));
+        assertEquals("chrome-extension://abcdefghijklmnop",
+                GatewayCorsPolicy.normalizeConfiguredOrigin("  chrome-extension://ABCDEFGHIJKLMNOP  ", customSchemes));
+
+        // 3. 畸形或不透明自定义协议 Origin 仍强制拒收
+        assertNull(GatewayCorsPolicy.normalizeOrigin("tauri:localhost", customSchemes));
+        assertNull(GatewayCorsPolicy.normalizeOrigin("app://.", customSchemes));
+        assertNull(GatewayCorsPolicy.normalizeOrigin("app://..", customSchemes));
+        assertNull(GatewayCorsPolicy.normalizeOrigin("tauri://user@localhost", customSchemes));
+        assertNull(GatewayCorsPolicy.normalizeOrigin("tauri://localhost/path", customSchemes));
+        assertNull(GatewayCorsPolicy.normalizeOrigin("tauri://localhost?a=1", customSchemes));
+        assertNull(GatewayCorsPolicy.normalizeOrigin("tauri://localhost#frag", customSchemes));
+        assertNull(GatewayCorsPolicy.normalizeConfiguredOrigin("tauri://localhost\r\n", customSchemes));
+        assertNull(GatewayCorsPolicy.normalizeOrigin("electron://localhost", customSchemes));
+    }
+
+    @Test
+    @DisplayName("永久危险协议黑名单不可绕过，即使误配进 allowedCustomSchemes 也强制拦截")
+    void shouldPermanentlyRejectAllForbiddenSchemesEvenWhenConfigured() {
+        assertEquals(23, GatewayCorsPolicy.getPermanentlyForbiddenSchemes().size());
+        assertTrue(GatewayCorsPolicy.isValidSchemeSyntax("tauri"));
+        assertTrue(GatewayCorsPolicy.isValidSchemeSyntax("chrome-extension"));
+        assertTrue(GatewayCorsPolicy.isValidSchemeSyntax("app+v2.1"));
+        assertFalse(GatewayCorsPolicy.isValidSchemeSyntax("tauri://"));
+        assertFalse(GatewayCorsPolicy.isValidSchemeSyntax("*"));
+        assertFalse(GatewayCorsPolicy.isValidSchemeSyntax("123app"));
+        assertFalse(GatewayCorsPolicy.isValidSchemeSyntax("tauri\r\n"));
+
+        for (String forbidden : GatewayCorsPolicy.getPermanentlyForbiddenSchemes()) {
+            assertTrue(GatewayCorsPolicy.isForbiddenScheme(forbidden));
+            assertTrue(GatewayCorsPolicy.isForbiddenScheme(forbidden.toUpperCase()));
+            assertNull(
+                    GatewayCorsPolicy.normalizeOrigin(forbidden + "://localhost", List.of(forbidden)),
+                    "永久黑名单协议严禁放行: " + forbidden
+            );
+            assertNull(
+                    GatewayCorsPolicy.normalizeOrigin(forbidden + ":payload", List.of(forbidden)),
+                    "不透明危险协议严禁放行: " + forbidden
+            );
+        }
+
+        assertThrows(IllegalArgumentException.class, () ->
+                GatewayCorsPolicy.builder()
+                        .allowedCustomSchemes(List.of("file", "javascript"))
+                        .allowedOrigin("file://localhost")
+                        .build());
+    }
+
+    @Test
+    @DisplayName("Builder 支持任意链式顺序并静默剔除黑名单、非法语法与内置 http/https")
+    void shouldDecoupleBuilderOrderAndSanitizeAllowedCustomSchemes() {
+        // 先调用 allowedOrigin 再调用 allowedCustomScheme 依然成功
+        GatewayCorsPolicy policy = GatewayCorsPolicy.builder()
+                .allowedOrigin("TAURI://LocalHost/")
+                .allowedOrigin("https://SPA.Example.com:443/")
+                .allowedCustomSchemes(List.of("http", "https", "javascript", "file", "tauri://", "tauri\r\n", " TAURI "))
+                .allowCredentials(true)
+                .build();
+
+        assertEquals(java.util.Set.of("tauri"), policy.getAllowedCustomSchemes());
+        assertTrue(policy.isOriginAllowed("tauri://localhost"));
+        assertTrue(policy.isOriginAllowed("https://spa.example.com"));
+        assertFalse(policy.isOriginAllowed("file://localhost"));
+
+        GatewayCorsPolicy factorySingle = GatewayCorsPolicy.allowOrigin("capacitor://localhost", List.of("capacitor"));
+        assertTrue(factorySingle.isOriginAllowed("capacitor://localhost"));
+
+        GatewayCorsPolicy factoryMulti = GatewayCorsPolicy.allowOrigins(
+                List.of("tauri://localhost", "app://desktop:9000"),
+                List.of("tauri", "app"));
+        assertTrue(factoryMulti.isOriginAllowed("tauri://localhost"));
+        assertTrue(factoryMulti.isOriginAllowed("app://desktop:9000"));
+    }
 }

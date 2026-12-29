@@ -187,8 +187,11 @@ class SampleGatewayDynamicCorsAndProtocolIntegrationTest {
                     .jsonPath("$.error").isEqualTo("invalid_grant")
                     .jsonPath("$.error_description").isEqualTo("authorization code expired");
 
-            // 5. 未注册 Origin（含仅在 globalcors 中的 legacy Origin）在 /oauth2/** 均被 403 精确拒止且不回落 globalcors
-            for (String rejectedOrigin : List.of("https://untrusted-spa.example.com", "https://legacy-global.example.com")) {
+            // 5. 未注册 Origin（含仅在 globalcors 中的 legacy Origin 与默认未 Opt-in 的 tauri://localhost）均被 403 精确拒止
+            for (String rejectedOrigin : List.of(
+                    "https://untrusted-spa.example.com",
+                    "https://legacy-global.example.com",
+                    "tauri://localhost")) {
                 nettyClient.options()
                         .uri("/oauth2/token")
                         .header(HttpHeaders.ORIGIN, rejectedOrigin)
@@ -304,6 +307,94 @@ class SampleGatewayDynamicCorsAndProtocolIntegrationTest {
                     .expectBody()
                     .jsonPath("$.edgeSecurity.dynamicCorsEnabled").isEqualTo(false)
                     .jsonPath("$.edgeSecurity.dynamicCorsProviderCount").isEqualTo(0);
+        }
+    }
+
+    @Nested
+    @SpringBootTest(
+            webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+            properties = {
+                    "ateng.cloud.gateway.sign.enabled=false",
+                    "ateng.cloud.gateway.crypto.enabled=false",
+                    "ateng.cloud.gateway.cors.enabled=true",
+                    "ateng.cloud.gateway.cors.allowed-custom-schemes[0]=tauri",
+                    "ateng.cloud.gateway.cors.rules[0].path-patterns[0]=/oauth2/**",
+                    "ateng.cloud.gateway.cors.rules[0].allowed-origins[0]=tauri://localhost",
+                    "ateng.cloud.gateway.cors.rules[0].allowed-methods[0]=GET",
+                    "ateng.cloud.gateway.cors.rules[0].allowed-methods[1]=POST",
+                    "ateng.cloud.gateway.cors.rules[0].allowed-methods[2]=OPTIONS",
+                    "ateng.cloud.gateway.cors.rules[0].allow-credentials=true",
+                    "ateng.cloud.gateway.cors.rules[1].path-patterns[0]=/.well-known/**",
+                    "ateng.cloud.gateway.cors.rules[1].public-read-only=true",
+                    "spring.cloud.nacos.discovery.enabled=false",
+                    "spring.cloud.nacos.config.enabled=false"
+            }
+    )
+    @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
+    @DisplayName("Opt-in allowed-custom-schemes 放行桌面壳 tauri://localhost 并拦截未放行与危险协议")
+    class CustomOriginSchemeOptInTests {
+
+        @LocalServerPort
+        private int port;
+
+        private WebTestClient client() {
+            return WebTestClient.bindToServer()
+                    .baseUrl("http://localhost:" + port)
+                    .build();
+        }
+
+        @Test
+        @DisplayName("真实 Netty 端到端验证 tauri://localhost 预检/实际请求与公开只读发现放行，同时拦截未授权及危险协议")
+        void shouldAllowOptInTauriOriginAndRejectUnlistedOrDangerousSchemes() {
+            WebTestClient nettyClient = client();
+
+            // 1. OPTIONS 预检放行 TAURI://LocalHost/ 并输出规范化 tauri://localhost
+            nettyClient.options()
+                    .uri("/oauth2/token")
+                    .header(HttpHeaders.ORIGIN, "TAURI://LocalHost/")
+                    .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS, "Authorization, Content-Type")
+                    .exchange()
+                    .expectStatus().isOk()
+                    .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "tauri://localhost")
+                    .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS, "true")
+                    .expectHeader().exists(HttpHeaders.VARY);
+
+            // 2. 实际 POST /oauth2/token 放行 tauri://localhost
+            nettyClient.post()
+                    .uri("/oauth2/token")
+                    .header(HttpHeaders.ORIGIN, "tauri://localhost")
+                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                    .body(BodyInserters.fromFormData("grant_type", "authorization_code")
+                            .with("client_id", "tauri-desktop-client")
+                            .with("code", "desktop-code-1"))
+                    .exchange()
+                    .expectStatus().isOk()
+                    .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "tauri://localhost")
+                    .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS, "true")
+                    .expectBody()
+                    .jsonPath("$.code").isEqualTo(200)
+                    .jsonPath("$.data.clientId").isEqualTo("tauri-desktop-client");
+
+            // 3. 公开只读 /.well-known/openid-configuration 放行已 Opt-in 的 tauri://localhost（返回 * 且无凭证头）
+            nettyClient.get()
+                    .uri("/.well-known/openid-configuration")
+                    .header(HttpHeaders.ORIGIN, "tauri://localhost")
+                    .exchange()
+                    .expectStatus().isOk()
+                    .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .expectHeader().doesNotExist(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS);
+
+            // 4. 未在 allowed-custom-schemes 声明的协议与永久危险协议均强制 403 且不回写 ACAO
+            for (String rejectedOrigin : List.of("capacitor://localhost", "file://localhost", "javascript:alert(1)")) {
+                nettyClient.options()
+                        .uri("/oauth2/token")
+                        .header(HttpHeaders.ORIGIN, rejectedOrigin)
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                        .exchange()
+                        .expectStatus().isForbidden()
+                        .expectHeader().doesNotExist(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN);
+            }
         }
     }
 }

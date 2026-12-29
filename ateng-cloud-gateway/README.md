@@ -93,7 +93,7 @@
 | `ReactiveGatewaySaTokenRedisDao` | `setObject(key, obj, timeout)` / `getObject(key)` | `void` / `Object` | 仅存在 `ReactiveStringRedisTemplate` 时的响应式桥接 `SaTokenDao`，内置可控超时上限 | 受 `sa-token-redis-timeout` 限制 |
 | `ReactiveGatewayWsTicketResolver` | `resolveAndConsume(exchange, ticket, loginType)` | `Mono<GatewayWsTicketPrincipal>` | WebSocket 握手一次性短票据原子读取、销毁与多格式身份解包扩展点 | 按自定义 Bean &gt; 响应式 Redis Lua &gt; 同步 Redis 弹性 Lua &gt; `SaTokenDao` 64 分段锁自动降级 |
 | `ReactiveCorsOriginProvider` | `resolve(exchange)` | `Mono<GatewayCorsPolicy>` | 响应式动态路径级 CORS 来源解析扩展点 SPI（按 `@Order` 串联，首个非空策略生效） | `PropertiesReactiveCorsOriginProvider`（按 `cors.rules` 兜底）或全空退让 `globalcors` |
-| `GatewayCorsPolicy` | `allowOrigin(...)` / `allowOrigins(...)` / `publicReadOnly(...)` / `deny()` / `normalizeOrigin(...)` | `GatewayCorsPolicy` / `String` | 三态不可变动态 CORS 策略与 RFC 6454 Origin 规范化工具（硬拦截 `*` 与 `allowCredentials=true` 并存） | 静态语义工厂与 `Builder` 构建 |
+| `GatewayCorsPolicy` | `allowOrigin(...)` / `allowOrigins(...)` / `publicReadOnly(...)` / `deny()` / `normalizeOrigin(raw, customSchemes)` / `isForbiddenScheme(...)` / `isValidSchemeSyntax(...)` / `getPermanentlyForbiddenSchemes()` | `GatewayCorsPolicy` / `String` / `boolean` / `Set<String>` | 三态不可变动态 CORS 策略与 RFC 6454 Origin 规范化工具（硬拦截 `*` 与 `allowCredentials=true` 并存；支持 Opt-in 自定义安全协议并内置 23 项永久危险协议黑名单） | 静态语义工厂与 `Builder` 构建 |
 | `PropertiesReactiveCorsOriginProvider` | `resolve(exchange)` | `Mono<GatewayCorsPolicy>` | 基于 `ateng.cloud.gateway.cors.rules` 的低优先级兜底解析器，按最具体 AntPath 优先仲裁 | 无有效规则时静默返回 `Mono.empty()` |
 
 ---
@@ -272,6 +272,7 @@
 | `ateng.cloud.gateway.cors.fail-closed-on-error` | `boolean` | `true` | 动态 CORS 解析器异常或超时时是否 Fail-Closed 阻断（`true` 返 `503`；`false` 告警退让，绝不放通 `*`） |
 | `ateng.cloud.gateway.cors.resolve-timeout` | `Duration` | `3s` | 单次响应式 CORS 策略解析的最大等待超时上限 |
 | `ateng.cloud.gateway.cors.default-max-age` | `Duration` | `1h` | 预检响应缓存默认时长（当策略未单独指定 `max-age` 时生效） |
+| `ateng.cloud.gateway.cors.allowed-custom-schemes` | `List<String>` | `[]` | 允许放行的非 `http`/`https` 自定义安全 Origin 协议名列表（Opt-in 顶层全局上限，填纯 RFC 3986 协议名如 `tauri`、`capacitor`、`app`；23 项永久危险协议黑名单不可绕过） |
 | `ateng.cloud.gateway.cors.rules` | `List<CorsRuleProperties>` | `[]` | 低优先级兜底声明式动态路径 CORS 规则列表（支持 `path-patterns`、`public-read-only`、`allowed-origins`、`allowed-methods`、`allowed-headers`、`exposed-headers`、`allow-credentials`、`max-age`） |
 
 ---
@@ -863,6 +864,8 @@ ateng:
         fail-closed-on-error: true
         resolve-timeout: 3s
         default-max-age: 1h
+        # Opt-in 顶层自定义 Origin 协议白名单（默认空集合保持 100% Fail-Closed，如需放行桌面/混合壳可按需声明如 [tauri, capacitor]）
+        allowed-custom-schemes: []
         # 低优先级声明式兜底规则：一行适配 OIDC /.well-known/* 公开只读无凭证放行
         rules:
           - path-patterns:
@@ -897,7 +900,7 @@ public ReactiveCorsOriginProvider oauth2DynamicCorsProvider() {
 **③ 核心机制与微服务边界防御说明**：
 
 - **WebFilter 高优先级拦截与三态决策**：`GatewayDynamicCorsWebFilter` 挂载于 `ORDER_DYNAMIC_CORS`（紧随 `GatewaySecurityHeadersFilter` 之后、`RoutePredicateHandlerMapping` 与全部 `GlobalFilter` 之前），对合法 `OPTIONS` 预检直接短路返回 `HTTP 200 OK`（`Content-Length: 0`），彻底免于撞击鉴权、验签或加解密链。Provider 返回 `Mono.empty()` 时退让后续 Provider 或 `globalcors`；返回 `GatewayCorsPolicy.deny()` 或空白名单时在边缘直接 Fail-Closed `HTTP 403`，绝不回落 `globalcors`；SPI 异常或超限在 `fail-closed-on-error=true` 时返回标准 JSON `HTTP 503`。
-- **RFC 6454 规范化与凭证/公开只读防线**：`GatewayCorsPolicy` 在构造层与 `beforeCommit` 双重拦截 `*` 与 `allowCredentials=true` 并存；公开只读策略（`public-read-only: true`）限定仅放行 `GET`/`HEAD` 且在 `beforeCommit` 强制剥离下游意外写入的 `Access-Control-Allow-Credentials`；拒绝 `Origin: null`、非 `http/https` 协议及 CRLF/空白畸形源，并对 `Vary` 与 `Access-Control-Expose-Headers` 执行大小写去重增量合并。
+- **RFC 6454 规范化、Opt-in 自定义协议白名单与永久危险黑名单**：`GatewayCorsPolicy` 在构造层与 `beforeCommit` 双重拦截 `*` 与 `allowCredentials=true` 并存；公开只读策略（`public-read-only: true`）限定仅放行 `GET`/`HEAD` 且在 `beforeCommit` 强制剥离下游意外写入的 `Access-Control-Allow-Credentials`；默认拒绝 `Origin: null`、非 `http`/`https` 协议及 CRLF/空白畸形源，支持通过顶层 `allowed-custom-schemes`（作为网关级安全上限，与 `ateng-boot-web` 零绕过双重 Fail-Closed 对称）与 `GatewayCorsPolicy.Builder#allowedCustomSchemes(...)` 显式放行 `tauri`、`capacitor`、`app` 等合法层级协议（自定义协议保留显式 `:80`/`:443` 端口、反代 `X-Forwarded-Proto` 同源判定强制仅限 `http`/`https`），内置不可绕过的 23 项永久危险协议黑名单（`javascript`、`data`、`file`、`blob`、`vbscript`、`about`、`mailto`、`filesystem`、`view-source`、`jar`、`ftp`、`ftps`、`ws`、`wss`、`tel`、`sms`、`urn`、`jndi`、`ldap`、`ldaps`、`rmi`、`gopher`、`dict`），并在启动期由 `AtengGatewayPropertiesValidator` 强校验阻断误配、运行期/热更态静默过滤兜底；同时对 `Vary` 与 `Access-Control-Expose-Headers` 执行大小写去重增量合并。
 - **开放协议排除与防会话污染**：OAuth 2.0 / OIDC 等标准协议路径建议仅配置在 `security.anonymous-only-paths`（避免与 `exclude-paths` 冗余重叠），确保即便第三方浏览器请求顺带携带后台操作员 Cookie，网关也只按开关签发 `Same-Token` 而绝不泄漏 `X-User-Id`/`X-Tenant-Id`；若网关开启全局 `sign`/`crypto`，须将 `/oauth2/**` 与 `/.well-known/**` 配入对应 `exclude-paths`，确保 `application/x-www-form-urlencoded` 表单参数、`Authorization: Basic` 与 RFC 6749 `400` 错误载荷原样透传；运行期可通过 `/actuator/atengGateway` 核查 `protocolBoundaryWarnings`（零路径明文泄密）。
 
 ---
@@ -1630,6 +1633,7 @@ ateng:
         fail-closed-on-error: true
         resolve-timeout: 3s
         default-max-age: 1h
+        allowed-custom-schemes: []
         rules:
           - path-patterns:
               - "/.well-known/**"

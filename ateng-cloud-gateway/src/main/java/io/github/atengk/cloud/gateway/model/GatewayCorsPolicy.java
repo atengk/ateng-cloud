@@ -1,5 +1,6 @@
 package io.github.atengk.cloud.gateway.model;
 
+import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 
 import java.net.URI;
@@ -35,8 +36,23 @@ public final class GatewayCorsPolicy {
     private static final List<String> PUBLIC_READ_ONLY_METHODS = List.of("GET", "HEAD");
     private static final List<String> DEFAULT_ALLOWED_HEADERS = List.of("*");
 
+    /**
+     * 不可绕过的永久危险或非安全上下文协议黑名单（全小写）
+     *
+     * <p>涵盖脚本执行、本地文件/伪协议、非浏览器 Origin 协议以及远程命名/SSRF 高危协议；
+     * 即使误配置进 {@code allowedCustomSchemes}，仍强制拒绝放行。</p>
+     */
+    private static final Set<String> PERMANENTLY_FORBIDDEN_SCHEMES = Set.of(
+            "javascript", "data", "file", "blob", "vbscript", "about", "mailto",
+            "filesystem", "view-source", "jar",
+            "ftp", "ftps", "ws", "wss",
+            "tel", "sms", "urn",
+            "jndi", "ldap", "ldaps", "rmi", "gopher", "dict"
+    );
+
     private final boolean denied;
     private final boolean allowAnyOrigin;
+    private final Set<String> allowedCustomSchemes;
     private final Set<String> allowedOrigins;
     private final Set<String> allowedMethods;
     private final List<String> allowedHeaders;
@@ -49,6 +65,7 @@ public final class GatewayCorsPolicy {
         this.denied = builder.denied;
         if (this.denied) {
             this.allowAnyOrigin = false;
+            this.allowedCustomSchemes = Collections.emptySet();
             this.allowedOrigins = Collections.emptySet();
             this.allowedMethods = Collections.emptySet();
             this.allowedHeaders = Collections.emptyList();
@@ -59,17 +76,44 @@ public final class GatewayCorsPolicy {
             return;
         }
 
-        if (builder.allowAnyOrigin && builder.allowCredentials) {
-            throw new IllegalArgumentException("CORS 策略严禁同时启用通配来源 (*) 与 allowCredentials=true");
-        }
         if (builder.maxAge != null && builder.maxAge.isNegative()) {
             throw new IllegalArgumentException("CORS maxAge 不能为负数: " + builder.maxAge);
         }
 
-        this.allowAnyOrigin = builder.allowAnyOrigin;
-        this.allowedOrigins = builder.allowedOrigins.isEmpty()
+        // 1. 清洗自定义协议白名单（剔除控制符、非法语法、内置 http/https 与永久黑名单）
+        Set<String> sanitizedCustomSchemes = sanitizeAllowedCustomSchemes(builder.rawAllowedCustomSchemes);
+
+        // 2. 延迟至 build() 统一规范化允许来源，彻底解耦 Builder 链式调用顺序
+        boolean resolvedAllowAnyOrigin = builder.allowAnyOrigin;
+        Set<String> resolvedOrigins = new LinkedHashSet<>();
+        for (String origin : builder.rawAllowedOrigins) {
+            if (!StringUtils.hasText(origin)) {
+                continue;
+            }
+            if (containsControlChar(origin)) {
+                throw new IllegalArgumentException("非法 CORS Origin 配置: " + origin);
+            }
+            String trimmed = origin.trim();
+            if ("*".equals(trimmed)) {
+                resolvedAllowAnyOrigin = true;
+                continue;
+            }
+            String normalized = normalizeOrigin(trimmed, sanitizedCustomSchemes);
+            if (normalized == null) {
+                throw new IllegalArgumentException("非法 CORS Origin 配置: " + origin);
+            }
+            resolvedOrigins.add(normalized);
+        }
+
+        if (resolvedAllowAnyOrigin && builder.allowCredentials) {
+            throw new IllegalArgumentException("CORS 策略严禁同时启用通配来源 (*) 与 allowCredentials=true");
+        }
+
+        this.allowAnyOrigin = resolvedAllowAnyOrigin;
+        this.allowedCustomSchemes = sanitizedCustomSchemes;
+        this.allowedOrigins = resolvedOrigins.isEmpty()
                 ? Collections.emptySet()
-                : Collections.unmodifiableSet(new LinkedHashSet<>(builder.allowedOrigins));
+                : Collections.unmodifiableSet(resolvedOrigins);
         this.allowedMethods = builder.allowedMethods.isEmpty()
                 ? Collections.emptySet()
                 : Collections.unmodifiableSet(new LinkedHashSet<>(builder.allowedMethods));
@@ -127,6 +171,20 @@ public final class GatewayCorsPolicy {
     }
 
     /**
+     * 创建允许单个规范化来源的策略（支持显式 Opt-in 自定义协议）
+     *
+     * @param origin               允许的跨站来源（如 {@code tauri://localhost}）
+     * @param allowedCustomSchemes 允许的自定义 Origin 协议白名单（可为 null 或空）
+     * @return {@link GatewayCorsPolicy}
+     */
+    public static GatewayCorsPolicy allowOrigin(String origin, @Nullable Collection<String> allowedCustomSchemes) {
+        return builder()
+                .allowedCustomSchemes(allowedCustomSchemes)
+                .allowedOrigin(origin)
+                .build();
+    }
+
+    /**
      * 创建允许一组规范化来源的策略（集合为空时生成空白名单拒止策略，命中即 403 且不退让）
      *
      * @param origins 允许的跨站来源集合
@@ -136,12 +194,71 @@ public final class GatewayCorsPolicy {
         return builder().allowedOrigins(origins).build();
     }
 
+    /**
+     * 创建允许一组规范化来源的策略（支持显式 Opt-in 自定义协议）
+     *
+     * @param origins              允许的跨站来源集合
+     * @param allowedCustomSchemes 允许的自定义 Origin 协议白名单（可为 null 或空）
+     * @return {@link GatewayCorsPolicy}
+     */
+    public static GatewayCorsPolicy allowOrigins(Collection<String> origins,
+                                                 @Nullable Collection<String> allowedCustomSchemes) {
+        return builder()
+                .allowedCustomSchemes(allowedCustomSchemes)
+                .allowedOrigins(origins)
+                .build();
+    }
+
     public static Builder builder() {
         return new Builder();
     }
 
     /**
-     * 按 RFC 6454 对入站 {@code Origin} 请求头执行严格安全校验与规范化
+     * 返回不可绕过的永久危险或非安全上下文协议黑名单（只读不可变集合，全小写）
+     */
+    public static Set<String> getPermanentlyForbiddenSchemes() {
+        return PERMANENTLY_FORBIDDEN_SCHEMES;
+    }
+
+    /**
+     * 判断给定协议名是否命中永久危险协议黑名单（大小写不敏感）
+     *
+     * @param scheme 待判定协议名
+     * @return 命中永久黑名单返回 {@code true}
+     */
+    public static boolean isForbiddenScheme(@Nullable String scheme) {
+        if (!StringUtils.hasText(scheme)) {
+            return false;
+        }
+        return PERMANENTLY_FORBIDDEN_SCHEMES.contains(scheme.trim().toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * 按 RFC 3986 §3.1 校验纯协议名语法：{@code ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )}
+     *
+     * <p>严禁包含空白、控制字符、{@code ://}、{@code :} 或通配符 {@code *}。</p>
+     *
+     * @param scheme 纯协议名（不含前后空白）
+     * @return 语法合法返回 {@code true}
+     */
+    public static boolean isValidSchemeSyntax(@Nullable String scheme) {
+        if (scheme == null || scheme.isEmpty()) {
+            return false;
+        }
+        if (!isAsciiAlpha(scheme.charAt(0))) {
+            return false;
+        }
+        for (int i = 1; i < scheme.length(); i++) {
+            char c = scheme.charAt(i);
+            if (!isAsciiAlpha(c) && !isAsciiDigit(c) && c != '+' && c != '-' && c != '.') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 按 RFC 6454 对入站 {@code Origin} 请求头执行严格安全校验与规范化（默认仅允许 {@code http}/{@code https}）
      *
      * <p>拒绝 {@code null} 字符串、空值、控制符/空白（含 CRLF）、非 {@code http/https} 协议、
      * 含用户信息/路径/Query/Fragment 的畸形 URI；并忽略 scheme/host 大小写、默认端口（80/443）与单尾斜杠。</p>
@@ -150,6 +267,20 @@ public final class GatewayCorsPolicy {
      * @return 规范化后的 {@code scheme://host[:port]} 字符串，非法时返回 {@code null}
      */
     public static String normalizeOrigin(String rawOrigin) {
+        return normalizeOrigin(rawOrigin, null);
+    }
+
+    /**
+     * 按 RFC 6454 对入站 {@code Origin} 请求头执行严格安全校验与规范化（支持 Opt-in 自定义协议）
+     *
+     * <p>除内置 {@code http}/{@code https} 外，仅当小写协议名满足 RFC 3986 语法、命中 {@code allowedCustomSchemes}
+     * 且未命中永久危险协议黑名单时才予放行；自定义协议无标准默认端口，显式声明的 {@code :80}/{@code :443} 原样保留。</p>
+     *
+     * @param rawOrigin            原始入站 {@code Origin} 标头值
+     * @param allowedCustomSchemes 允许的自定义协议白名单（可为 null 或空，默认仅放行 {@code http}/{@code https}）
+     * @return 规范化后的 {@code scheme://host[:port]} 字符串，非法或未授权时返回 {@code null}
+     */
+    public static String normalizeOrigin(String rawOrigin, @Nullable Collection<String> allowedCustomSchemes) {
         if (rawOrigin == null || rawOrigin.isEmpty()) {
             return null;
         }
@@ -175,7 +306,9 @@ public final class GatewayCorsPolicy {
         }
         String scheme = rawScheme.toLowerCase(Locale.ROOT);
         if (!"http".equals(scheme) && !"https".equals(scheme)) {
-            return null;
+            if (!isSchemeAllowedByCustomList(scheme, allowedCustomSchemes)) {
+                return null;
+            }
         }
         if (uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null) {
             return null;
@@ -186,7 +319,7 @@ public final class GatewayCorsPolicy {
         }
 
         String host = uri.getHost();
-        if (!StringUtils.hasText(host)) {
+        if (!StringUtils.hasText(host) || isDegenerateDotHost(host)) {
             return null;
         }
         int port = uri.getPort();
@@ -194,6 +327,7 @@ public final class GatewayCorsPolicy {
             return null;
         }
 
+        // 仅 http:80 与 https:443 折叠默认端口；自定义协议无标准默认端口，显式端口一律保留
         int effectivePort = (("http".equals(scheme) && port == 80) || ("https".equals(scheme) && port == 443))
                 ? -1
                 : port;
@@ -204,16 +338,95 @@ public final class GatewayCorsPolicy {
     }
 
     /**
-     * 对配置中声明的来源执行先 trim 后规范化
+     * 对配置中声明的来源执行先 trim 后规范化（默认仅允许 {@code http}/{@code https}）
      *
      * @param rawOrigin 配置声明的来源字符串
      * @return 规范化来源，非法或空白时返回 {@code null}
      */
     public static String normalizeConfiguredOrigin(String rawOrigin) {
-        if (!StringUtils.hasText(rawOrigin)) {
+        return normalizeConfiguredOrigin(rawOrigin, null);
+    }
+
+    /**
+     * 对配置中声明的来源执行安全去空白与规范化（支持 Opt-in 自定义协议）
+     *
+     * @param rawOrigin            配置声明的来源字符串
+     * @param allowedCustomSchemes 允许的自定义协议白名单（可为 null 或空）
+     * @return 规范化来源，非法、含控制字符或空白时返回 {@code null}
+     */
+    public static String normalizeConfiguredOrigin(String rawOrigin, @Nullable Collection<String> allowedCustomSchemes) {
+        if (!StringUtils.hasText(rawOrigin) || containsControlChar(rawOrigin)) {
             return null;
         }
-        return normalizeOrigin(rawOrigin.trim());
+        return normalizeOrigin(rawOrigin.trim(), allowedCustomSchemes);
+    }
+
+    private static boolean isSchemeAllowedByCustomList(String lowerScheme,
+                                                       @Nullable Collection<String> allowedCustomSchemes) {
+        if (PERMANENTLY_FORBIDDEN_SCHEMES.contains(lowerScheme) || !isValidSchemeSyntax(lowerScheme)) {
+            return false;
+        }
+        if (allowedCustomSchemes == null || allowedCustomSchemes.isEmpty()) {
+            return false;
+        }
+        for (String candidate : allowedCustomSchemes) {
+            if (candidate == null || containsControlChar(candidate)) {
+                continue;
+            }
+            String trimmed = candidate.trim();
+            if (!trimmed.isEmpty() && lowerScheme.equalsIgnoreCase(trimmed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Set<String> sanitizeAllowedCustomSchemes(@Nullable Collection<String> rawSchemes) {
+        if (rawSchemes == null || rawSchemes.isEmpty()) {
+            return Collections.emptySet();
+        }
+        Set<String> sanitized = new LinkedHashSet<>();
+        for (String rawScheme : rawSchemes) {
+            if (!StringUtils.hasText(rawScheme) || containsControlChar(rawScheme)) {
+                continue;
+            }
+            String normalized = rawScheme.trim().toLowerCase(Locale.ROOT);
+            if ("http".equals(normalized) || "https".equals(normalized)) {
+                continue;
+            }
+            if (!isValidSchemeSyntax(normalized) || PERMANENTLY_FORBIDDEN_SCHEMES.contains(normalized)) {
+                continue;
+            }
+            sanitized.add(normalized);
+        }
+        return sanitized.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(sanitized);
+    }
+
+    private static boolean isDegenerateDotHost(String host) {
+        for (int i = 0; i < host.length(); i++) {
+            if (host.charAt(i) != '.') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean containsControlChar(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAsciiAlpha(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    private static boolean isAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
     }
 
     public boolean isDenied() {
@@ -222,6 +435,13 @@ public final class GatewayCorsPolicy {
 
     public boolean isAllowAnyOrigin() {
         return allowAnyOrigin;
+    }
+
+    /**
+     * 获取当前策略已清洗生效的自定义 Origin 协议白名单（已转小写、去重并排除内置 {@code http}/{@code https} 与永久黑名单）
+     */
+    public Set<String> getAllowedCustomSchemes() {
+        return allowedCustomSchemes;
     }
 
     public Set<String> getAllowedOrigins() {
@@ -302,7 +522,8 @@ public final class GatewayCorsPolicy {
 
         private boolean denied = false;
         private boolean allowAnyOrigin = false;
-        private final Set<String> allowedOrigins = new LinkedHashSet<>();
+        private final List<String> rawAllowedCustomSchemes = new ArrayList<>();
+        private final List<String> rawAllowedOrigins = new ArrayList<>();
         private final Set<String> allowedMethods = new LinkedHashSet<>(DEFAULT_ALLOWED_METHODS);
         private final List<String> allowedHeaders = new ArrayList<>(DEFAULT_ALLOWED_HEADERS);
         private final List<String> exposedHeaders = new ArrayList<>();
@@ -317,20 +538,32 @@ public final class GatewayCorsPolicy {
             return this;
         }
 
+        /**
+         * 追加单个允许的自定义安全 Origin 协议名（如 {@code tauri}）；黑名单或非法语法项将在 {@link #build()} 时静默剔除
+         */
+        public Builder allowedCustomScheme(@Nullable String scheme) {
+            if (StringUtils.hasText(scheme)) {
+                this.rawAllowedCustomSchemes.add(scheme);
+            }
+            return this;
+        }
+
+        /**
+         * 追加一组允许的自定义安全 Origin 协议名；黑名单或非法语法项将在 {@link #build()} 时静默剔除
+         */
+        public Builder allowedCustomSchemes(@Nullable Collection<String> schemes) {
+            if (schemes != null) {
+                for (String scheme : schemes) {
+                    allowedCustomScheme(scheme);
+                }
+            }
+            return this;
+        }
+
         public Builder allowedOrigin(String origin) {
-            if (!StringUtils.hasText(origin)) {
-                return this;
+            if (StringUtils.hasText(origin)) {
+                this.rawAllowedOrigins.add(origin);
             }
-            String trimmed = origin.trim();
-            if ("*".equals(trimmed)) {
-                this.allowAnyOrigin = true;
-                return this;
-            }
-            String normalized = normalizeOrigin(trimmed);
-            if (normalized == null) {
-                throw new IllegalArgumentException("非法 CORS Origin 配置: " + origin);
-            }
-            this.allowedOrigins.add(normalized);
             return this;
         }
 
