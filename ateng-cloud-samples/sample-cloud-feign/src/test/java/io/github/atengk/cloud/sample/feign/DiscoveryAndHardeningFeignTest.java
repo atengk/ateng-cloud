@@ -85,11 +85,9 @@ class DiscoveryAndHardeningFeignTest {
 
     private static int findAvailablePort() {
         try (ServerSocket socket = new ServerSocket(0)) {
-            socket.setReuseAddress(true);
-            int localPort = socket.getLocalPort();
-            return localPort >= 10000 ? localPort : 20000 + (int) (Math.random() * 30000);
+            return socket.getLocalPort();
         } catch (Exception e) {
-            return 20000 + (int) (Math.random() * 30000);
+            throw new IllegalStateException("无法分配可用的本地随机测试端口", e);
         }
     }
 
@@ -305,9 +303,9 @@ class DiscoveryAndHardeningFeignTest {
                 .containsEntry("statusParam", "2")
                 .containsEntry("queryTime", "2026-12-27 18:00:00");
 
-        // 3.2 HTTP 504 -> 504 GATEWAY_TIMEOUT
+        // 3.2 HTTP 504 -> CommonResultCode.GATEWAY_TIMEOUT (504)
         BusinessException ex504 = assertThrows(BusinessException.class, () -> orderRemoteFeignClient.getHttp504());
-        assertThat(ex504.getCode()).isEqualTo(504);
+        assertThat(ex504.getCode()).isEqualTo(CommonResultCode.GATEWAY_TIMEOUT.getCode());
 
         // 3.3 HTTP 302 默认不跟随重定向并提示检查 follow-redirects
         BusinessException ex302 = assertThrows(BusinessException.class, () -> orderRemoteFeignClient.getRedirect302());

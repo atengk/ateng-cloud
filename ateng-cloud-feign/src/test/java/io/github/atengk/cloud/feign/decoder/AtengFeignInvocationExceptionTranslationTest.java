@@ -199,7 +199,7 @@ class AtengFeignInvocationExceptionTranslationTest {
         assertThat(conflictEx.getCode()).isEqualTo(CommonResultCode.CONFLICT.getCode());
         assertThat(conflictEx.getTraceId()).isEqualTo("trace-409-header");
 
-        // 2. HTTP 504 -> GATEWAY_TIMEOUT (504) + JSON Result.traceId 优先，纯文本 504 同样映射 504
+        // 2. HTTP 504 -> CommonResultCode.GATEWAY_TIMEOUT (504) + JSON Result.traceId 优先，纯文本 504 同样映射 504
         DemoRemoteApi gatewayTimeoutClient = buildClient(properties, (request, options) -> Response.builder()
                 .status(504)
                 .reason("Gateway Timeout")
@@ -208,7 +208,7 @@ class AtengFeignInvocationExceptionTranslationTest {
                 .body("{\"code\":504,\"msg\":\"upstream timeout\",\"traceId\":\"trace-504-body\"}", StandardCharsets.UTF_8)
                 .build(), errorDecoder);
         BusinessException timeoutEx = assertThrows(BusinessException.class, gatewayTimeoutClient::ping);
-        assertThat(timeoutEx.getCode()).isEqualTo(504);
+        assertThat(timeoutEx.getCode()).isEqualTo(CommonResultCode.GATEWAY_TIMEOUT.getCode());
         assertThat(timeoutEx.getTraceId()).isEqualTo("trace-504-body");
 
         DemoRemoteApi plain504Client = buildClient(properties, (request, options) -> Response.builder()
@@ -219,29 +219,29 @@ class AtengFeignInvocationExceptionTranslationTest {
                 .body("<html>504 Gateway Time-out</html>", StandardCharsets.UTF_8)
                 .build(), errorDecoder);
         BusinessException plain504Ex = assertThrows(BusinessException.class, plain504Client::ping);
-        assertThat(plain504Ex.getCode()).isEqualTo(504);
+        assertThat(plain504Ex.getCode()).isEqualTo(CommonResultCode.GATEWAY_TIMEOUT.getCode());
 
-        // 3. 验证全量 HTTP 状态码映射表覆盖完整（含 406/408/409/412/415/422/423/501/502/504，兼容发布态与新版底座）
+        // 3. 验证全量 HTTP 状态码映射表覆盖完整（含 406/408/409/412/415/422/423/501/502/504，对齐 CommonResultCode）
         assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(406))
                 .isEqualTo(CommonResultCode.NOT_ACCEPTABLE);
-        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(408).getCode())
-                .isEqualTo(408);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(408))
+                .isEqualTo(CommonResultCode.REQUEST_TIMEOUT);
         assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(409))
                 .isEqualTo(CommonResultCode.CONFLICT);
-        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(412).getCode())
-                .isEqualTo(412);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(412))
+                .isEqualTo(CommonResultCode.PRECONDITION_FAILED);
         assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(415))
                 .isEqualTo(CommonResultCode.UNSUPPORTED_MEDIA_TYPE);
-        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(422).getCode())
-                .isEqualTo(422);
-        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(423).getCode())
-                .isEqualTo(423);
-        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(501).getCode())
-                .isEqualTo(501);
-        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(502).getCode())
-                .isEqualTo(502);
-        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(504).getCode())
-                .isEqualTo(504);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(422))
+                .isEqualTo(CommonResultCode.UNPROCESSABLE_ENTITY);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(423))
+                .isEqualTo(CommonResultCode.LOCKED);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(501))
+                .isEqualTo(CommonResultCode.NOT_IMPLEMENTED);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(502))
+                .isEqualTo(CommonResultCode.BAD_GATEWAY);
+        assertThat(io.github.atengk.cloud.feign.support.FeignErrorSupport.mapHttpStatusToResultCode(504))
+                .isEqualTo(CommonResultCode.GATEWAY_TIMEOUT);
 
         // 4. 一次性底层 InputStream 在 FeignException.errorStatus 消耗后仍可从缓存字节解析 Result.traceId
         byte[] oneShotBytes = "{\"code\":500,\"msg\":\"server err\",\"traceId\":\"trace-oneshot-500\"}"

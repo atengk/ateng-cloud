@@ -1,7 +1,7 @@
 package io.github.atengk.cloud.gateway.properties;
 
 /**
- * 网关出站安全响应头配置（对齐 OWASP ASVS 现代基线与 {@code ateng-boot-web:1.2.2}）
+ * 网关出站安全响应头配置（对齐 OWASP ASVS 现代基线与 {@code ateng-boot-web:1.3.0}）
  *
  * @author Ateng
  * @since 2026-10-28

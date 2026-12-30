@@ -32,23 +32,11 @@ import java.util.function.Predicate;
  */
 public final class FeignErrorSupport {
 
-    /**
-     * 扩展 HTTP 状态码结果码常量：运行期优先解析上游 {@link CommonResultCode} 对应枚举实例，
-     * 兼容发布态 {@code ateng-boot-core:1.2.2} 时自动回退为内建 {@link IResultCode}，保证双向编译与运行时 100% 兼容。
-     */
-    private static final IResultCode HTTP_REQUEST_TIMEOUT = resolveResultCode("REQUEST_TIMEOUT", 408, "请求超时");
-    private static final IResultCode HTTP_PRECONDITION_FAILED = resolveResultCode("PRECONDITION_FAILED", 412, "前置条件未满足");
-    private static final IResultCode HTTP_UNPROCESSABLE_ENTITY = resolveResultCode("UNPROCESSABLE_ENTITY", 422, "请求参数语义校验失败");
-    private static final IResultCode HTTP_LOCKED = resolveResultCode("LOCKED", 423, "目标资源已锁定");
-    private static final IResultCode HTTP_NOT_IMPLEMENTED = resolveResultCode("NOT_IMPLEMENTED", 501, "远端接口未实现");
-    private static final IResultCode HTTP_BAD_GATEWAY = resolveResultCode("BAD_GATEWAY", 502, "网关上游服务异常");
-    private static final IResultCode HTTP_GATEWAY_TIMEOUT = resolveResultCode("GATEWAY_TIMEOUT", 504, "网关请求超时");
-
     private FeignErrorSupport() {
     }
 
     /**
-     * 将 Feign HTTP 状态码映射为标准业务错误码（兼容发布态 {@code ateng-boot-core:1.2.2} 与新版 {@link CommonResultCode}）
+     * 将 Feign HTTP 状态码映射为标准业务错误码（完整对齐 {@code ateng-boot-core} {@link CommonResultCode}）
      *
      * @param status HTTP 状态码
      * @return 标准结果码
@@ -61,40 +49,20 @@ public final class FeignErrorSupport {
             case 404 -> CommonResultCode.NOT_FOUND;
             case 405 -> CommonResultCode.METHOD_NOT_ALLOWED;
             case 406 -> CommonResultCode.NOT_ACCEPTABLE;
-            case 408 -> HTTP_REQUEST_TIMEOUT;
+            case 408 -> CommonResultCode.REQUEST_TIMEOUT;
             case 409 -> CommonResultCode.CONFLICT;
-            case 412 -> HTTP_PRECONDITION_FAILED;
+            case 412 -> CommonResultCode.PRECONDITION_FAILED;
             case 413 -> CommonResultCode.PAYLOAD_TOO_LARGE;
             case 415 -> CommonResultCode.UNSUPPORTED_MEDIA_TYPE;
-            case 422 -> HTTP_UNPROCESSABLE_ENTITY;
-            case 423 -> HTTP_LOCKED;
+            case 422 -> CommonResultCode.UNPROCESSABLE_ENTITY;
+            case 423 -> CommonResultCode.LOCKED;
             case 429 -> CommonResultCode.TOO_MANY_REQUESTS;
-            case 501 -> HTTP_NOT_IMPLEMENTED;
-            case 502 -> HTTP_BAD_GATEWAY;
+            case 501 -> CommonResultCode.NOT_IMPLEMENTED;
+            case 502 -> CommonResultCode.BAD_GATEWAY;
             case 503 -> CommonResultCode.SERVICE_UNAVAILABLE;
-            case 504 -> HTTP_GATEWAY_TIMEOUT;
+            case 504 -> CommonResultCode.GATEWAY_TIMEOUT;
             default -> CommonResultCode.INTERNAL_SERVER_ERROR;
         };
-    }
-
-    private static IResultCode resolveResultCode(String commonEnumName, int fallbackCode, String fallbackMsg) {
-        try {
-            return Enum.valueOf(CommonResultCode.class, commonEnumName);
-        } catch (IllegalArgumentException ex) {
-            return new HttpStatusResultCode(fallbackCode, fallbackMsg);
-        }
-    }
-
-    private record HttpStatusResultCode(Integer code, String msg) implements IResultCode {
-        @Override
-        public Integer getCode() {
-            return code;
-        }
-
-        @Override
-        public String getMsg() {
-            return msg;
-        }
     }
 
     /**
@@ -233,7 +201,7 @@ public final class FeignErrorSupport {
     private static IResultCode resolveTranslatedResultCode(FeignException exception) {
         int status = exception.status();
         if (status == 504) {
-            return HTTP_GATEWAY_TIMEOUT;
+            return CommonResultCode.GATEWAY_TIMEOUT;
         }
         if (exception instanceof RetryableException) {
             if (status <= 0 || status == 503 || isTimeoutOrNetworkCause(exception)) {

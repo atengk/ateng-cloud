@@ -1,7 +1,6 @@
 package io.github.atengk.cloud.dubbo.support;
 
 import io.github.atengk.boot.core.code.CommonResultCode;
-import io.github.atengk.boot.core.code.IResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
@@ -42,38 +41,12 @@ public final class DubboExceptionUtils {
      */
     public static final int GATEWAY_TIMEOUT_CODE = 504;
 
-    /**
-     * 兼容新版与发布态 {@code ateng-boot-core:1.2.2} 的扩展结果码解析常量
-     */
-    private static final IResultCode RESULT_GATEWAY_TIMEOUT = resolveResultCode("GATEWAY_TIMEOUT", 504, "RPC 调用超时");
-    private static final IResultCode RESULT_PAYLOAD_TOO_LARGE = resolveResultCode("PAYLOAD_TOO_LARGE", 413, "请求或响应报文载荷超出上限");
-
     private static final String SENTINEL_BLOCK_EXCEPTION_CLASS = "com.alibaba.csp.sentinel.slots.block.BlockException";
     private static final String SENTINEL_AUTHORITY_EXCEPTION_CLASS = "com.alibaba.csp.sentinel.slots.block.authority.AuthorityException";
 
     private static final int MAX_CAUSE_DEPTH = 32;
 
     private DubboExceptionUtils() {
-    }
-
-    private static IResultCode resolveResultCode(String commonEnumName, int fallbackCode, String fallbackMsg) {
-        try {
-            return Enum.valueOf(CommonResultCode.class, commonEnumName);
-        } catch (IllegalArgumentException ex) {
-            return new DubboFallbackResultCode(fallbackCode, fallbackMsg);
-        }
-    }
-
-    private record DubboFallbackResultCode(Integer code, String msg) implements IResultCode {
-        @Override
-        public Integer getCode() {
-            return code;
-        }
-
-        @Override
-        public String getMsg() {
-            return msg;
-        }
     }
 
     /**
@@ -290,7 +263,7 @@ public final class DubboExceptionUtils {
             );
         } else if (isPayloadTooLargeException(exception)) {
             translated = new BusinessException(
-                    RESULT_PAYLOAD_TOO_LARGE,
+                    CommonResultCode.PAYLOAD_TOO_LARGE,
                     "RPC 报文载荷超出安全上限 (PAYLOAD_TOO_LARGE): " + detail,
                     exception
             );
@@ -314,7 +287,7 @@ public final class DubboExceptionUtils {
             );
         } else if (isTimeoutRpcException(exception)) {
             translated = new BusinessException(
-                    RESULT_GATEWAY_TIMEOUT,
+                    CommonResultCode.GATEWAY_TIMEOUT,
                     "RPC 调用超时 (GATEWAY_TIMEOUT): " + detail,
                     exception
             );

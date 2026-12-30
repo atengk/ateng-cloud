@@ -9,9 +9,6 @@ import org.slf4j.MDC;
 import org.springframework.lang.Nullable;
 import org.springframework.util.StringUtils;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
-import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.function.Function;
@@ -37,12 +34,6 @@ import java.util.function.Function;
 public final class NacosContextBarrier {
 
     public static final String MDC_TRACE_ID_KEY = "traceId";
-
-    @Nullable
-    private static final Method GET_SNAPSHOT_PROVIDERS_METHOD = resolveGetSnapshotProvidersMethod();
-
-    @Nullable
-    private static final Field PROVIDERS_FIELD = GET_SNAPSHOT_PROVIDERS_METHOD == null ? resolveProvidersField() : null;
 
     private NacosContextBarrier() {
     }
@@ -226,7 +217,7 @@ public final class NacosContextBarrier {
     }
 
     private static void clearExtensionSnapshotProviders() {
-        List<AsyncContextSnapshotProvider> providers = resolveRegisteredSnapshotProviders();
+        List<AsyncContextSnapshotProvider> providers = AsyncContext.getSnapshotProviders();
         if (providers == null || providers.isEmpty()) {
             return;
         }
@@ -238,50 +229,6 @@ public final class NacosContextBarrier {
                     // 单个扩展维度的清理异常不影响隔离主流程，出口仍由 previous.restore() 兜底
                 }
             }
-        }
-    }
-
-    /**
-     * 兼容获取底座 AsyncContext 已注册的扩展上下文提供者：
-     * 优先调用公开方法 {@code getSnapshotProviders()}，在旧版发布态 {@code ateng-boot-core:1.2.2} 上自动回退读取 {@code PROVIDERS} 列表
-     */
-    @SuppressWarnings("unchecked")
-    private static List<AsyncContextSnapshotProvider> resolveRegisteredSnapshotProviders() {
-        try {
-            if (GET_SNAPSHOT_PROVIDERS_METHOD != null) {
-                Object result = GET_SNAPSHOT_PROVIDERS_METHOD.invoke(null);
-                if (result instanceof List<?> list) {
-                    return (List<AsyncContextSnapshotProvider>) list;
-                }
-            } else if (PROVIDERS_FIELD != null) {
-                Object result = PROVIDERS_FIELD.get(null);
-                if (result instanceof List<?> list) {
-                    return (List<AsyncContextSnapshotProvider>) list;
-                }
-            }
-        } catch (Throwable ignored) {
-            // 降级跳过，不影响核心四维隔离与 previous.restore() 恢复
-        }
-        return Collections.emptyList();
-    }
-
-    @Nullable
-    private static Method resolveGetSnapshotProvidersMethod() {
-        try {
-            return AsyncContext.class.getMethod("getSnapshotProviders");
-        } catch (NoSuchMethodException ex) {
-            return null;
-        }
-    }
-
-    @Nullable
-    private static Field resolveProvidersField() {
-        try {
-            Field field = AsyncContext.class.getDeclaredField("PROVIDERS");
-            field.setAccessible(true);
-            return field;
-        } catch (Throwable ex) {
-            return null;
         }
     }
 

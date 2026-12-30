@@ -295,7 +295,7 @@ class FeignContextWebFilterTest {
     }
 
     @Test
-    @DisplayName("7. 验证与前置 TrafficContextFilter 协同：绝不重新激活已被 STRIP 剥离的非法标签，且保留动态规则与干净清理 MDC")
+    @DisplayName("7. 验证与前置 TrafficContextFilter 协同：绝不重新激活已被 STRIP 剥离的非法标签，尊重动态规则权威三元组与合法头透传并干净清理 MDC")
     void testCooperationWithTrafficContextFilterRespectsStripAndDynamicRule() throws Exception {
         AtengTrafficProperties trafficProperties = new AtengTrafficProperties();
         trafficProperties.setAllowedTags(Set.of("canary"));
@@ -322,10 +322,11 @@ class FeignContextWebFilterTest {
         assertThat(TrafficContextHolder.getContext()).isNull();
         assertThat(MDC.get(FeignHeaderConstants.TRAFFIC_TAG)).isNull();
 
-        // 7.2 前置 TrafficContextFilter 动态规则命中 rule-dyn 时，携带 X-Traffic-Lane 不覆写 matchedRule 且退出无 MDC 残留
+        // 7.2 前置 TrafficContextFilter 动态规则命中 rule-dyn 时，防伪包装以规则权威三元组覆写外部伪造 X-Traffic-Lane/Rule 且退出无 MDC 残留
         TrafficRule rule = new TrafficRule();
         rule.setId("rule-dyn");
         rule.setTargetTag("canary");
+        rule.setLaneName("lane-rule");
         TrafficRuleMatcher ruleMatcher = new TrafficRuleMatcher() {
             @Override
             public TrafficRule matchRule(List<TrafficRule> rules, TrafficEvaluationContext context) {
@@ -336,7 +337,8 @@ class FeignContextWebFilterTest {
         TrafficContextFilter dynamicTrafficFilter = new TrafficContextFilter(trafficProperties, ruleMatcher, ruleProvider);
 
         MockHttpServletRequest dynReq = new MockHttpServletRequest("GET", "/api/orders");
-        dynReq.addHeader(FeignHeaderConstants.TRAFFIC_LANE, "lane-order");
+        dynReq.addHeader(FeignHeaderConstants.TRAFFIC_LANE, "lane-forged");
+        dynReq.addHeader(FeignHeaderConstants.TRAFFIC_RULE, "rule-forged");
         MockHttpServletResponse dynResp = new MockHttpServletResponse();
         AtomicReference<TrafficContext> dynSeen = new AtomicReference<>();
 
@@ -351,8 +353,33 @@ class FeignContextWebFilterTest {
 
         assertThat(dynSeen.get()).isNotNull();
         assertThat(dynSeen.get().getTag()).isEqualTo("canary");
-        assertThat(dynSeen.get().getLaneName()).isEqualTo("lane-order");
+        assertThat(dynSeen.get().getLaneName()).isEqualTo("lane-rule");
         assertThat(dynSeen.get().getMatchedRule()).isEqualTo("rule-dyn");
+        assertThat(TrafficContextHolder.getContext()).isNull();
+        assertThat(MDC.get(FeignHeaderConstants.MDC_TRAFFIC_TAG)).isNull();
+        assertThat(MDC.get(FeignHeaderConstants.TRAFFIC_LANE)).isNull();
+        assertThat(MDC.get(FeignHeaderConstants.TRAFFIC_RULE)).isNull();
+
+        // 7.3 合法白名单 Header 透传 X-Traffic-Tag + X-Traffic-Lane 时，双过滤器对称保留泳道并在退出时彻底清理 MDC
+        MockHttpServletRequest passThroughReq = new MockHttpServletRequest("GET", "/api/orders");
+        passThroughReq.addHeader(FeignHeaderConstants.TRAFFIC_TAG, "canary");
+        passThroughReq.addHeader(FeignHeaderConstants.TRAFFIC_LANE, "lane-order");
+        MockHttpServletResponse passThroughResp = new MockHttpServletResponse();
+        AtomicReference<TrafficContext> passThroughSeen = new AtomicReference<>();
+
+        MockFilterChain passThroughChain = new MockFilterChain(new HttpServlet() {
+            @Override
+            protected void doGet(jakarta.servlet.http.HttpServletRequest req,
+                                 jakarta.servlet.http.HttpServletResponse resp) {
+                passThroughSeen.set(TrafficContextHolder.getContext());
+            }
+        }, stripTrafficFilter, feignFilter);
+        passThroughChain.doFilter(passThroughReq, passThroughResp);
+
+        assertThat(passThroughSeen.get()).isNotNull();
+        assertThat(passThroughSeen.get().getTag()).isEqualTo("canary");
+        assertThat(passThroughSeen.get().getLaneName()).isEqualTo("lane-order");
+        assertThat(passThroughSeen.get().getMatchedRule()).isNull();
         assertThat(TrafficContextHolder.getContext()).isNull();
         assertThat(MDC.get(FeignHeaderConstants.MDC_TRAFFIC_TAG)).isNull();
         assertThat(MDC.get(FeignHeaderConstants.TRAFFIC_LANE)).isNull();

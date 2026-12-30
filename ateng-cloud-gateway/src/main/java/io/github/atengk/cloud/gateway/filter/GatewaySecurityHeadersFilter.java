@@ -26,7 +26,7 @@ import java.util.Map;
 /**
  * OWASP 现代基线安全响应头强化、服务端指纹擦除与跨域标头去重响应式 WebFilter
  *
- * <p>核心治理语义（对齐 {@code ateng-boot-web:1.2.2} 与 RFC 6797）：
+ * <p>核心治理语义（对齐 {@code ateng-boot-web:1.3.0} 与 RFC 6797）：
  * <ol>
  *     <li>自动注入 {@code X-Content-Type-Options: nosniff}、{@code X-Frame-Options: SAMEORIGIN}、
  *     {@code X-XSS-Protection: 0}、{@code Referrer-Policy}，以及按需注入 {@code Content-Security-Policy}、

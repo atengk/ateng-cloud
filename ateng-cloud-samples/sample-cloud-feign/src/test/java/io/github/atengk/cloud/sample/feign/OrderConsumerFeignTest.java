@@ -62,14 +62,9 @@ public class OrderConsumerFeignTest {
 
     private static int findAvailablePort() {
         try (ServerSocket socket = new ServerSocket(0)) {
-            socket.setReuseAddress(true);
-            int localPort = socket.getLocalPort();
-            if (localPort < 10000) {
-                return 20000 + (int) (Math.random() * 30000);
-            }
-            return localPort;
+            return socket.getLocalPort();
         } catch (Exception e) {
-            return 20000 + (int) (Math.random() * 30000);
+            throw new IllegalStateException("无法分配可用的本地随机测试端口", e);
         }
     }
 

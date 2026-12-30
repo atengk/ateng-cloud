@@ -24,7 +24,7 @@ import java.util.concurrent.TimeoutException;
 /**
  * 网关分布式 Sa-Token 响应式 Redis 会话与数据持久层实现（基于 {@link ReactiveStringRedisTemplate}）
  *
- * <p>与 {@code ateng-boot-satoken:1.2.2} 保持 100% 线协议一致，且配合 {@code SaTokenGatewayFilter}
+ * <p>与 {@code ateng-boot-satoken:1.3.0} 保持 100% 线协议一致，且配合 {@code SaTokenGatewayFilter}
  * 异步卸载至 {@code Schedulers.boundedElastic()} 执行，彻底避免 Netty/Lettuce EventLoop 阻塞与自死锁；
  * {@link #searchData} 对 {@code keyword} 执行 Redis Glob 元字符转义并受 {@link #DEFAULT_MAX_SCAN_KEYS} 硬上限保护。</p>
  *

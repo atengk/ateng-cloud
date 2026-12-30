@@ -27,7 +27,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * 网关分布式 Sa-Token Redis 会话与数据持久层实现（基于 {@link StringRedisTemplate}）
  *
- * <p>与 {@code ateng-boot-satoken:1.2.2} {@code SaTokenRedisDao} 保持 100% 线协议与安全基线一致：
+ * <p>与 {@code ateng-boot-satoken:1.3.0} {@code SaTokenRedisDao} 保持 100% 线协议与安全基线一致：
  * <ol>
  *     <li>零自定义 Key 前缀与纯净 JSON 载荷，实现网关与下游微服务会话及 {@code Same-Token} 无缝互通；</li>
  *     <li>{@link #update(String, String)} 优先使用 Redis 6.0+ {@code SET XX KEEPTTL}（键不存在时零额外 RTT），
